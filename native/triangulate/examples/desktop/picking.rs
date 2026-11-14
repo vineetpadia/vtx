@@ -243,7 +243,12 @@ impl Picker {
             });
             pass.set_bind_group(0, &renderer.camera_group, &[]);
             pass.set_bind_group(2, &self.group, &[]);
-            for part in &scene.parts {
+            let review = scene.parts_review.state();
+            for (part_index, part) in scene.parts.iter().enumerate() {
+                let batches = review.batches(part_index);
+                if batches.is_some_and(<[_]>::is_empty) {
+                    continue;
+                }
                 pass.set_bind_group(1, &part.material, &[]);
                 pass.set_vertex_buffer(0, part.positions.slice(..));
                 pass.set_pipeline(if part.lines {
@@ -272,9 +277,13 @@ impl Picker {
                 pass.set_vertex_buffer(1, transforms.slice(..));
                 if let Some(indices) = &part.indices {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..part.count, 0, 0..count);
+                    for range in super::parts::pick_ranges(batches, count) {
+                        pass.draw_indexed(0..part.count, 0, range);
+                    }
                 } else {
-                    pass.draw(0..part.count, 0..count);
+                    for range in super::parts::pick_ranges(batches, count) {
+                        pass.draw(0..part.count, range);
+                    }
                 }
             }
         }

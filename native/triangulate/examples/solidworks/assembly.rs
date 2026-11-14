@@ -37,6 +37,7 @@ const IDENTITY: Matrix = [
 pub struct PlacedMesh {
     pub mesh: Mesh,
     pub instances: Vec<Transform>,
+    pub instance_names: Vec<String>,
 }
 
 #[derive(Default)]
@@ -645,6 +646,7 @@ impl Rebuilder<'_> {
         self.scene.meshes.push(PlacedMesh {
             mesh,
             instances: Vec::new(),
+            instance_names: Vec::new(),
         });
         index
     }
@@ -774,6 +776,7 @@ impl Rebuilder<'_> {
                 return Err("SolidWorks assembly exceeds the triangle limit".into());
             }
             part.instances.push((transform, mirrored));
+            part.instance_names.push(name);
         }
         Ok(())
     }

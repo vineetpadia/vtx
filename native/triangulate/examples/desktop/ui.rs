@@ -38,6 +38,8 @@ pub struct PickContext {
 }
 pub struct Tools {
     pub markup: super::markup::Markup,
+    pub parts_open: bool,
+    parts_panel: super::parts::Panel,
     pub dragging_explode: bool,
     pub measure: bool,
     pub section: bool,
@@ -46,6 +48,8 @@ pub struct Tools {
     pub pending: bool,
     pub message: String,
     pub open: bool,
+    pub file_action: Option<super::file_review::Action>,
+    pub watch_file: bool,
     pub index: Option<Index>,
     pub indexing: bool,
     pub index_failed: bool,
@@ -70,6 +74,8 @@ impl Default for Tools {
     fn default() -> Self {
         Self {
             markup: super::markup::Markup::default(),
+            parts_open: false,
+            parts_panel: super::parts::Panel::default(),
             dragging_explode: false,
             measure: false,
             section: false,
@@ -78,6 +84,8 @@ impl Default for Tools {
             pending: false,
             message: String::new(),
             open: false,
+            file_action: None,
+            watch_file: false,
             index: None,
             indexing: false,
             index_failed: false,
@@ -118,6 +126,14 @@ pub fn angle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f64> {
     })
 }
 impl Tools {
+    pub fn section_settings(&self) -> (bool, usize, f32, bool) {
+        (self.section, self.axis, self.position, self.flip)
+    }
+
+    pub fn restore_section(&mut self, section: (bool, usize, f32, bool)) {
+        (self.section, self.axis, self.position, self.flip) = section;
+    }
+
     pub fn needs_features(&self) -> bool {
         self.edge_discovery
             || (self.measure && (self.snap || matches!(self.mode, Mode::Diameter | Mode::Edge)))
@@ -332,6 +348,16 @@ impl Tools {
                         self.open = true;
                     }
                     if let Some(scene) = scene {
+                        if scene.explosion.is_some()
+                            && ui.selectable_label(self.parts_open, "Parts")
+                                .on_hover_text("Show or isolate assembly components")
+                                .clicked()
+                        {
+                            self.parts_open = !self.parts_open;
+                            if !self.parts_open {
+                                changed |= scene.parts_review.select(scene, None);
+                            }
+                        }
                         if let Some(explosion) = &scene.explosion {
                             let button = ui.button("Explode");
                             egui::Popup::menu(&button)
@@ -426,6 +452,30 @@ impl Tools {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("···", |ui| {
                             ui.label(format!("VTX {}", super::updates::VERSION));
+                            if scene.is_some() {
+                                use super::file_review::Action;
+                                ui.separator();
+                                if ui.button("Reload file").on_hover_text("Ctrl+R").clicked() {
+                                    self.file_action = Some(Action::Reload);
+                                    ui.close();
+                                }
+                                let mut watch = self.watch_file;
+                                if ui.checkbox(&mut watch, "Auto-reload on file changes")
+                                    .on_hover_text("Ctrl+Shift+R")
+                                    .changed()
+                                {
+                                    self.file_action = Some(Action::ToggleWatch);
+                                }
+                                if ui.button("Previous file").on_hover_text("Alt+Left").clicked() {
+                                    self.file_action = Some(Action::Previous);
+                                    ui.close();
+                                }
+                                if ui.button("Next file").on_hover_text("Alt+Right").clicked() {
+                                    self.file_action = Some(Action::Next);
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui.button("Check for updates").clicked() {
                                 self.updates_open = true;
                                 ui.close();
@@ -456,6 +506,9 @@ impl Tools {
                     });
                 });
             });
+        if let Some(scene) = scene.filter(|scene| scene.explosion.is_some() && self.parts_open) {
+            changed |= self.parts_panel.show(ctx, scene, &mut self.parts_open, tool_frame());
+        }
         if self.measure {
             egui::Window::new("Measure")
                 .id(egui::Id::new("measure-panel"))
@@ -1174,6 +1227,7 @@ mod tests {
     fn sample_scene(units: Option<f64>) -> Scene {
         Scene {
             explosion: None,
+            parts_review: Default::default(),
             raster_size: None,
             curves: Vec::new(),
             meters_per_unit: units,

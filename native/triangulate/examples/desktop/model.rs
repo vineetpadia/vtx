@@ -108,6 +108,7 @@ pub struct Instances {
 
 pub struct Scene {
     pub explosion: Option<super::explode::Explosion>,
+    pub parts_review: super::parts::Parts,
     pub raster_size: Option<[u32;2]>,
     pub curves: Vec<dxf_drawing::Curve>,
     pub meters_per_unit: Option<f64>,
@@ -1022,6 +1023,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         uploader,
         scene: Scene {
             explosion: None,
+            parts_review: Default::default(),
             raster_size: None,
             curves: Vec::new(),
             meters_per_unit: None,
@@ -1352,6 +1354,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 } else {
                     Vec::new()
                 };
+                builder.scene.parts_review.labels.extend(ids.iter().copied().zip(part.instance_names));
                 builder.add_solidworks(&part.mesh, &part.instances, (!ids.is_empty()).then_some(&ids))?;
             }
         }
@@ -1392,6 +1395,16 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 bodies.sort_unstable_by_key(|body| (body.entity, body.placement));
                 let components = builder.reserve_components(bodies.len());
                 for (body, id) in bodies.into_iter().zip(components) {
+                    use step::ap214::Entity;
+                    let name = match &step.0[body.entity] {
+                        Entity::ManifoldSolidBrep(value) => value.name.0,
+                        Entity::BrepWithVoids(value) => value.name.0,
+                        Entity::ShellBasedSurfaceModel(value) => value.name.0,
+                        _ => "",
+                    };
+                    if !name.trim().is_empty() {
+                        builder.scene.parts_review.labels.insert(id, name.replace('/', "∕"));
+                    }
                     let vertices = body.vertices;
                     let base = u32::try_from(vertices.start)?;
                     let local: Vec<_> = triangles[body.triangles].iter()

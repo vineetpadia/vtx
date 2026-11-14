@@ -21,6 +21,7 @@ pub struct Renderer {
     pub(super) camera: wgpu::Buffer,
     pub(super) camera_group: wgpu::BindGroup,
     pub(super) camera_layout: wgpu::BindGroupLayout,
+    highlighted_camera: std::cell::OnceCell<(wgpu::Buffer, wgpu::BindGroup)>,
     pub(super) identity: wgpu::Buffer,
     composite: wgpu::RenderPipeline,
     transparency_layout: wgpu::BindGroupLayout,
@@ -635,6 +636,7 @@ impl Renderer {
             camera,
             camera_group,
             camera_layout,
+            highlighted_camera: Default::default(),
             identity,
             composite,
             transparency_layout,
@@ -705,9 +707,12 @@ impl Renderer {
             explosion.apply(&self.uploader.queue, camera.explode, camera.legacy_explode);
         }
         let mut guides = self.explode_guides.borrow_mut();
-        let segments = scene.and_then(|scene| scene.explosion.as_ref())
+        let segments = scene.and_then(|scene| scene.explosion.as_ref().map(|explosion| (scene, explosion)))
             .filter(|_| camera.explode > 0. && !camera.legacy_explode)
-            .map(|explosion| explosion.guides(camera.explode));
+            .map(|(scene, explosion)| {
+                let parts = scene.parts_review.state();
+                explosion.guides(camera.explode, |id| parts.visible(id))
+            });
         if let Some(segments) = segments.filter(|segments| !segments.is_empty()) {
             let mut bytes = Vec::with_capacity(segments.len() * 28);
             for &(start, end) in &segments {
@@ -958,6 +963,34 @@ impl Renderer {
             self.uploader
                 .queue
                 .write_buffer(&self.camera, 0, bytemuck::cast_slice(&data));
+            if scene.parts_review.state().selected().is_some() {
+                let (buffer, _) = self.highlighted_camera.get_or_init(|| {
+                    let device = &self.uploader.device;
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("VTX highlighted camera"),
+                        size: self.camera.size(),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("VTX highlighted camera group"),
+                        layout: &self.camera_layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    });
+                    (buffer, group)
+                });
+                let mut highlighted = [0.; 20];
+                highlighted[..8].copy_from_slice(&data);
+                highlighted[8..12].copy_from_slice(&flags);
+                highlighted[12..16].copy_from_slice(&[
+                    size[0] as f32,
+                    size[1] as f32,
+                    u8::from(camera.orthographic) as f32,
+                    1.,
+                ]);
+                highlighted[16..].copy_from_slice(&camera.clip);
+                self.uploader.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&highlighted));
+            }
         }
         let section = scene.is_some_and(|scene| {
             let normal = nalgebra_glm::vec3(camera.clip[0], camera.clip[1], camera.clip[2]);
@@ -1112,15 +1145,18 @@ impl Renderer {
         let axis = camera.clip[..3].iter().position(|v| v.abs() > 0.5).unwrap();
         let cut = camera.clip[3] / camera.clip[axis];
         let mut bodies = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        let review = scene.parts_review.state();
         for part in scene.parts.iter().filter(|part| !part.points && !part.lines) {
             let count = part.instances.as_ref().map_or(1, |batch| batch.count);
             for instance in 0..count {
                 if let Some(body) = part.instances.as_ref().and_then(|batch| batch.components.get(instance as usize)) {
-                    bodies.entry(*body).or_default().push((part, instance));
+                    if review.visible(*body) {
+                        bodies.entry(*body).or_default().push((part, instance));
+                    }
                 } else {
                     let [lo, hi] = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
                     if lo[axis] < cut && cut < hi[axis] {
-                        self.draw_section_body(pass, pipelines, &[(part, instance)]);
+                        self.draw_section_body(pass, pipelines, &[(part, instance)], false);
                     }
                 }
             }
@@ -1137,7 +1173,7 @@ impl Renderer {
                 hi = hi.max(bounds[1][axis]);
             }
             if lo + shift < cut && cut < hi + shift {
-                self.draw_section_body(pass, pipelines, &body);
+                self.draw_section_body(pass, pipelines, &body, review.selected() == Some(id));
             }
         }
     }
@@ -1147,8 +1183,9 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'a>,
         pipelines: &'a SectionPipelines,
         body: &[(&'a super::model::Part, u32)],
+        highlighted: bool,
     ) {
-        pass.set_bind_group(0, &self.camera_group, &[]);
+        pass.set_bind_group(0, self.part_camera(highlighted), &[]);
         for &(part, instance) in body {
                 pass.set_bind_group(1, &part.material, &[]);
                 pass.set_pipeline(if part.obj_corners { &pipelines.mask_obj } else { &pipelines.mask });
@@ -1192,6 +1229,15 @@ impl Renderer {
         })
     }
 
+    fn part_camera(&self, highlighted: bool) -> &wgpu::BindGroup {
+        if highlighted {
+            if let Some((_, group)) = self.highlighted_camera.get() {
+                return group;
+            }
+        }
+        &self.camera_group
+    }
+
     fn draw_parts<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -1201,9 +1247,14 @@ impl Renderer {
         camera: &Camera,
     ) {
         let pipelines = self.geometry_for(camera);
-        for part in scene.parts.iter().filter(|part| {
+        let review = scene.parts_review.state();
+        for (part_index, part) in scene.parts.iter().enumerate().filter(|(_, part)| {
             part.transparent == transparent && !(normal && (part.points || part.lines))
         }) {
+            let batches = review.batches(part_index);
+            if batches.is_some_and(<[_]>::is_empty) {
+                continue;
+            }
             pass.set_pipeline(if part.lines {
                 &pipelines.lines
             } else if normal && part.obj_corners {
@@ -1237,6 +1288,24 @@ impl Renderer {
                     (&batch.transforms, batch.count)
                 });
             pass.set_vertex_buffer(1, transforms.slice(..));
+            if let (Some(batches), Some(instances)) = (batches, &part.instances) {
+                for batch in batches {
+                    pass.set_bind_group(0, self.part_camera(batch.highlighted && !normal), &[]);
+                    let range = batch.start..batch.end;
+                    if let Some(indices) = &part.indices {
+                        let indices = if batch.start >= instances.positive_count {
+                            instances.mirrored_indices.as_ref().unwrap_or(indices)
+                        } else {
+                            indices
+                        };
+                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..part.count, 0, range);
+                    } else {
+                        pass.draw(0..part.count, range);
+                    }
+                }
+                continue;
+            }
             if let Some(indices) = &part.indices {
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 if let Some(batch) = part
@@ -1517,6 +1586,32 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         }
     }
     let mut ui = Ui::headless(device, format);
+    if mode == "parts" {
+        let explosion = scene.explosion.as_ref().ok_or("Parts check needs an assembly")?;
+        let first = explosion.component_ids().next().unwrap();
+        let baseline = read_rgba(device, queue, &texture, width, height)?;
+        let draw = || -> Result<Vec<u8>> {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.draw(&mut encoder, &view, &depth, Some(&scene), &camera,
+                width as f32 / height as f32, [width, height]);
+            queue.submit([encoder.finish()]);
+            read_rgba(device, queue, &texture, width, height)
+        };
+        scene.parts_review.isolate(&scene, first);
+        let isolated = draw()?;
+        if isolated == baseline || !isolated.chunks_exact(4).any(|p| p[..3].iter().any(|&v| v < 240)) {
+            return Err("Isolate did not produce a visible component".into());
+        }
+        scene.parts_review.restore_hidden(&scene, &[]);
+        if draw()? != baseline {
+            return Err("Show all did not restore the assembled model".into());
+        }
+        scene.parts_review.select(&scene, Some(first));
+        if draw()? == baseline {
+            return Err("Selecting a component did not highlight its geometry".into());
+        }
+        ui.tools.parts_open = true;
+    }
     ui.tools.measure = mode == "measure";
     if mode == "measure" {
         ui.tools.mode = super::ui::Mode::Distance;

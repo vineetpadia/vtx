@@ -112,6 +112,7 @@ struct MarkupFile<'a> {
     version: u32,
     model_sha256: &'a str,
     notes: &'a [Note],
+    review: &'a Review,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +120,23 @@ struct LoadedMarkup {
     version: u32,
     model_sha256: String,
     notes: Vec<Note>,
+    #[serde(default)]
+    review: Option<Review>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Review {
+    pub view: View,
+    pub hidden_parts: Vec<usize>,
+}
+
+impl Review {
+    pub fn capture(camera: &Camera, scene: &Scene) -> Self {
+        Self {
+            view: View::capture(camera, scene),
+            hidden_parts: scene.parts_review.hidden_ids(),
+        }
+    }
 }
 
 pub enum Action {
@@ -207,16 +225,18 @@ impl Markup {
             .ok_or("Surface did not create a note")?
             .text = "Check this mounting surface".into();
         self.add_draft().ok_or("Could not add the review note")?;
-        self.save(&model, target)?;
-        self.load(&model, target, scene)?;
+        self.save(&model, target, &Review::capture(camera, scene))?;
+        let review = self.load(&model, target, scene)?.ok_or("Saved review view did not load")?;
         let note = self.notes.first().ok_or("Saved review note did not load")?;
         let mut restored = Camera::default();
-        note.view.restore(&mut restored);
+        review.view.restore(&mut restored);
         if note.anchor != point
             || restored.explode != camera.explode
             || (restored.rotation.coords - camera.rotation.coords).norm() > 1e-5
             || restored.pan != camera.pan
             || restored.zoom != camera.zoom
+            || review.hidden_parts != scene.parts_review.hidden_ids()
+            || note.view.section() != review.view.section()
         {
             return Err("Saved annotation view or surface anchor changed after reopening".into());
         }
@@ -258,7 +278,7 @@ impl Markup {
         Ok(())
     }
 
-    pub fn save(&mut self, model: &Path, target: &Path) -> Result<()> {
+    pub fn save(&mut self, model: &Path, target: &Path, review: &Review) -> Result<()> {
         if self
             .notes
             .iter()
@@ -281,7 +301,11 @@ impl Markup {
             version: 1,
             model_sha256: &digest,
             notes: &self.notes,
+            review,
         })?;
+        if data.len() as u64 > MAX_FILE {
+            return Err("Review file exceeds 2 MiB.".into());
+        }
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let temp = target.with_extension(format!("{}.{}.tmp", std::process::id(), id));
         let mut file = OpenOptions::new()
@@ -302,7 +326,7 @@ impl Markup {
         Ok(())
     }
 
-    pub fn load(&mut self, model: &Path, target: &Path, scene: &Scene) -> Result<()> {
+    pub fn load(&mut self, model: &Path, target: &Path, scene: &Scene) -> Result<Option<Review>> {
         let mut bytes = Vec::new();
         File::open(target)?
             .take(MAX_FILE + 1)
@@ -313,6 +337,12 @@ impl Markup {
         let loaded: LoadedMarkup = serde_json::from_slice(&bytes)?;
         if loaded.version != 1
             || loaded.notes.len() > MAX_NOTES
+            || loaded.review.as_ref().is_some_and(|review| {
+                !review.view.valid(scene)
+                    || review.hidden_parts.iter().any(|id| {
+                        !scene.explosion.as_ref().is_some_and(|explosion| explosion.contains(*id))
+                    })
+            })
             || loaded.notes.iter().any(|note| {
                 note.text.trim().is_empty()
                     || note.text.len() > MAX_TEXT
@@ -330,7 +360,7 @@ impl Markup {
         self.draft = None;
         self.placing = false;
         self.dirty = false;
-        Ok(())
+        Ok(loaded.review)
     }
 
     pub fn show(
@@ -373,9 +403,10 @@ impl Markup {
                     }
                     if ui
                         .add_enabled(
-                            (self.dirty || !self.notes.is_empty()) && self.draft.is_none(),
+                            self.model.is_some() && self.draft.is_none(),
                             egui::Button::new("Save as"),
                         )
+                        .on_hover_text("Save the current view and annotations")
                         .clicked()
                     {
                         self.action = Some(Action::Save);

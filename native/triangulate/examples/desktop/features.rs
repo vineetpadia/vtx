@@ -740,6 +740,7 @@ struct Source {
     indices: Option<wgpu::Buffer>,
     obj: Option<wgpu::Buffer>,
     instances: Option<wgpu::Buffer>,
+    visible: Option<Vec<std::ops::Range<u32>>>,
     lines: bool,
     points: bool,
 }
@@ -759,16 +760,25 @@ impl Job {
         queue: &wgpu::Queue,
     ) -> std::result::Result<Self, String> {
         if scene.raster_size.is_some() { return Err("Saved images contain no selectable model geometry".into()); }
+        let review = scene.parts_review.state();
         let sources: Vec<_> = scene
             .parts
             .iter()
-            .map(|p| Source {
-                positions: p.positions.clone(),
-                indices: p.indices.clone(),
-                obj: p.source_positions.clone(),
-                instances: p.instances.as_ref().map(|i| i.transforms.clone()),
-                lines: p.lines,
-                points: p.points,
+            .enumerate()
+            .filter_map(|(index, p)| {
+                let batches = review.batches(index);
+                if batches.is_some_and(<[_]>::is_empty) {
+                    return None;
+                }
+                Some(Source {
+                    positions: p.positions.clone(),
+                    indices: p.indices.clone(),
+                    obj: p.source_positions.clone(),
+                    instances: p.instances.as_ref().map(|i| i.transforms.clone()),
+                    visible: batches.map(|batches| batches.iter().map(|b| b.start..b.end).collect()),
+                    lines: p.lines,
+                    points: p.points,
+                })
             })
             .collect();
         let curves = scene.curves.clone();
@@ -949,7 +959,11 @@ fn build(
         local.extend(cylinders(&local));
         if let Some(instances) = &source.instances {
             let values = floats(&read(instances, device, queue)?);
-            for m in values.chunks_exact(12) {
+            let count = values.len() as u32 / 12;
+            let ranges = source.visible.iter().flatten().cloned()
+                .chain(source.visible.is_none().then_some(0..count));
+            for instance in ranges.flatten() {
+                let m = &values[instance as usize * 12..][..12];
                 let matrix =
                     [0, 1, 2].map(|r| [m[r * 4], m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 3]]);
                 for f in &local {

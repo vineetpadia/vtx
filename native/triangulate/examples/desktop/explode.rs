@@ -75,6 +75,14 @@ impl Explosion {
         bounds
     }
 
+    pub fn contains(&self, id: usize) -> bool {
+        self.components.get(id).is_some_and(Option::is_some)
+    }
+
+    pub fn component_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.components.iter().enumerate().filter_map(|(id, bounds)| bounds.map(|_| id))
+    }
+
     pub fn framing_scale(&self, diameter: f32, amount: f32) -> f32 {
         if amount == 0. {
             return 1.;
@@ -134,13 +142,14 @@ impl Explosion {
         }
     }
 
-    pub fn guides(&self, amount: f32) -> Vec<([f32; 3], [f32; 3])> {
+    pub fn guides(&self, amount: f32, visible: impl Fn(usize) -> bool) -> Vec<([f32; 3], [f32; 3])> {
         self.components
             .iter()
             .zip(self.offsets(false))
-            .filter_map(|(bounds, &offset)| {
+            .enumerate()
+            .filter_map(|(id, (bounds, &offset))| {
                 let [lo, hi] = bounds.as_ref()?;
-                if offset == [0.; 3] {
+                if offset == [0.; 3] || !visible(id) {
                     return None;
                 }
                 let start = AXES.map(|i| lo[i] * 0.5 + hi[i] * 0.5);

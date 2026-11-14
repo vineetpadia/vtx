@@ -399,6 +399,7 @@ pub fn load_assembly(path: &Path) -> Result<Assembly> {
                 meshes: vec![PlacedMesh {
                     mesh,
                     instances: Vec::new(),
+                    instance_names: Vec::new(),
                 }],
                 issues: 1,
                 snapshot: true,

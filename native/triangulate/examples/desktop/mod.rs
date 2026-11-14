@@ -5,9 +5,11 @@ mod explode;
 #[cfg(windows)]
 mod embedded;
 mod features;
+mod file_review;
 mod model;
 mod markup;
 mod navigation;
+mod parts;
 mod picking;
 mod render;
 mod saved_image;
@@ -57,6 +59,8 @@ struct Loaded {
 enum Event {
     Loaded(Loaded),
     Update(updates::Notice),
+    FileChanged(u64, file_review::Stamp),
+    FolderFile(PathBuf, std::io::Result<Option<PathBuf>>),
 }
 
 // Import errors are formatted on the worker so legacy decoders can keep their
@@ -138,6 +142,7 @@ struct Viewer {
     ui_enabled: bool,
     ui_repaint: Option<Instant>,
     name: String,
+    model_identity: Option<(PathBuf, Option<file_review::Stamp>)>,
     scene_dirty: bool,
     picker: Option<picking::Picker>,
     pending_pick: Option<picking::Pending>,
@@ -226,6 +231,7 @@ impl Viewer {
             ui_enabled: preview_parent.is_none(),
             ui_repaint: None,
             name: "Open a model".into(),
+            model_identity: None,
             scene_dirty: true,
             picker: None,
             pending_pick: None,
@@ -308,6 +314,7 @@ impl Viewer {
         }
         let explode = self.camera.explode;
         let legacy_explode = self.camera.legacy_explode;
+        let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
         let placing = self.ui.as_ref().is_some_and(|ui| ui.tools.markup.placing);
         let ui_frame = if let Some(ui) = &mut self.ui {
             Some(ui.begin(
@@ -320,6 +327,9 @@ impl Viewer {
         } else {
             None
         };
+        if self.scene.as_ref().is_some_and(|scene| scene.parts_review.visibility_revision() != visibility) {
+            self.parts_visibility_changed();
+        }
         if explode != self.camera.explode || legacy_explode != self.camera.legacy_explode {
             self.feature_job = None;
             self.screen_edges = None;
@@ -485,11 +495,15 @@ impl Viewer {
             }
         }
         if self.ui_enabled && self.ui.is_none() {
-            self.ui = Some(ui::Ui::new(
+            let mut ui = ui::Ui::new(
                 &self.window,
                 &self.renderer.uploader.device,
                 self.config.format,
-            ));
+            );
+            if let Some((path, stamp)) = &self.model_identity {
+                ui.tools.markup.set_model(path.clone(), *stamp);
+            }
+            self.ui = Some(ui);
             self.window.request_redraw();
         }
         Ok(())
@@ -500,6 +514,25 @@ impl Viewer {
         let message = error.lines().next().unwrap_or("Unable to open model");
         self.window
             .set_title(&format!("VTX  ·  {}  ·  {}", name, message));
+    }
+
+    fn parts_visibility_changed(&mut self) {
+        self.feature_job = None;
+        self.screen_edges = None;
+        self.hover_due = None;
+        self.hover_queue = None;
+        self.pending_hover = None;
+        self.pending_pick = None;
+        self.pick_at = None;
+        self.pick_context = None;
+        if let Some(ui) = &mut self.ui {
+            ui.tools.clear();
+            ui.tools.index = None;
+            ui.tools.indexing = false;
+            ui.tools.index_failed = false;
+        }
+        self.scene_dirty = true;
+        self.window.request_redraw();
     }
 
     fn confirm_discard_markup(&self) -> bool {
@@ -521,26 +554,44 @@ impl Viewer {
         if matches!(action, markup::Action::Open) && !self.confirm_discard_markup() {
             return;
         }
-        let markup = &mut self.ui.as_mut().unwrap().tools.markup;
-        let Some(model) = markup.model_path().map(Path::to_path_buf) else {
-            markup.message = "Open a local model before using markup files.".into();
+        let tools = &mut self.ui.as_mut().unwrap().tools;
+        let Some(model) = tools.markup.model_path().map(Path::to_path_buf) else {
+            tools.markup.message = "Open a local model before using markup files.".into();
             self.window.request_redraw();
             return;
         };
-        let dialog = rfd::FileDialog::new().set_parent(&*self.window).add_filter("VTX markup", &["json"]);
+        let Some(scene) = &self.scene else { return; };
+        let dialog = rfd::FileDialog::new().set_parent(&*self.window).add_filter("VTX review", &["json"]);
+        let camera = &mut self.camera;
+        let mut restored = false;
         let result = match action {
             markup::Action::Save => {
                 let default = format!("{}.vtx-markup.json", model_name(&model));
                 dialog.set_file_name(default).save_file().map(|path| {
-                    markup.save(&model, &path).map(|()| "Annotations saved.")
+                    tools.markup.save(&model, &path, &markup::Review::capture(camera, scene))
+                        .map(|()| "Review saved.")
                 })
             }
-            markup::Action::Open => dialog.pick_file().zip(self.scene.as_ref()).map(|(path, scene)| {
-                markup.load(&model, &path, scene).map(|()| "Annotations loaded.")
+            markup::Action::Open => dialog.pick_file().map(|path| {
+                tools.markup.load(&model, &path, scene).map(|review| {
+                    if let Some(review) = review {
+                        review.view.restore(camera);
+                        tools.restore_section(review.view.section());
+                        scene.parts_review.restore_hidden(scene, &review.hidden_parts);
+                        restored = true;
+                        "Review loaded."
+                    } else {
+                        "Annotations loaded."
+                    }
+                })
             }),
         };
         if let Some(result) = result {
-            markup.message = result.map_or_else(|error| error.to_string(), str::to_owned);
+            tools.markup.message = result.map_or_else(|error| error.to_string(), str::to_owned);
+        }
+        if restored {
+            self.parts_visibility_changed();
+            self.scene_dirty = true;
         }
         self.window.request_redraw();
     }
@@ -556,12 +607,18 @@ struct App {
     preview_cache: Option<PathBuf>,
     updater: updates::Controller,
     current_file: Option<PathBuf>,
+    current_stamp: Option<file_review::Stamp>,
+    reload_in_progress: Option<bool>,
+    watch_enabled: bool,
+    watch: Option<file_review::Watch>,
+    watch_generation: u64,
+    pending_change: Option<file_review::Stamp>,
+    folder_scan: bool,
 }
 
 impl App {
     fn start_load(&mut self, path: PathBuf, uploader: UploadTarget) -> std::io::Result<()> {
         cad_import::cancel_all();
-        self.current_file = Some(path.clone());
         let proxy = self.proxy.clone();
         spawn_import(path, uploader, move |loaded| {
             let _ = proxy.send_event(Event::Loaded(loaded));
@@ -588,6 +645,92 @@ impl App {
         if let Err(error) = self.start_load(path, uploader) {
             if let Some(viewer) = &self.viewer {
                 viewer.show_error(&name, &error.to_string());
+            }
+        }
+    }
+
+    fn reload(&mut self, automatic: bool) {
+        if self.loading {
+            return;
+        }
+        let (Some(viewer), Some(path)) = (self.viewer.as_ref(), self.current_file.clone()) else {
+            return;
+        };
+        if automatic {
+            if viewer.ui.as_ref().is_some_and(|ui| ui.tools.markup.unsaved()) {
+                return;
+            }
+        } else if !viewer.confirm_discard_markup() {
+            return;
+        }
+        self.pending_change = None;
+        let name = model_name(&path);
+        let uploader = UploadTarget::ready(viewer.renderer.uploader.clone());
+        viewer.window.set_title(&format!("VTX  ·  Reloading {name}…"));
+        match self.start_load(path, uploader) {
+            Ok(()) => self.reload_in_progress = Some(automatic),
+            Err(error) => self.viewer.as_ref().unwrap().show_error(&name, &error.to_string()),
+        }
+    }
+
+    fn reset_watch(&mut self) {
+        self.watch = None;
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.pending_change = None;
+        let (Some(path), Some(stamp)) = (&self.current_file, self.current_stamp) else {
+            return;
+        };
+        if self.watch_enabled {
+            let proxy = self.proxy.clone();
+            let generation = self.watch_generation;
+            match file_review::Watch::start(path.clone(), stamp, move |changed| {
+                let _ = proxy.send_event(Event::FileChanged(generation, changed));
+            }) {
+                Ok(watch) => self.watch = Some(watch),
+                Err(error) => {
+                    self.watch_enabled = false;
+                    if let Some(viewer) = &self.viewer {
+                        viewer.show_error(&viewer.name, &format!("Could not watch file: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn file_action(&mut self, action: file_review::Action) {
+        use file_review::Action;
+        match action {
+            Action::ToggleWatch => {
+                self.watch_enabled = !self.watch_enabled;
+                self.reset_watch();
+                if let Some(viewer) = &mut self.viewer {
+                    if let Some(ui) = &mut viewer.ui {
+                        ui.tools.watch_file = self.watch_enabled;
+                    }
+                    viewer.window.request_redraw();
+                }
+            }
+            Action::Reload => self.reload(false),
+            Action::Previous | Action::Next => {
+                if self.loading || self.folder_scan {
+                    return;
+                }
+                let Some(path) = self.current_file.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                let next = matches!(action, Action::Next);
+                match thread::Builder::new().name("vtx folder browse".into()).spawn(move || {
+                    let result = file_review::adjacent(&path, next);
+                    let _ = proxy.send_event(Event::FolderFile(path, result));
+                }) {
+                    Ok(_) => self.folder_scan = true,
+                    Err(error) => {
+                        if let Some(viewer) = &self.viewer {
+                            viewer.show_error(&viewer.name, &error.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -628,6 +771,27 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         let loaded = match event {
             Event::Loaded(loaded) => loaded,
+            Event::FileChanged(generation, stamp) => {
+                if generation == self.watch_generation {
+                    self.pending_change = (Some(stamp) != self.current_stamp).then_some(stamp);
+                }
+                return;
+            }
+            Event::FolderFile(path, result) => {
+                self.folder_scan = false;
+                if !self.loading && self.current_file.as_ref() == Some(&path) {
+                    match result {
+                        Ok(Some(path)) => self.open(path),
+                        Ok(None) => {},
+                        Err(error) => {
+                            if let Some(viewer) = &self.viewer {
+                                viewer.show_error(&viewer.name, &error.to_string());
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             Event::Update(notice) => {
                 self.updater.receive(notice);
                 if let Some(viewer) = &mut self.viewer {
@@ -640,9 +804,15 @@ impl ApplicationHandler<Event> for App {
             }
         };
         self.loading = false;
+        let reload = self.reload_in_progress.take();
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
+        if reload == Some(true) && viewer.ui.as_ref().is_some_and(|ui| ui.tools.markup.unsaved()) {
+            self.pending_change = loaded.model_stamp;
+            viewer.window.set_title(&format!("VTX  ·  {}", viewer.name));
+            return;
+        }
         match loaded.result {
             Ok(scene) => {
                 let mut title = format!("VTX  ·  {}", loaded.name);
@@ -670,9 +840,28 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.window.set_title(&title);
                 viewer.name = loaded.name.clone();
+                let old_scene = viewer.scene.as_ref().filter(|_| reload.is_some());
+                let restore_camera = old_scene.is_some_and(|old| old.plan_view == scene.plan_view);
+                let same_revision = reload.is_some() && loaded.model_stamp.is_some()
+                    && loaded.model_stamp == self.current_stamp;
+                let review_section = restore_camera && viewer.ui.as_ref().is_some_and(|ui| ui.tools.section);
+                let review_plane = viewer.ui.as_ref().map(|ui| ui.tools.section_settings());
+                if let Some(old) = old_scene.filter(|_| same_revision) {
+                    let hidden = old.parts_review.hidden_ids();
+                    if !hidden.is_empty() {
+                        scene.parts_review.restore_hidden(&scene, &hidden);
+                    }
+                }
+                self.current_file = Some(loaded.path.clone());
+                self.current_stamp = loaded.model_stamp;
+                if viewer.ui_enabled {
+                    viewer.model_identity = Some((loaded.path, loaded.model_stamp));
+                }
                 viewer.camera.clip = [0.; 4];
-                viewer.camera.explode = 0.;
-                viewer.camera.legacy_explode = false;
+                if !restore_camera || scene.explosion.is_none() {
+                    viewer.camera.explode = 0.;
+                    viewer.camera.legacy_explode = false;
+                }
                 viewer.pending_pick = None;
                 viewer.pick_context = None;
                 viewer.feature_job = None;
@@ -684,13 +873,35 @@ impl ApplicationHandler<Event> for App {
                 viewer.click_candidate = None;
                 viewer.pick_at = None;
                 if let Some(ui) = &mut viewer.ui {
+                    let parts_open = ui.tools.parts_open;
+                    let markup = same_revision.then(|| std::mem::take(&mut ui.tools.markup));
                     ui.tools = ui::Tools::default();
-                    ui.tools.markup.set_model(loaded.path, loaded.model_stamp);
+                    ui.tools.watch_file = self.watch_enabled;
+                    ui.tools.parts_open = parts_open;
+                    if review_section {
+                        if let Some(plane) = review_plane {
+                            ui.tools.restore_section(plane);
+                        }
+                    }
+                    if let Some(markup) = markup {
+                        ui.tools.markup = markup;
+                        ui.tools.markup.placing = false;
+                    } else if let Some((path, stamp)) = &viewer.model_identity {
+                        ui.tools.markup.set_model(path.clone(), *stamp);
+                    }
                 }
-                viewer.camera.fit(
-                    &scene,
-                    viewer.config.width as f32 / viewer.config.height as f32,
-                );
+                if let Some(old) = old_scene.filter(|_| restore_camera) {
+                    let scale = scene.diameter / old.diameter;
+                    viewer.camera.zoom = (viewer.camera.zoom * scale).clamp(0.05, 30.);
+                    for axis in 0..3 {
+                        viewer.camera.pan[axis] += old.center[axis] - scene.center[axis];
+                    }
+                } else {
+                    viewer.camera.fit(
+                        &scene,
+                        viewer.config.width as f32 / viewer.config.height as f32,
+                    );
+                }
                 viewer.scene = Some(scene);
                 viewer.first_frame = Some(loaded.started);
                 // A hidden Windows child receives no WM_PAINT. Present its
@@ -705,6 +916,9 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.scene_dirty = true;
                 viewer.window.request_redraw();
+                if self.watch_enabled {
+                    self.reset_watch();
+                }
             }
             Err(error) => {
                 if self.preview_parent.is_some() {
@@ -718,6 +932,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_change.is_some() {
+            self.reload(true);
+        }
         let first_view = self
             .viewer
             .as_ref()
@@ -1090,6 +1307,23 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && !event.repeat =>
             {
+                use winit::keyboard::{Key, NamedKey};
+                if self.preview_parent.is_none() {
+                    use file_review::Action;
+                    let action = match event.logical_key.as_ref() {
+                        Key::Character(key) if key.eq_ignore_ascii_case("r")
+                            && (viewer.modifiers.control_key() || viewer.modifiers.super_key()) => {
+                            Some(if viewer.modifiers.shift_key() { Action::ToggleWatch } else { Action::Reload })
+                        }
+                        Key::Named(NamedKey::ArrowLeft) if viewer.modifiers.alt_key() => Some(Action::Previous),
+                        Key::Named(NamedKey::ArrowRight) if viewer.modifiers.alt_key() => Some(Action::Next),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        self.file_action(action);
+                        return;
+                    }
+                }
                 if event.logical_key
                     == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
                 {
@@ -1415,6 +1649,10 @@ impl ApplicationHandler<Event> for App {
         }
         if let Some(viewer) = &mut self.viewer {
             viewer.markup_action();
+            if let Some(action) = viewer.ui.as_mut().and_then(|ui| ui.tools.file_action.take()) {
+                self.file_action(action);
+                return;
+            }
             if viewer
                 .ui
                 .as_mut()
@@ -1526,6 +1764,13 @@ pub fn run() -> Result<()> {
         preview_cache,
         updater: updates::Controller::default(),
         current_file: None,
+        current_stamp: None,
+        reload_in_progress: None,
+        watch_enabled: false,
+        watch: None,
+        watch_generation: 0,
+        pending_change: None,
+        folder_scan: false,
     };
     event_loop.run_app(&mut app)?;
     app.fatal.map_or(Ok(()), Err)

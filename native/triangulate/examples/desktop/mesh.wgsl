@@ -57,6 +57,13 @@ fn base_material_color() -> vec4<f32> {
     return material.base;
 }
 
+fn highlighted(color: vec3<f32>) -> vec3<f32> {
+    if camera.viewport.w > 0.5 {
+        return mix(color, vec3(0.012, 0.43, 0.81), 0.73);
+    }
+    return color;
+}
+
 fn mesh_line_vertex(a:vec3<f32>, b:vec3<f32>, ink:vec4<f32>, i:u32) -> VertexOut {
     let first=project(a);let last=project(b);
     let size=max(camera.viewport.xy,vec2(1.0));
@@ -145,7 +152,7 @@ fn shaded(input: VertexOut) -> vec4<f32> {
         }
     }
     if color.a < material.flags.w { discard; }
-    return vec4(color.rgb * select(light, 1.0, material.flags.x > 1.5), color.a);
+    return vec4(highlighted(color.rgb) * select(light, 1.0, material.flags.x > 1.5), color.a);
 }
 
 @fragment fn surface(input: VertexOut) -> @location(0) vec4<f32> {
@@ -222,7 +229,7 @@ struct SectionOut {
     let hatch = (1.0 - smoothstep(0.04, 0.12 + width, abs(fract(stripe) - 0.5)))
         * (1.0 - smoothstep(0.3, 0.7, width));
     if denominator >= -1e-7 || distance < 0.05 || distance > 100.0 { discard; }
-    let color = select(base_material_color().rgb, linear(material.section_color.rgb), material.section_color.a > 0.5);
+    let color = highlighted(select(base_material_color().rgb, linear(material.section_color.rgb), material.section_color.a > 0.5));
     let brightness = dot(color, vec3(0.2126, 0.7152, 0.0722));
     let ink = mix(color + vec3(0.06), color * 0.62, smoothstep(0.07, 0.16, brightness));
     var out: SectionOut;
