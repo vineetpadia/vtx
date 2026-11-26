@@ -98,6 +98,12 @@ impl View {
             (true, s.axis, s.position, s.flip)
         })
     }
+
+    /// Record the section as the tool holds it, rather than as recovered
+    /// from the clip plane, so it restores exactly.
+    pub(super) fn set_section(&mut self, (on, axis, position, flip): (bool, usize, f32, bool)) {
+        self.section = on.then_some(Section { axis, position, flip });
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +142,13 @@ impl Review {
             view: View::capture(camera, scene),
             hidden_parts: scene.parts_review.hidden_ids(),
         }
+    }
+
+    pub(super) fn valid(&self, scene: &Scene) -> bool {
+        self.view.valid(scene)
+            && self.hidden_parts.iter().all(|id| {
+                scene.explosion.as_ref().is_some_and(|explosion| explosion.contains(*id))
+            })
     }
 }
 
@@ -337,12 +350,7 @@ impl Markup {
         let loaded: LoadedMarkup = serde_json::from_slice(&bytes)?;
         if loaded.version != 1
             || loaded.notes.len() > MAX_NOTES
-            || loaded.review.as_ref().is_some_and(|review| {
-                !review.view.valid(scene)
-                    || review.hidden_parts.iter().any(|id| {
-                        !scene.explosion.as_ref().is_some_and(|explosion| explosion.contains(*id))
-                    })
-            })
+            || loaded.review.as_ref().is_some_and(|review| !review.valid(scene))
             || loaded.notes.iter().any(|note| {
                 note.text.trim().is_empty()
                     || note.text.len() > MAX_TEXT

@@ -6,6 +6,7 @@ mod explode;
 mod embedded;
 mod features;
 mod file_review;
+mod hot;
 mod model;
 mod markup;
 mod navigation;
@@ -165,6 +166,8 @@ struct Viewer {
     first_frame: Option<Instant>,
     /// While the window is still hidden: when to reveal it at the latest.
     reveal: Option<Instant>,
+    /// A hot-reloaded window that was maximized, maximized once revealed.
+    maximize_on_reveal: bool,
     ui: Option<ui::Ui>,
     ui_enabled: bool,
     ui_repaint: Option<Instant>,
@@ -199,6 +202,7 @@ impl Viewer {
         preview_parent: Option<usize>,
         cache: Option<PathBuf>,
         opening: Option<String>,
+        hot: Option<&hot::Hot>,
     ) -> Result<Self> {
         let icon =
             image::load_from_memory(include_bytes!("../../../../assets/vtx-64.png"))?.into_rgba8();
@@ -213,7 +217,21 @@ impl Viewer {
             .with_window_icon(Some(icon))
             .with_inner_size(LogicalSize::new(1100, 760))
             .with_visible(preview_parent.is_some());
-        let grace = if opening.is_some() { STARTUP_MODEL_GRACE } else { Duration::ZERO };
+        // A hot-reloaded window takes the place of the one it replaces.
+        let rect = hot.and_then(|hot| hot.window);
+        let attributes = match rect {
+            Some(rect) => attributes
+                .with_position(PhysicalPosition::new(rect.x, rect.y))
+                .with_inner_size(PhysicalSize::new(rect.width, rect.height)),
+            None => attributes,
+        };
+        // A hot instance stays hidden until its model and session are
+        // restored, leaving the previous instance on screen meanwhile.
+        let grace = match (&opening, hot) {
+            (Some(_), Some(_)) => hot::MODEL_WAIT,
+            (Some(_), None) => STARTUP_MODEL_GRACE,
+            (None, _) => Duration::ZERO,
+        };
         #[cfg(windows)]
         let embedded = preview_parent
             .map(|parent| embedded::EmbeddedPreview::new(parent, cache))
@@ -283,6 +301,7 @@ impl Viewer {
             middle_clicks: navigation::Clicks::default(),
             first_frame: None,
             reveal,
+            maximize_on_reveal: rect.is_some_and(|rect| rect.maximized),
             ui,
             ui_enabled,
             ui_repaint: None,
@@ -599,6 +618,16 @@ impl Viewer {
                 _ => break,
             }
         }
+        // Windows shows a window as it maximizes, so a hot-reloaded window
+        // is maximized only once its first frame is ready.
+        if std::mem::take(&mut self.maximize_on_reveal) {
+            self.window.set_maximized(true);
+            let size = self.window.inner_size();
+            if size != PhysicalSize::new(self.config.width, self.config.height) {
+                self.resize(size);
+                let _ = self.redraw();
+            }
+        }
         self.window.set_visible(true);
         trace(format_args!("revealed"));
         self.window.request_redraw();
@@ -733,6 +762,7 @@ struct App {
     watch_generation: u64,
     pending_change: Option<file_review::Stamp>,
     folder_scan: bool,
+    hot: Option<hot::Hot>,
 }
 
 impl App {
@@ -871,6 +901,7 @@ impl ApplicationHandler<Event> for App {
                 self.preview_parent,
                 self.preview_cache.clone(),
                 opening,
+                self.hot.as_ref(),
             ) {
                 Ok(viewer) => viewer,
                 Err(error) => {
@@ -1045,6 +1076,9 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.scene_dirty = true;
                 viewer.window.request_redraw();
+                if let (Some(hot), Some(path)) = (&mut self.hot, &self.current_file) {
+                    hot.loaded(path, viewer);
+                }
                 viewer.reveal_now();
                 if self.watch_enabled {
                     self.reset_watch();
@@ -1066,6 +1100,11 @@ impl ApplicationHandler<Event> for App {
         if let Some(viewer) = &mut self.viewer {
             if viewer.reveal.is_some_and(|at| at <= Instant::now()) {
                 viewer.reveal_now();
+            }
+        }
+        if let (Some(hot), Some(viewer)) = (&mut self.hot, &self.viewer) {
+            if viewer.reveal.is_none() {
+                hot.persist(viewer, self.current_file.as_deref());
             }
         }
         if self.pending_change.is_some() {
@@ -1377,7 +1416,8 @@ impl ApplicationHandler<Event> for App {
             }
         }
         let reveal = self.viewer.as_ref().and_then(|v| v.reveal);
-        for deadline in [self.updater.deadline(), reveal].into_iter().flatten().copied() {
+        let hot = self.hot.as_ref().and_then(hot::Hot::deadline);
+        for deadline in [self.updater.deadline(), reveal, hot].into_iter().flatten().copied() {
             use winit::event_loop::ControlFlow;
             match event_loop.control_flow() {
                 ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -1878,6 +1918,13 @@ pub fn run() -> Result<()> {
             &mode.to_string_lossy(),
         );
     }
+    let (hot, startup) = match startup {
+        Some(first) if first == "--hot-in" || first == "--hot-out" => {
+            let (hot, model) = hot::Hot::from_args(first, &mut args)?;
+            (Some(hot), model.map(PathBuf::into_os_string))
+        }
+        startup => (None, startup),
+    };
     let mut preview_parent = None;
     let mut preview_cache = None;
     let startup = if startup
@@ -1924,6 +1971,7 @@ pub fn run() -> Result<()> {
         watch_generation: 0,
         pending_change: None,
         folder_scan: false,
+        hot,
     };
     event_loop.run_app(&mut app)?;
     app.fatal.map_or(Ok(()), Err)

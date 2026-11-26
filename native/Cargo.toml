@@ -4,3 +4,10 @@ members = ["step", "triangulate", "nurbs", "cdt", "meshopt_decode"]
 
 [profile.release]
 codegen-units = 1
+
+# Fast incremental builds for scripts/hot.py. Optimized enough to judge
+# interaction and rendering, without release's single-unit codegen.
+[profile.hot]
+inherits = "release"
+codegen-units = 256
+incremental = true
