@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use winit::{
@@ -42,6 +42,31 @@ use self::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Opt-in frame trace for diagnosing presentation: `VTX_FRAME_TRACE=1`.
+/// One line per presented frame or notable loop event, with milliseconds
+/// since process start, on stderr.
+fn trace(what: std::fmt::Arguments<'_>) {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<Option<Instant>> = OnceLock::new();
+    if let Some(start) = ENABLED.get_or_init(|| {
+        std::env::var_os("VTX_FRAME_TRACE").map(|_| Instant::now())
+    }) {
+        eprintln!("vtx_trace {:9.3} {}", start.elapsed().as_secs_f64() * 1000., what);
+    }
+}
+
+/// Hover highlights persist while the pointer is within this many logical
+/// pixels of the edge (the pick radius is 10).
+const HOVER_KEEP_RADIUS: f64 = 12.;
+/// Search for a hover edge once the wheel has been still this long. Each
+/// search rebuilds the screen-space edge cache for the new view.
+const WHEEL_SETTLE: Duration = Duration::from_millis(120);
+/// When launched with a file, wait this long after GPU setup for the model,
+/// so a quick import appears complete instead of after an "Opening" frame.
+/// Equal to the UI's busy-notice delay, so a slower import is revealed
+/// with "Opening …" already showing, never an empty canvas.
+const STARTUP_MODEL_GRACE: Duration = Duration::from_millis(250);
 
 const EMPTY_TITLE: &str = if cfg!(target_os = "macos") {
     "VTX  ·  Drop a 3D file or press ⌘O"
@@ -138,6 +163,8 @@ struct Viewer {
     navigation: navigation::Settings,
     middle_clicks: navigation::Clicks,
     first_frame: Option<Instant>,
+    /// While the window is still hidden: when to reveal it at the latest.
+    reveal: Option<Instant>,
     ui: Option<ui::Ui>,
     ui_enabled: bool,
     ui_repaint: Option<Instant>,
@@ -171,14 +198,22 @@ impl Viewer {
         event_loop: &ActiveEventLoop,
         preview_parent: Option<usize>,
         cache: Option<PathBuf>,
+        opening: Option<String>,
     ) -> Result<Self> {
         let icon =
             image::load_from_memory(include_bytes!("../../../../assets/vtx-64.png"))?.into_rgba8();
         let icon = winit::window::Icon::from_rgba(icon.into_raw(), 64, 64)?;
+        let title = opening
+            .as_ref()
+            .map_or_else(|| EMPTY_TITLE.to_owned(), |name| format!("VTX  ·  Opening {name}…"));
+        // A standalone window stays hidden until its first complete frame is
+        // presented: no blank window during GPU setup, no initial size jump.
         let attributes = Window::default_attributes()
-            .with_title(EMPTY_TITLE)
+            .with_title(title)
             .with_window_icon(Some(icon))
-            .with_inner_size(LogicalSize::new(1100, 760));
+            .with_inner_size(LogicalSize::new(1100, 760))
+            .with_visible(preview_parent.is_some());
+        let grace = if opening.is_some() { STARTUP_MODEL_GRACE } else { Duration::ZERO };
         #[cfg(windows)]
         let embedded = preview_parent
             .map(|parent| embedded::EmbeddedPreview::new(parent, cache))
@@ -192,10 +227,13 @@ impl Viewer {
         #[cfg(not(windows))]
         let _ = (preview_parent, cache);
         let window = Arc::new(event_loop.create_window(attributes)?);
+        trace(format_args!("window created {:?}", window.inner_size()));
         let size = window.inner_size();
         let (surface, config, renderer) = render::initialize(|instance| {
+            trace(format_args!("instance"));
             let surface = instance.create_surface(window.clone())?;
             let adapter = render::adapter(instance, Some(&surface))?;
+            trace(format_args!("adapter {:?}", adapter.get_info().name));
             let mut config = surface
                 .get_default_config(&adapter, size.width.max(1), size.height.max(1))
                 .ok_or("The GPU has no compatible window format")?;
@@ -207,11 +245,28 @@ impl Viewer {
             {
                 config.format = format;
             }
+            // Frames cost about a millisecond; a deeper queue only adds input
+            // latency. Vsync (FIFO) is kept, so a drag cannot spin the GPU.
+            config.desired_maximum_frame_latency = 1;
             let renderer = Renderer::new(&adapter, config.format)?;
+            trace(format_args!("renderer {:?}", config.present_mode));
             Ok((surface, config, renderer))
         })?;
         surface.configure(&renderer.uploader.device, &config);
+        trace(format_args!("surface configured"));
         let depth = renderer.depth(config.width, config.height);
+        // Build the interface before the first frame. Creating it lazily
+        // showed a bare window, then the model, then the toolbar a frame later.
+        let ui_enabled = preview_parent.is_none();
+        let ui = ui_enabled.then(|| {
+            let mut ui = ui::Ui::new(&window, &renderer.uploader.device, config.format);
+            if let Some(name) = opening {
+                ui.activity = ui::Activity::opening(name);
+            }
+            ui
+        });
+        // Measured from GPU readiness: the model import runs in parallel.
+        let reveal = (preview_parent.is_none()).then(|| Instant::now() + grace);
         window.request_redraw();
         Ok(Self {
             window,
@@ -227,8 +282,9 @@ impl Viewer {
             navigation: navigation::Settings::load(),
             middle_clicks: navigation::Clicks::default(),
             first_frame: None,
-            ui: None,
-            ui_enabled: preview_parent.is_none(),
+            reveal,
+            ui,
+            ui_enabled,
             ui_repaint: None,
             name: "Open a model".into(),
             model_identity: None,
@@ -267,7 +323,31 @@ impl Viewer {
             self.window.request_redraw();
         }
     }
-    fn queue_hover(&mut self) {
+    /// Keep the hover highlight exactly while the pointer is on its edge.
+    /// A highlight left behind a moving pointer, or dropped and restored
+    /// around a camera step, reads as a flash.
+    fn revalidate_hover(&mut self) {
+        let (Some(ui), Some(scene)) = (self.ui.as_mut(), self.scene.as_ref()) else {
+            return;
+        };
+        let Some(feature) = &ui.tools.hovered else {
+            return;
+        };
+        // Slightly wider than the pick radius, so the highlight does not
+        // toggle while the pointer sits on the boundary.
+        let reach = HOVER_KEEP_RADIUS * self.window.scale_factor();
+        let size = [self.config.width, self.config.height];
+        let camera = &self.camera;
+        let keep = self.cursor.is_some_and(|p| {
+            edges::screen_distance(feature, camera, scene, size, [p.x, p.y]) <= reach
+        });
+        if !keep {
+            ui.tools.hovered = None;
+            self.window.request_redraw();
+        }
+    }
+
+    fn queue_hover(&mut self, delay: std::time::Duration, restart: bool) {
         if self.ui.is_none() || self.scene.is_none() || self.dragging.is_some()
             || self.scene.as_ref().is_some_and(|s| s.raster_size.is_some()) {
             return;
@@ -293,8 +373,12 @@ impl Viewer {
                 p.x.clamp(0., self.config.width.saturating_sub(1) as f64) as u32,
                 p.y.clamp(0., self.config.height.saturating_sub(1) as f64) as u32,
             ]);
-            self.hover_due
-                .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(32));
+            let due = Instant::now() + delay;
+            if restart {
+                self.hover_due = Some(due);
+            } else {
+                self.hover_due.get_or_insert(due);
+            }
         }
     }
 
@@ -304,14 +388,10 @@ impl Viewer {
             return Ok(());
         }
         let frame = self.surface.get_current_texture()?;
+        // Measured after acquire, so vsync waits are not counted as work.
+        let frame_started = Instant::now();
         let view = frame.texture.create_view(&Default::default());
-        if self.screen_edges.as_ref().is_some_and(|cache| {
-            !cache.matches(&self.camera, [self.config.width, self.config.height])
-        }) {
-            if let Some(ui) = &mut self.ui {
-                ui.tools.hovered = None;
-            }
-        }
+        self.revalidate_hover();
         let explode = self.camera.explode;
         let legacy_explode = self.camera.legacy_explode;
         let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
@@ -384,6 +464,14 @@ impl Viewer {
         self.renderer.uploader.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         frame.present();
+        trace(format_args!(
+            "present scene={} ui={} {}x{} cpu={:.2}ms",
+            self.scene.is_some(),
+            self.ui.is_some(),
+            self.config.width,
+            self.config.height,
+            frame_started.elapsed().as_secs_f64() * 1000.
+        ));
         if let (Some(ui), Some(frame)) = (&mut self.ui, ui_frame) {
             let delay = frame
                 .output
@@ -398,7 +486,7 @@ impl Viewer {
         // egui's hit regions reflect the current pointer only after this
         // frame. Recheck a move once, without scheduling an idle hover loop.
         if std::mem::take(&mut self.hover_recheck) {
-            self.queue_hover();
+            self.queue_hover(std::time::Duration::ZERO, false);
         }
         if let (Some(at), Some(scene)) = (self.pick_at.take(), &self.scene) {
             self.pick_context = Some(ui::PickContext {
@@ -494,19 +582,35 @@ impl Viewer {
                 }
             }
         }
-        if self.ui_enabled && self.ui.is_none() {
-            let mut ui = ui::Ui::new(
-                &self.window,
-                &self.renderer.uploader.device,
-                self.config.format,
-            );
-            if let Some((path, stamp)) = &self.model_identity {
-                ui.tools.markup.set_model(path.clone(), *stamp);
-            }
-            self.ui = Some(ui);
-            self.window.request_redraw();
-        }
         Ok(())
+    }
+
+    /// Present a complete frame to the hidden window, then show it. A hidden
+    /// window receives no paint requests, so the frame is drawn directly.
+    fn reveal_now(&mut self) {
+        if self.reveal.take().is_none() {
+            return;
+        }
+        for _ in 0..2 {
+            match self.redraw() {
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    self.resize(self.window.inner_size());
+                }
+                _ => break,
+            }
+        }
+        self.window.set_visible(true);
+        trace(format_args!("revealed"));
+        self.window.request_redraw();
+    }
+
+    fn set_activity(&mut self, activity: ui::Activity) {
+        if let Some(ui) = &mut self.ui {
+            if ui.activity != activity {
+                ui.activity = activity;
+                self.window.request_redraw();
+            }
+        }
     }
 
     fn show_error(&self, name: &str, error: &str) {
@@ -514,6 +618,21 @@ impl Viewer {
         let message = error.lines().next().unwrap_or("Unable to open model");
         self.window
             .set_title(&format!("VTX  ·  {}  ·  {}", name, message));
+    }
+
+    /// An open or reload failed: say so in the window, not only the title.
+    fn open_failed(&mut self, name: &str, error: &str) {
+        self.show_error(name, error);
+        let message = error.lines().next().unwrap_or("Unable to open model");
+        self.set_activity(ui::Activity::Failed {
+            name: name.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+
+    fn opening(&mut self, name: &str, verb: &str) {
+        self.window.set_title(&format!("VTX  ·  {verb} {name}…"));
+        self.set_activity(ui::Activity::opening(name.to_owned()));
     }
 
     fn parts_visibility_changed(&mut self) {
@@ -631,20 +750,18 @@ impl App {
         if self.loading {
             return;
         }
-        let Some(viewer) = self.viewer.as_ref() else {
+        let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
         if !viewer.confirm_discard_markup() {
             return;
         }
         let name = model_name(&path);
-        viewer
-            .window
-            .set_title(&format!("VTX  ·  Opening {}…", name));
+        viewer.opening(&name, "Opening");
         let uploader = UploadTarget::ready(viewer.renderer.uploader.clone());
         if let Err(error) = self.start_load(path, uploader) {
-            if let Some(viewer) = &self.viewer {
-                viewer.show_error(&name, &error.to_string());
+            if let Some(viewer) = &mut self.viewer {
+                viewer.open_failed(&name, &error.to_string());
             }
         }
     }
@@ -653,7 +770,7 @@ impl App {
         if self.loading {
             return;
         }
-        let (Some(viewer), Some(path)) = (self.viewer.as_ref(), self.current_file.clone()) else {
+        let (Some(viewer), Some(path)) = (self.viewer.as_mut(), self.current_file.clone()) else {
             return;
         };
         if automatic {
@@ -666,10 +783,10 @@ impl App {
         self.pending_change = None;
         let name = model_name(&path);
         let uploader = UploadTarget::ready(viewer.renderer.uploader.clone());
-        viewer.window.set_title(&format!("VTX  ·  Reloading {name}…"));
+        viewer.opening(&name, "Reloading");
         match self.start_load(path, uploader) {
             Ok(()) => self.reload_in_progress = Some(automatic),
-            Err(error) => self.viewer.as_ref().unwrap().show_error(&name, &error.to_string()),
+            Err(error) => self.viewer.as_mut().unwrap().open_failed(&name, &error.to_string()),
         }
     }
 
@@ -738,39 +855,49 @@ impl App {
 
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        trace(format_args!("resumed"));
         if self.viewer.is_none() {
             let startup = self.startup.take().map(|path| {
                 let name = model_name(&path);
                 let (sender, uploader) = UploadTarget::deferred();
                 (name, self.start_load(path, uploader).map(|()| sender))
             });
-            let viewer =
-                match Viewer::new(event_loop, self.preview_parent, self.preview_cache.clone()) {
-                    Ok(viewer) => viewer,
-                    Err(error) => {
-                        self.fatal = Some(error);
-                        event_loop.exit();
-                        return;
-                    }
-                };
+            let opening = startup
+                .as_ref()
+                .filter(|(_, result)| result.is_ok())
+                .map(|(name, _)| name.clone());
+            let mut viewer = match Viewer::new(
+                event_loop,
+                self.preview_parent,
+                self.preview_cache.clone(),
+                opening,
+            ) {
+                Ok(viewer) => viewer,
+                Err(error) => {
+                    self.fatal = Some(error);
+                    event_loop.exit();
+                    return;
+                }
+            };
             if let Some((name, result)) = startup {
                 match result {
                     Ok(sender) => {
-                        viewer
-                            .window
-                            .set_title(&format!("VTX  ·  Opening {}…", name));
                         let _ = sender.send(viewer.renderer.uploader.clone());
                     }
-                    Err(error) => viewer.show_error(&name, &error.to_string()),
+                    Err(error) => viewer.open_failed(&name, &error.to_string()),
                 }
             }
+            trace(format_args!("viewer ready"));
             self.viewer = Some(viewer);
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         let loaded = match event {
-            Event::Loaded(loaded) => loaded,
+            Event::Loaded(loaded) => {
+                trace(format_args!("loaded {}", loaded.name));
+                loaded
+            }
             Event::FileChanged(generation, stamp) => {
                 if generation == self.watch_generation {
                     self.pending_change = (Some(stamp) != self.current_stamp).then_some(stamp);
@@ -811,10 +938,12 @@ impl ApplicationHandler<Event> for App {
         if reload == Some(true) && viewer.ui.as_ref().is_some_and(|ui| ui.tools.markup.unsaved()) {
             self.pending_change = loaded.model_stamp;
             viewer.window.set_title(&format!("VTX  ·  {}", viewer.name));
+            viewer.set_activity(ui::Activity::Idle);
             return;
         }
         match loaded.result {
             Ok(scene) => {
+                viewer.set_activity(ui::Activity::Idle);
                 let mut title = format!("VTX  ·  {}", loaded.name);
                 if scene.triangles > 0 {
                     title.push_str(&format!("  ·  {} triangles", scene.triangles));
@@ -916,6 +1045,7 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.scene_dirty = true;
                 viewer.window.request_redraw();
+                viewer.reveal_now();
                 if self.watch_enabled {
                     self.reset_watch();
                 }
@@ -925,21 +1055,25 @@ impl ApplicationHandler<Event> for App {
                     self.fatal = Some(Box::new(error));
                     event_loop.exit();
                 } else {
-                    viewer.show_error(&loaded.name, &error.message);
+                    viewer.open_failed(&loaded.name, &error.message);
+                    viewer.reveal_now();
                 }
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(viewer) = &mut self.viewer {
+            if viewer.reveal.is_some_and(|at| at <= Instant::now()) {
+                viewer.reveal_now();
+            }
+        }
         if self.pending_change.is_some() {
             self.reload(true);
         }
-        let first_view = self
-            .viewer
-            .as_ref()
-            .is_some_and(|v| v.ui_enabled && v.ui.is_some() && v.first_frame.is_none())
-            && !self.loading;
+        let first_view = self.viewer.as_ref().is_some_and(|v| {
+            v.ui_enabled && v.ui.is_some() && v.reveal.is_none() && v.first_frame.is_none()
+        }) && !self.loading;
         let manual = self
             .viewer
             .as_mut()
@@ -1148,8 +1282,13 @@ impl ApplicationHandler<Event> for App {
                                 .as_ref()
                                 .is_none_or(|cache| !cache.matches(camera, size))
                             {
-                                viewer.screen_edges =
-                                    Some(edges::ScreenEdges::new(index, camera, scene, size));
+                                let built = edges::ScreenEdges::new(index, camera, scene, size);
+                                trace(format_args!(
+                                    "screen edges {} features {:.2} ms",
+                                    index.features.len(),
+                                    built.build_ms
+                                ));
+                                viewer.screen_edges = Some(built);
                             }
                             viewer.hover_queue = viewer.screen_edges.as_ref().unwrap().nearest(
                                 index,
@@ -1172,7 +1311,11 @@ impl ApplicationHandler<Event> for App {
                     viewer.ui_repaint = None;
                     viewer.window.request_redraw();
                 }
-                let deadline = if viewer.pending_pick.is_some() || viewer.feature_job.is_some() {
+                // A one-pixel pick completes in well under a millisecond, so a
+                // coarse poll would dominate hover latency.
+                let deadline = if viewer.pending_pick.is_some() {
+                    Some(Instant::now() + std::time::Duration::from_millis(2))
+                } else if viewer.feature_job.is_some() {
                     Some(Instant::now() + std::time::Duration::from_millis(8))
                 } else {
                     match (viewer.ui_repaint, viewer.hover_due) {
@@ -1233,7 +1376,8 @@ impl ApplicationHandler<Event> for App {
                 ));
             }
         }
-        if let Some(deadline) = self.updater.deadline() {
+        let reveal = self.viewer.as_ref().and_then(|v| v.reveal);
+        for deadline in [self.updater.deadline(), reveal].into_iter().flatten().copied() {
             use winit::event_loop::ControlFlow;
             match event_loop.control_flow() {
                 ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -1246,6 +1390,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::AxisMotion { .. }) {
+            trace(format_args!("event {event:?}"));
+        }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
@@ -1616,8 +1763,10 @@ impl ApplicationHandler<Event> for App {
                     }
                     viewer.scene_dirty = true;
                     viewer.window.request_redraw();
+                } else {
+                    viewer.revalidate_hover();
                 }
-                viewer.queue_hover();
+                viewer.queue_hover(std::time::Duration::ZERO, false);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
@@ -1639,10 +1788,11 @@ impl ApplicationHandler<Event> for App {
                     );
                 }
                 viewer.scene_dirty = true;
-                if let Some(ui) = &mut viewer.ui {
-                    ui.tools.hovered = None;
-                }
-                viewer.queue_hover();
+                // Zoom is anchored at the pointer, so the edge under it usually
+                // stays under it. Recheck rather than drop the highlight, and
+                // search again once the wheel settles instead of every notch.
+                viewer.revalidate_hover();
+                viewer.queue_hover(WHEEL_SETTLE, true);
                 viewer.window.request_redraw();
             }
             _ => (),
@@ -1712,6 +1862,9 @@ pub fn run() -> Result<()> {
     }
     if startup.as_deref().is_some_and(|arg| arg == "--bench-open") {
         return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
+    }
+    if startup.as_deref().is_some_and(|arg| arg == "--bench-stability") {
+        return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
     }
     if startup.as_deref().is_some_and(|arg| arg == "--ui-check") {
         let model = args

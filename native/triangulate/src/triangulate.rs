@@ -436,7 +436,10 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
     for face in faces {
         let start = mesh.verts.len();
         if let Err(err) = advanced_face(s, face.cast(), mesh, stats) {
-            error!("Failed to triangulate {:?}: {}", s[*face], err);
+            stats.num_errors += 1;
+            mesh.verts.truncate(start);
+            error!("Failed to triangulate face #{}: {}", face.0, err);
+            continue;
         }
         let color = style.with_item(face.0).inherited;
         mesh.has_colors |= color.is_some();
@@ -449,8 +452,10 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
 fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                  stats: &mut Stats) -> Result<(), Error>
 {
-    let face = s.entity(f).expect("Could not get AdvancedFace");
     stats.num_faces += 1;
+    let Some(face) = s.entity(f) else {
+        return Err(Error::MissingAdvancedFace);
+    };
 
     let mut checkpoint = stats.face_times.as_ref().map(|_| std::time::Instant::now());
     let mut mark = |phase: usize| {
@@ -534,6 +539,11 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     let bonus_points = pts.len();
     surf.add_steiner_points(&mut pts, &mut mesh.verts);
     mark(2);
+    if mesh.verts[v_start..].iter().any(|v| {
+        v.pos.iter().any(|&coordinate| !(coordinate as f32).is_finite())
+    }) || pts.iter().any(|point| !point.0.is_finite() || !point.1.is_finite()) {
+        return Err(Error::InvalidFacePosition);
+    }
     let debug_points = SAVE_PANIC_SVGS.then(|| pts.clone());
     let result = std::panic::catch_unwind(|| {
         let mut pts = pts;
@@ -582,6 +592,7 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
             error!("Got error while triangulating {}: {:?}",
                    face.face_geometry.0, e);
             stats.num_errors += 1;
+            mesh.verts.truncate(v_start);
         },
         Err(e) => {
             error!("Got panic while triangulating {}: {:?}",
@@ -592,6 +603,7 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                     .expect("Could not save debug SVG");
             }
             stats.num_panics += 1;
+            mesh.verts.truncate(v_start);
         }
     }
     // Flip normals of new vertices, depending on the same_sense flag

@@ -93,7 +93,7 @@ impl<'a> StepFile<'a> {
                     compact
                 })
                 .collect();
-            return chunks.concat();
+                return repair_legacy_text(chunks.concat());
         }
 
         let mut out = Vec::with_capacity(data.len());
@@ -114,7 +114,7 @@ impl<'a> StepFile<'a> {
             }
             i += 1;
         }
-        out
+        repair_legacy_text(out)
     }
 
     /// Splits a STEP file into individual blocks.  The input must be pre-processed
@@ -124,10 +124,18 @@ impl<'a> StepFile<'a> {
         let mut i = 0;
         let mut start = 0;
         while i < data.len() {
-            let next = memchr2(b'\'', b';', &data[i..]).unwrap();
+            let Some(next) = memchr2(b'\'', b';', &data[i..]) else {
+                break;
+            };
             match data[i + next] {
                 // Skip over quoted blocks
-                b'\'' => i += next + memchr(b'\'', &data[i + next..]).unwrap() + 1,
+                b'\'' => {
+                    let content = i + next + 1;
+                    let Some(close) = memchr(b'\'', &data[content..]) else {
+                        break;
+                    };
+                    i = content + close + 1;
+                }
                 b';' => {
                     blocks.push(&data[start..=(i + next)]);
 
@@ -141,8 +149,24 @@ impl<'a> StepFile<'a> {
     }
 
     pub fn entity<T: FromEntity<'a>>(&'a self, i: Id<T>) -> Option<&'a T> {
-        T::try_from_entity(&self.0[i.0])
+        self.0.get(i.0).and_then(T::try_from_entity)
     }
+}
+
+fn repair_legacy_text(bytes: Vec<u8>) -> Vec<u8> {
+    // Some exporters write Latin-1 bytes directly in labels. Keep valid
+    // UTF-8 spans and promote only the invalid bytes to Unicode.
+    let mut chunks = bytes.utf8_chunks();
+    let Some(first) = chunks.next() else { return bytes };
+    if first.invalid().is_empty() {
+        return bytes;
+    }
+    let mut output = String::with_capacity(bytes.len());
+    for chunk in std::iter::once(first).chain(chunks) {
+        output.push_str(chunk.valid());
+        output.extend(chunk.invalid().iter().copied().map(char::from));
+    }
+    output.into_bytes()
 }
 
 impl<'a, T> std::ops::Index<Id<T>> for StepFile<'a> {
@@ -160,6 +184,13 @@ pub trait FromEntity<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_face_labels_and_quoted_semicolons_keep_face_entities() {
+        let flat = StepFile::strip_flatten(b"DATA; #1=ADVANCED_FACE('n\xb0;77',(#2),#3,.T.); ENDSEC;");
+        let step = StepFile::parse(&flat);
+        assert!(matches!(step.0[1], Entity::AdvancedFace(_)));
+    }
 
     #[test]
     fn direct_index_preserves_sparse_slots_and_last_declaration() {

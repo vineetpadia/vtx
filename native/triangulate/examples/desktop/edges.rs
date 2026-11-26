@@ -217,6 +217,32 @@ fn clipped(camera: &Camera, p: P) -> bool {
             .sum::<f64>()
             > f64::from(camera.clip[3])
 }
+/// Shortest screen distance, in physical pixels, from `pointer` to the
+/// visible (unclipped, projectable) part of a feature's paths.
+pub fn screen_distance(
+    feature: &Feature,
+    camera: &Camera,
+    scene: &Scene,
+    size: [u32; 2],
+    pointer: [f64; 2],
+) -> f64 {
+    let mut best = f64::INFINITY;
+    for path in feature.paths() {
+        let mut previous: Option<[f64; 2]> = None;
+        for &p in path.iter() {
+            let point = if clipped(camera, p) { None } else { project(camera, scene, size, p) };
+            if let (Some(a), Some(b)) = (previous, point) {
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let t = (((pointer[0] - a[0]) * d[0] + (pointer[1] - a[1]) * d[1])
+                    / (d[0] * d[0] + d[1] * d[1]).max(1e-20))
+                .clamp(0., 1.);
+                best = best.min((pointer[0] - a[0] - t * d[0]).hypot(pointer[1] - a[1] - t * d[1]));
+            }
+            previous = point;
+        }
+    }
+    best
+}
 struct Segment {
     a: [f64; 2],
     b: [f64; 2],

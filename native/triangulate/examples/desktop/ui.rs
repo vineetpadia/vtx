@@ -11,15 +11,65 @@ use winit::{event::WindowEvent, window::Window};
 
 const INK: Color32 = Color32::from_rgb(28, 39, 53);
 const ACCENT: Color32 = Color32::from_rgb(0, 124, 168);
+/// Work shorter than this is never announced; it would only flash.
+const BUSY_NOTICE: std::time::Duration = std::time::Duration::from_millis(250);
 pub fn schedule_repaint(event: &WindowEvent, repaint: bool) -> bool {
     repaint && !matches!(event, WindowEvent::RedrawRequested)
+}
+/// The header every tool panel shares: title at left, close at right.
+/// Returns true when the close control was clicked.
+pub(super) fn panel_header(ui: &mut egui::Ui, title: &str, close_hint: &str) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(15.));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = close_button(ui).on_hover_text(close_hint).clicked();
+        });
+    });
+    ui.add_space(5.);
+    close
+}
+/// A panel's close control: a plain glyph with a hover tint, not a box.
+pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new("×").size(17.).color(Color32::from_gray(110)))
+            .frame(false)
+            .min_size(Vec2::splat(22.)),
+    )
 }
 fn tool_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::WHITE)
         .stroke(egui::Stroke::new(1., Color32::from_gray(224)))
-        .corner_radius(9)
         .inner_margin(14)
+}
+/// What the viewer is doing with files. Lives on `Ui`, which survives model
+/// loads, unlike `Tools`.
+#[derive(Clone, Default, PartialEq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    Opening { name: String, since: std::time::Instant },
+    Failed { name: String, message: String },
+}
+impl Activity {
+    pub fn opening(name: String) -> Self {
+        Self::Opening { name, since: std::time::Instant::now() }
+    }
+    /// The opening state is shown only once loading is perceptible; a fast
+    /// open goes straight from the previous view to the new model.
+    fn opening_shown(&self, ctx: &egui::Context) -> Option<&str> {
+        let Self::Opening { name, since } = self else {
+            return None;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= BUSY_NOTICE {
+            Some(name)
+        } else {
+            ctx.request_repaint_after(BUSY_NOTICE - elapsed);
+            None
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -60,6 +110,7 @@ pub struct Tools {
     pub edge_discovery: bool,
     pub snap: bool,
     pub serial: u64,
+    busy_since: Option<std::time::Instant>,
     deferred: Option<(Option<[f32; 3]>, PickContext)>,
     pub(super) axis: usize,
     position: f32,
@@ -96,6 +147,7 @@ impl Default for Tools {
             edge_discovery: false,
             snap: true,
             serial: 0,
+            busy_since: None,
             deferred: None,
             axis: 0,
             position: 0.5,
@@ -306,39 +358,67 @@ impl Tools {
         camera: &mut Camera,
         size: [u32; 2],
         name: &str,
+        activity: &Activity,
     ) -> bool {
         let mut changed = false;
         let old_explode = camera.explode;
         let old_explode_layout = camera.legacy_explode;
         self.dragging_explode = false;
         let available = scene.is_some();
+        let opening = activity.opening_shown(ctx);
         if !available {
+            let (title, detail) = match activity {
+                Activity::Idle => (
+                    "Open a model".to_owned(),
+                    "Drop a model or drawing here, or use Open above.".to_owned(),
+                ),
+                Activity::Opening { .. } => match opening {
+                    Some(file) => (format!("Opening {file}…"), String::new()),
+                    // Too early to announce: keep the canvas quiet.
+                    None => (" ".to_owned(), String::new()),
+                },
+                Activity::Failed { name, message } => {
+                    (format!("Couldn’t open {name}"), message.clone())
+                }
+            };
             egui::Area::new(egui::Id::new("empty-state"))
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .interactable(false)
                 .show(ctx, |ui| {
+                    ui.set_max_width(520.);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("Open a model").size(23.).color(INK));
+                        ui.label(RichText::new(title).size(23.).color(INK));
+                        // Reserve the detail line in every state so the title
+                        // does not shift when loading begins or ends.
                         ui.add_space(7.);
                         ui.label(
-                            RichText::new("Drop a model or drawing here, or use Open above.")
+                            RichText::new(if detail.is_empty() { " " } else { &detail })
                                 .size(13.)
                                 .color(Color32::from_gray(120)),
                         );
                     });
                 });
         }
+        // The panel's own separator draws the single hairline under the bar.
         egui::TopBottomPanel::top("toolbar")
             .exact_height(48.)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1., Color32::from_gray(233))),
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("VTX").strong().color(INK).size(15.));
+                    // One visual language for every toolbar command: quiet
+                    // text at rest, a tint on hover, accent when active.
+                    let widgets = &mut ui.style_mut().visuals.widgets;
+                    widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                    // Fix the row height first, so the wordmark is centered
+                    // on the buttons that follow rather than on itself.
+                    ui.set_min_height(ui.spacing().interact_size.y.max(26.));
+                    ui.label(RichText::new("VTX").strong().color(INK).size(14.));
                     ui.add_space(10.);
                     if ui
                         .button("Open")
@@ -497,12 +577,28 @@ impl Tools {
                                 ui.close();
                             }
                         });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(name).color(Color32::from_gray(120)).size(12.),
-                            )
-                            .truncate(),
+                        // The canvas already says what is happening when no
+                        // model is open; the toolbar only names the file.
+                        let quiet = Color32::from_gray(120);
+                        let (label, color, detail) = match activity {
+                            Activity::Opening { .. } if available && opening.is_some() => {
+                                (format!("Opening {}…", opening.unwrap_or_default()), quiet, None)
+                            }
+                            Activity::Failed { name: file, message } if available => (
+                                format!("Couldn’t open {file}"),
+                                Color32::from_rgb(160, 95, 10),
+                                Some(message.as_str()),
+                            ),
+                            _ if available => (name.to_owned(), quiet, None),
+                            _ => (String::new(), quiet, None),
+                        };
+                        let response = ui.add(
+                            egui::Label::new(RichText::new(label).color(color).size(12.))
+                                .truncate(),
                         );
+                        if let Some(detail) = detail {
+                            response.on_hover_text(detail);
+                        }
                     });
                 });
             });
@@ -521,19 +617,9 @@ impl Tools {
                 .resizable(false)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Measure").strong().size(15.));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Close measure")
-                                .clicked()
-                            {
-                                self.measure = false;
-                            }
-                        });
-                    });
-                    ui.add_space(5.);
+                    if panel_header(ui, "Measure", "Close measure · Esc") {
+                        self.measure = false;
+                    }
                     let old = self.mode;
                     egui::ComboBox::from_id_salt("measurement-mode")
                         .width(235.)
@@ -617,7 +703,7 @@ impl Tools {
                             if self.mode == Mode::Edge && self.pair.is_some() {
                                 let (scale,suffix)=self.scale(scene);
                                 let mut remove=None;
-                                for (i,f) in self.selected_edges.iter().enumerate(){ui.horizontal(|ui|{ui.label(RichText::new(format!("Edge {} · {:.3} {suffix}",i+1,f.length()*scale)).color(if i==0{ACCENT}else{Color32::from_rgb(0,139,98)}));if ui.small_button("×").on_hover_text("Remove edge").clicked(){remove=Some(i);}});}
+                                for (i,f) in self.selected_edges.iter().enumerate(){ui.horizontal(|ui|{ui.label(RichText::new(format!("Edge {} · {:.3} {suffix}",i+1,f.length()*scale)).color(if i==0{ACCENT}else{Color32::from_rgb(0,139,98)}));if close_button(ui).on_hover_text("Remove edge").clicked(){remove=Some(i);}});}
                                 if let Some(i)=remove{let f=self.selected_edges[i].clone();self.select_edge(Some(f),true);}
                                 if let Some(pair)=&self.pair {
                                     if let Some(angle)=pair.angle {ui.label(format!("Acute angle  {angle:.2}°"));}
@@ -747,16 +833,29 @@ impl Tools {
                                     .color(Color32::from_rgb(145, 100, 25)),
                             );
                         }
-                        if self.indexing {
-                            ui.label("Finding edges…");
-                        } else if self.pending {
-                            ui.label("Reading surface…");
-                        } else if !self.message.is_empty() {
-                            ui.label(&self.message);
+                        // A surface read usually completes within a frame or
+                        // two. Announce work only once it is perceptible, and
+                        // keep the row reserved so the panel never jumps.
+                        let busy = self.indexing || self.pending;
+                        let now = std::time::Instant::now();
+                        let since = *self.busy_since.get_or_insert(now);
+                        if !busy {
+                            self.busy_since = None;
                         }
-                    }
-                    if ui.small_button("Done").clicked() {
-                        self.measure = false;
+                        let shown = busy && now.duration_since(since) >= BUSY_NOTICE;
+                        if busy && !shown {
+                            ctx.request_repaint_after(BUSY_NOTICE - now.duration_since(since));
+                        }
+                        let status = if shown && self.indexing {
+                            "Finding edges…"
+                        } else if shown {
+                            "Reading surface…"
+                        } else if busy {
+                            ""
+                        } else {
+                            self.message.as_str()
+                        };
+                        ui.label(if status.is_empty() { " " } else { status });
                     }
                 });
         }
@@ -772,39 +871,24 @@ impl Tools {
                 .resizable(false)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Section").strong().size(15.));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Close section")
-                                .clicked()
-                            {
-                                self.section = false;
-                                changed = true;
-                            }
-                        });
-                    });
-                    ui.add_space(5.);
+                    if panel_header(ui, "Section", "Close section · S") {
+                        self.section = false;
+                        changed = true;
+                    }
                     ui.horizontal(|ui| {
                         for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
                             changed |= ui.selectable_value(&mut self.axis, i, *label).changed();
                         }
                         changed |= ui.checkbox(&mut self.flip, "Flip").changed();
                     });
+                    ui.spacing_mut().slider_width = ui.available_width();
                     changed |= ui
                         .add(egui::Slider::new(&mut self.position, 0.0..=1.0).show_value(false))
                         .changed();
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Look at cut").clicked() {
-                            camera.look_at_cut(self.axis, self.flip);
-                            changed = true;
-                        }
-                        if ui.small_button("Clear section").clicked() {
-                            self.section = false;
-                            changed = true;
-                        }
-                    });
+                    if ui.button("Look at cut").clicked() {
+                        camera.look_at_cut(self.axis, self.flip);
+                        changed = true;
+                    }
                 });
         }
         if let Some(scene) = scene {
@@ -1059,6 +1143,7 @@ pub struct Ui {
     pub update_state: super::updates::State,
     pub update_check: bool,
     pub update_restart: bool,
+    pub activity: Activity,
     painter: Painter,
 }
 impl Ui {
@@ -1072,7 +1157,13 @@ impl Ui {
         style.visuals.selection.bg_fill = Color32::from_rgb(224, 243, 249);
         style.visuals.selection.stroke = egui::Stroke::new(1., ACCENT);
         style.visuals.window_shadow = egui::epaint::Shadow::NONE;
-        style.visuals.window_corner_radius = egui::CornerRadius::same(9);
+        style.visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        style.visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        let widgets = &mut style.visuals.widgets;
+        for state in [&mut widgets.noninteractive, &mut widgets.inactive, &mut widgets.hovered,
+            &mut widgets.active, &mut widgets.open] {
+            state.corner_radius = egui::CornerRadius::ZERO;
+        }
         style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(246, 248, 250);
         style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1., Color32::from_gray(227));
@@ -1091,6 +1182,7 @@ impl Ui {
             update_state: super::updates::State::default(),
             update_check: false,
             update_restart: false,
+            activity: Activity::Idle,
             painter: Painter::new(device, format),
         }
     }
@@ -1136,7 +1228,7 @@ impl Ui {
         let ctx = self.ctx.clone();
         let mut changed = false;
         let output = ctx.run(raw, |ctx| {
-            changed |= self.tools.show(ctx, scene, camera, size, name);
+            changed |= self.tools.show(ctx, scene, camera, size, name, &self.activity);
             if self.tools.updates_open {
                 let mut updates_open = true;
                 egui::Window::new("Updates")
@@ -1414,7 +1506,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
-                tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test.sldprt");
+                tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test.sldprt", &Activity::Idle);
             });
         };
         run(vec![]);
@@ -1444,12 +1536,12 @@ mod tests {
         tools.axis = 2;
         tools.position = 0.25;
         let _ = ctx.run(Default::default(), |ctx| {
-            tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test");
+            tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test", &Activity::Idle);
         });
         assert_eq!(camera.clip, [0., 0., 1., 25.]);
         tools.flip = true;
         let _ = ctx.run(Default::default(), |ctx| {
-            tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test");
+            tools.show(ctx, Some(&scene), &mut camera, [1280, 832], "test", &Activity::Idle);
         });
         assert_eq!(camera.clip, [0., 0., -1., -25.]);
     }

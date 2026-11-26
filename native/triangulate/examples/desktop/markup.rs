@@ -377,7 +377,7 @@ impl Markup {
         let mut restore = None;
         let mut open = self.open;
         egui::Window::new("Annotations")
-            .open(&mut open)
+            .title_bar(false)
             .frame(frame)
             .anchor(egui::Align2::RIGHT_TOP, [-18., 66.])
             .default_width(248.)
@@ -387,6 +387,9 @@ impl Markup {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                if super::ui::panel_header(ui, "Annotations", "Close annotations") {
+                    open = false;
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -471,10 +474,10 @@ impl Markup {
                                     )
                                     .changed();
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Restore view").clicked() {
+                                    if ui.button("Restore view").clicked() {
                                         restore = Some(note.view);
                                     }
-                                    if ui.small_button("Delete").clicked() {
+                                    if ui.button("Delete").clicked() {
                                         delete = Some(index);
                                     }
                                 });
@@ -551,10 +554,10 @@ fn paint(ctx: &egui::Context, scene: &Scene, camera: &Camera, size: [u32; 2], no
     let target = rect.clamp(anchor);
     painter.line_segment([anchor, target], egui::Stroke::new(1.5, ink));
     painter.circle_filled(anchor, 3.5, ink);
-    painter.rect_filled(rect, 5., Color32::WHITE);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, Color32::WHITE);
     painter.rect_stroke(
         rect,
-        5.,
+        egui::CornerRadius::ZERO,
         egui::Stroke::new(1., ink),
         egui::StrokeKind::Inside,
     );

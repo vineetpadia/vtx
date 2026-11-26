@@ -378,6 +378,7 @@ impl Renderer {
                 required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
                 ..Default::default()
             }))?;
+        super::trace(format_args!("device"));
         let buffer_entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -1470,6 +1471,125 @@ pub fn bench_open(paths: &[std::path::PathBuf]) -> Result<()> {
             "position_bytes":scene.parts.iter().map(|p| p.positions.size()).sum::<u64>(),
             "index_bytes":scene.parts.iter().filter_map(|p| p.indices.as_ref()).map(|b| b.size()).sum::<u64>()}));
     }
+    Ok(())
+}
+
+/// Development measurement: steady-state frame cost and temporal stability of
+/// the CAD edge outlines. An outline that moves by a pixel with the camera is
+/// expected; one that appears or vanishes for a 0.2% zoom step is flicker.
+pub fn bench_stability(paths: &[std::path::PathBuf]) -> Result<()> {
+    let path = paths.first().ok_or("Usage: vtx --bench-stability MODEL")?;
+    struct Shutdown;
+    impl Drop for Shutdown { fn drop(&mut self) { super::cad_import::shutdown(); } }
+    let _shutdown = Shutdown;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let renderer = initialize(|instance| Renderer::new(&adapter(instance, None)?, format))?;
+    let scene = super::model::load(path, &UploadTarget::ready(renderer.uploader.clone()))?;
+    let (width, height) = (1920u32, 1080u32);
+    let aspect = width as f32 / height as f32;
+    let device = &renderer.uploader.device;
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("VTX stability benchmark"), size: extent(width, height),
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = color.create_view(&Default::default());
+    let depth = renderer.depth(width, height);
+    let frame = |camera: &Camera| -> Result<f64> {
+        let start = Instant::now();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &view, &depth, Some(&scene), camera, aspect, [width, height]);
+        let submission = renderer.uploader.queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::WaitForSubmissionIndex(submission))?;
+        Ok(start.elapsed().as_secs_f64() * 1000.)
+    };
+    let luma = |camera: &Camera| -> Result<Vec<u8>> {
+        frame(camera)?;
+        let pixels = read_rgba(device, &renderer.uploader.queue, &color, width, height)?;
+        Ok(pixels.chunks_exact(4).map(|p| ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8).collect())
+    };
+    let edge_mask = |camera: &Camera| -> Result<Vec<bool>> {
+        let with = luma(camera)?;
+        let mut plain = camera.clone();
+        plain.edges = false;
+        let without = luma(&plain)?;
+        Ok(with.iter().zip(&without).map(|(a, b)| i32::from(*b) - i32::from(*a) > 24).collect())
+    };
+    let (w, h) = (width as usize, height as usize);
+    let near = |mask: &[bool], x: usize, y: usize| {
+        (y.saturating_sub(1)..=(y + 1).min(h - 1))
+            .any(|yy| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|xx| mask[yy * w + xx]))
+    };
+    let isolated = |mask: &[bool]| {
+        (1..h - 1).flat_map(|y| (1..w - 1).map(move |x| (x, y))).filter(|&(x, y)| {
+            mask[y * w + x] && (y - 1..=y + 1)
+                .flat_map(|yy| (x - 1..=x + 1).map(move |xx| (xx, yy)))
+                .filter(|&(xx, yy)| (xx, yy) != (x, y) && mask[yy * w + xx]).count() <= 1
+        }).count()
+    };
+    let mut base = Camera::default();
+    base.fit(&scene, aspect);
+    let mut states = Vec::new();
+    for (name, zoom, pitch) in [("fit", 1.0f32, 0.0f32), ("zoom4", 4., 0.), ("zoom12", 12., 0.), ("grazing", 1., 1.2), ("grazing_zoom6", 6., 1.2)] {
+        let mut camera = base.clone();
+        camera.rotation = nalgebra_glm::quat_normalize(
+            &(nalgebra_glm::quat_angle_axis(pitch, &nalgebra_glm::vec3(1., 0., 0.)) * camera.rotation));
+        camera.zoom_at(zoom.ln(), None, scene.diameter, [width, height]);
+        states.push((name, camera));
+    }
+    for (name, camera) in &states {
+        let mut next = camera.clone();
+        // Steps small enough that nothing on screen moves more than ~0.5 px.
+        next.zoom_at(0.0002, None, scene.diameter, [width, height]);
+        let mut turned = camera.clone();
+        turned.orbit([0.01, 0.], 1.);
+        let a = edge_mask(camera)?;
+        let b = edge_mask(&next)?;
+        let c = edge_mask(&turned)?;
+        let count = |m: &[bool]| m.iter().filter(|v| **v).count();
+        let flicker = |a: &[bool], b: &[bool]| {
+            (0..h).flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| (a[y * w + x] && !near(b, x, y)) || (b[y * w + x] && !near(a, x, y)))
+                .count()
+        };
+        let zf = flicker(&a, &b);
+        let of = flicker(&a, &c);
+        if let Some(dir) = std::env::var_os("VTX_BENCH_DUMP") {
+            // Red: outline only before the step. Blue: only after. Gray: both.
+            let mut image = vec![255u8; w * h * 3];
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let px = match (a[i], b[i]) {
+                    (true, _) if !near(&b, x, y) => [220, 0, 0],
+                    (_, true) if !near(&a, x, y) => [0, 60, 230],
+                    (true, _) | (_, true) => [150, 150, 150],
+                    _ => [255, 255, 255],
+                };
+                image[i * 3..i * 3 + 3].copy_from_slice(&px);
+            }
+            let out = Path::new(&dir).join(format!("{name}-zoom-flicker.png"));
+            image::save_buffer(&out, &image, width, height, image::ColorType::Rgb8)?;
+            let shaded = luma(camera)?;
+            image::save_buffer(Path::new(&dir).join(format!("{name}.png")), &shaded, width, height, image::ColorType::L8)?;
+        }
+        let edges = count(&a).max(1);
+        println!("{}", serde_json::json!({"state": name, "edge_px": edges,
+            "zoom_flicker_px": zf, "zoom_flicker_permille": zf as f64 * 1000. / edges as f64,
+            "orbit_flicker_px": of, "orbit_flicker_permille": of as f64 * 1000. / edges as f64,
+            "isolated_edge_px": isolated(&a)}));
+    }
+    frame(&base)?;
+    let mut times = Vec::new();
+    let mut camera = base.clone();
+    for _ in 0..120 {
+        camera.orbit([6., 2.], 1.);
+        times.push(frame(&camera)?);
+    }
+    times.sort_by(f64::total_cmp);
+    println!("{}", serde_json::json!({"frames": times.len(), "width": width, "height": height,
+        "triangles": scene.triangles, "median_ms": times[times.len() / 2],
+        "p95_ms": times[times.len() * 95 / 100], "max_ms": times[times.len() - 1]}));
     Ok(())
 }
 

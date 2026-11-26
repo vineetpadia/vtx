@@ -300,7 +300,7 @@ impl Panel {
         let mut action = None;
         egui::Window::new("Parts")
             .id(egui::Id::new("parts-panel"))
-            .open(open)
+            .title_bar(false)
             .frame(frame)
             .anchor(egui::Align2::LEFT_TOP, [18., 66.])
             .default_width(244.)
@@ -309,13 +309,14 @@ impl Panel {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
+                if super::ui::panel_header(ui, "Parts", "Close parts") {
+                    *open = false;
+                }
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(selected.is_some(), |ui| {
-                        if ui.small_button("Isolate").clicked() {
-                            action = selected.map(PanelAction::Isolate);
-                        }
-                    });
-                    if ui.add_enabled(state.has_hidden(), egui::Button::new("Show all").small()).clicked() {
+                    if ui.add_enabled(selected.is_some(), egui::Button::new("Isolate")).clicked() {
+                        action = selected.map(PanelAction::Isolate);
+                    }
+                    if ui.add_enabled(state.has_hidden(), egui::Button::new("Show all")).clicked() {
                         action = Some(PanelAction::Reset);
                     }
                 });
@@ -329,7 +330,8 @@ impl Panel {
                                     ui.add_space(row.depth.min(8) as f32 * 11.);
                                     if row.component.is_none() {
                                         let icon = if self.collapsed.contains(&index) { "▸" } else { "▾" };
-                                        if ui.small_button(icon).on_hover_text("Toggle subassembly").clicked() {
+                                        let toggle = egui::Button::new(icon).frame(false).min_size(egui::vec2(18., 18.));
+                                        if ui.add(toggle).on_hover_text("Toggle subassembly").clicked() {
                                             action = Some(PanelAction::Group(index));
                                         }
                                     } else {
