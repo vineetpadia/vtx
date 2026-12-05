@@ -107,6 +107,19 @@ impl Camera {
             _ => glm::quat_identity(),
         };
     }
+    pub fn look_at_plane(&mut self, normal: [f32; 3], flipped: bool) {
+        let sign = if flipped { -1. } else { 1. };
+        let n = glm::vec3(normal[0] * sign, normal[1] * sign, normal[2] * sign);
+        let z = glm::vec3(0., 0., 1.);
+        let dot = glm::dot(&n, &z).clamp(-1., 1.);
+        self.rotation = if dot > 0.999999 {
+            glm::quat_identity()
+        } else if dot < -0.999999 {
+            glm::quat_angle_axis(std::f32::consts::PI, &glm::vec3(0., 1., 0.))
+        } else {
+            glm::quat_angle_axis(dot.acos(), &glm::normalize(&glm::cross(&n, &z)))
+        };
+    }
     pub fn zoom_at(
         &mut self,
         exponent: f32,
