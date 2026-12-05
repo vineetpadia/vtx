@@ -19,6 +19,48 @@ mod section;
 mod ui_gpu;
 mod updates;
 
+// A surface pick must use the literal pointer pixel, never an edge-snapped
+// candidate left over from measurement or automatic edge discovery.
+fn edge_pick_enabled(tools: &ui::Tools) -> bool {
+    tools.mode == ui::Mode::Edge && !tools.markup.placing
+        && !(tools.section && tools.section_pick)
+}
+
+fn canvas_pick_enabled(tools: &ui::Tools) -> bool {
+    tools.measure || tools.edge_discovery || tools.markup.placing
+        || (tools.section && tools.section_pick)
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    #[test]
+    fn section_face_pick_never_uses_measurement_edge_snapping() {
+        let mut tools = ui::Tools::default();
+        assert!(edge_pick_enabled(&tools));
+        tools.section = true;
+        tools.section_pick = true;
+        assert!(!edge_pick_enabled(&tools));
+        tools.section_pick = false;
+        assert!(edge_pick_enabled(&tools));
+        tools.markup.placing = true;
+        assert!(!edge_pick_enabled(&tools));
+    }
+    #[test]
+    fn face_and_unsnapped_point_picks_survive_without_feature_analysis() {
+        let mut tools = ui::Tools::default();
+        assert!(!canvas_pick_enabled(&tools));
+        tools.section = true;
+        tools.section_pick = true;
+        assert!(!tools.needs_features());
+        assert!(canvas_pick_enabled(&tools));
+        tools.section_pick = false;
+        assert!(!canvas_pick_enabled(&tools));
+        tools.markup.placing = true;
+        assert!(canvas_pick_enabled(&tools));
+    }
+}
+
 use std::{
     error::Error,
     fmt,
@@ -374,7 +416,7 @@ impl Viewer {
         }
         if let Some(p) = self.cursor {
             let ui = self.ui.as_mut().unwrap();
-            if ui.tools.markup.placing {
+            if ui.tools.markup.placing || (ui.tools.section && ui.tools.section_pick) {
                 self.hover_due = None;
                 self.hover_queue = None;
                 return;
@@ -415,7 +457,7 @@ impl Viewer {
         let explode = self.camera.explode;
         let legacy_explode = self.camera.legacy_explode;
         let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
-        let placing = self.ui.as_ref().is_some_and(|ui| ui.tools.markup.placing);
+        let placing = self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick));
         let ui_frame = if let Some(ui) = &mut self.ui {
             Some(ui.begin(
                 Some(&self.window),
@@ -442,7 +484,7 @@ impl Viewer {
                 ui.tools.indexing = false;
             }
         }
-        if placing != self.ui.as_ref().is_some_and(|ui| ui.tools.markup.placing) {
+        if placing != self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick)) {
             self.pending_pick = None;
             self.pending_hover = None;
             self.pick_at = None;
@@ -509,6 +551,7 @@ impl Viewer {
             self.queue_hover(std::time::Duration::ZERO, false);
         }
         if let (Some(at), Some(scene)) = (self.pick_at.take(), &self.scene) {
+            trace(format_args!("begin canvas pick {at:?} section={:?}", self.ui.as_ref().map(|ui| (ui.tools.section_pick, ui.tools.serial))));
             self.pick_context = Some(ui::PickContext {
                 camera: self.camera.clone(),
                 size: [self.config.width, self.config.height],
@@ -524,7 +567,7 @@ impl Viewer {
                 .filter(|_| {
                     self.ui
                         .as_ref()
-                        .is_some_and(|ui| ui.tools.mode == ui::Mode::Edge && !ui.tools.markup.placing)
+                        .is_some_and(|ui| edge_pick_enabled(&ui.tools))
                 })
             {
                 let size = [self.config.width, self.config.height];
@@ -1164,7 +1207,11 @@ impl ApplicationHandler<Event> for App {
         if let Some(viewer) = &mut self.viewer {
             if viewer.ui_enabled {
                 if let (Some(ui), Some(scene)) = (&mut viewer.ui, &viewer.scene) {
-                    if !ui.tools.needs_features() && !ui.tools.markup.placing
+                    if !ui.tools.needs_features() && viewer.feature_job.is_some() {
+                        viewer.feature_job = None;
+                        ui.tools.indexing = false;
+                    }
+                    if !canvas_pick_enabled(&ui.tools)
                         && (viewer.feature_job.is_some()
                             || viewer.pending_pick.is_some()
                             || ui.tools.pending)
@@ -1258,6 +1305,7 @@ impl ApplicationHandler<Event> for App {
                             } else if let (Some(ui), Some(scene), Some(context)) =
                                 (&mut viewer.ui, &viewer.scene, viewer.pick_context.take())
                             {
+                                trace(format_args!("canvas pick result {point:?} section={} serial={}/{}", ui.tools.section_pick, context.serial, ui.tools.serial));
                                 if ui.tools.section && ui.tools.section_pick {
                                     ui.tools.section_picked(point, &context, scene,
                                         &viewer.renderer.uploader.device, &viewer.renderer.uploader.queue);
@@ -1310,7 +1358,7 @@ impl ApplicationHandler<Event> for App {
                     viewer.hover_queue = None;
                 }
                 if viewer.hover_due.is_some_and(|due| due <= Instant::now())
-                    && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing)
+                    && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing && !(ui.tools.section && ui.tools.section_pick))
                     && viewer.pending_pick.is_none()
                 {
                     let camera = &viewer.camera;
@@ -1443,8 +1491,14 @@ impl ApplicationHandler<Event> for App {
         if viewer.window.id() != id {
             return;
         }
+        if let WindowEvent::ModifiersChanged(modifiers) = &event {
+            viewer.modifiers = modifiers.state();
+        }
         if let Some(ui) = &mut viewer.ui {
             let response = ui.event(&viewer.window, &event);
+            if matches!(&event, WindowEvent::MouseInput { .. }) {
+                trace(format_args!("mouse UI consumed={} cursor={:?} section_pick={}", response.consumed, viewer.cursor, ui.tools.section_pick));
+            }
             if ui::schedule_repaint(&event, response.repaint) {
                 viewer.window.request_redraw();
             }
@@ -1521,6 +1575,7 @@ impl ApplicationHandler<Event> for App {
                     if let Some(ui) = &mut viewer.ui {
                         ui.tools.measure = false;
                         ui.tools.section = false;
+                        ui.tools.section_pick = false;
                         ui.tools.pending = false;
                         ui.tools.clear();
                         ui.tools.edge_discovery = false;
@@ -1674,6 +1729,7 @@ impl ApplicationHandler<Event> for App {
                     } else if let (Some(start), Some(end)) =
                         (viewer.measure_click.take(), viewer.cursor)
                     {
+                        trace(format_args!("canvas release {start:?}->{end:?} pending={}", viewer.pending_pick.is_some()));
                         viewer.dragging = None;
                         if viewer.scene.as_ref().is_some_and(|s| s.raster_size.is_some())
                             && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing) {

@@ -69,9 +69,11 @@ claim to fix STEP import fidelity or eliminate those diagnostics.
 
 ## Section interaction
 
-Open Section, then use the wider slider for coarse placement. The Position field
-accepts typed coordinates in model-derived mm/in or explicitly labelled unknown
-units. The minus/plus buttons move 0.01 display unit, or 0.001 with Shift held.
+Open Section, then use the wider slider for coarse placement. Hold **Shift while
+dragging the slider** for 10x finer relative motion without jumping to the cursor.
+The Position field accepts typed coordinates and fine Shift-dragging in model-derived
+mm/in or explicitly labelled unknown units. The minus/plus buttons move 0.01 display
+unit, or 0.001 with Shift held.
 Choose **Pick face to place cut**, then click a visible mesh face. The full model
 is temporarily shown for picking. The plane follows the clicked triangle normal,
 including tilted faces and exploded component placement. On curved faces this is

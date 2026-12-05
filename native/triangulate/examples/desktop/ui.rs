@@ -49,6 +49,63 @@ pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
             .min_size(Vec2::splat(22.)),
     )
 }
+fn section_shift(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.shift || i.events.iter().any(|event| {
+        matches!(event, egui::Event::PointerButton { modifiers, .. } if modifiers.shift)
+    }))
+}
+
+fn section_slider(ui: &mut egui::Ui, position: &mut f32) -> egui::Response {
+    let before = *position;
+    let shift = section_shift(ui);
+    // A regular slider maps absolute pointer position to its range. Fine motion
+    // must instead be relative, otherwise pressing Shift still jumps to the cursor.
+    let (pressed, pointer_active, delta) = ui.input(|i| (
+        i.pointer.primary_pressed(),
+        i.pointer.primary_down() || i.pointer.primary_released(),
+        i.pointer.delta().x,
+    ));
+    let travel = (ui.spacing().slider_width - ui.spacing().interact_size.y).max(1.);
+    let mut response = ui.add(egui::Slider::from_get_set(0.0..=1.0, |new| {
+        if let Some(new) = new {
+            *position = if pointer_active && (shift || !pressed) {
+                if pressed { before } else {
+                    (before + delta / travel * if shift { 0.1 } else { 1. }).clamp(0., 1.)
+                }
+            } else { new as f32 };
+        }
+        f64::from(*position)
+    }).clamping(egui::SliderClamping::Edits)
+        .step_by(0.000001).smart_aim(false).show_value(false));
+    if *position != before { response.mark_changed(); }
+    response
+}
+
+fn section_offset(ui: &mut egui::Ui, offset: &mut f64, suffix: &str) -> egui::Response {
+    // DragValue already divides speed by ten for Shift-only. Also support Shift
+    // with other modifiers, without applying that built-in reduction twice.
+    let extra_shift = section_shift(ui) && !ui.input(|i| i.modifiers.shift_only());
+    ui.add(egui::DragValue::new(offset).speed(if extra_shift { 0.001 } else { 0.01 })
+        .min_decimals(3).max_decimals(6).suffix(format!(" {suffix}")))
+}
+
+fn section_nudge(ui: &mut egui::Ui, label: &str) -> (egui::Response, f64) {
+    let shift = section_shift(ui);
+    let response = ui.button(label).on_hover_text("Move 0.01 unit. Hold Shift for 0.001.");
+    let id = response.id.with("fine-nudge");
+    let fine = ui.ctx().data_mut(|data| {
+        if response.is_pointer_button_down_on() {
+            let latched = data.get_temp::<bool>(id).unwrap_or(false) || shift;
+            data.insert_temp(id, latched);
+        }
+        let fine = shift || data.get_temp::<bool>(id).unwrap_or(false);
+        if !response.is_pointer_button_down_on() { data.remove::<bool>(id); }
+        fine
+    });
+    let delta = if response.clicked() { if fine { 0.001 } else { 0.01 } } else { 0. };
+    (response, delta)
+}
+
 fn tool_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::WHITE)
@@ -216,10 +273,13 @@ impl Tools {
         if !self.section_pick || self.serial != context.serial {
             return;
         }
-        let hit = point.and_then(|p| match super::section::nearest_face_plane(scene, device, queue, p) {
-            Ok(hit) => hit,
-            Err(error) => { self.message = format!("Could not read face: {error}"); None }
-        });
+        let hit = match point {
+            Some(p) => match super::section::nearest_face_plane(scene, device, queue, p) {
+                Ok(hit) => hit,
+                Err(error) => { self.message = format!("Could not read face: {error}"); return; }
+            },
+            None => None,
+        };
         let Some(hit) = hit else {
             self.message = "No face here. Click a visible model face.".into();
             return;
@@ -942,8 +1002,7 @@ impl Tools {
                     });
                     ui.spacing_mut().slider_width = ui.available_width();
                     ui.spacing_mut().interact_size.y = 30.;
-                    changed |= ui.add(egui::Slider::new(&mut self.position, 0.0..=1.0)
-                        .step_by(0.000001).smart_aim(false).show_value(false)).changed();
+                    changed |= section_slider(ui, &mut self.position).changed();
                     if let Some(scene) = scene {
                         let [min, max] = super::section::projection_bounds(scene, camera, self.section_direction());
                         let span = max - min;
@@ -951,21 +1010,21 @@ impl Tools {
                         let mut offset = f64::from(min + self.position * span) * unit;
                         ui.horizontal(|ui| {
                             ui.label("Position");
-                            if ui.add(egui::DragValue::new(&mut offset).speed(0.01)
-                                .min_decimals(3).max_decimals(6)
-                                .suffix(format!(" {suffix}"))).changed() && span > 0. {
+                            if section_offset(ui, &mut offset, suffix).changed() && span > 0. {
                                 self.position = ((offset / unit - f64::from(min)) / f64::from(span)).clamp(0., 1.) as f32;
                                 changed = true;
                             }
-                            let step = if ui.input(|i| i.modifiers.shift) { 0.001 } else { 0.01 };
-                            let delta = if ui.button("−").on_hover_text("Back 0.01 unit. Hold Shift for 0.001.").clicked() { -step }
-                                else if ui.button("+").on_hover_text("Forward 0.01 unit. Hold Shift for 0.001.").clicked() { step } else { 0. };
+                            // Always lay out both buttons, including the frame in which minus clicks.
+                            let (_, back) = section_nudge(ui, "−");
+                            let (_, forward) = section_nudge(ui, "+");
+                            let delta = forward - back;
                             if delta != 0. && span > 0. {
                                 self.position = (self.position + (delta / unit) as f32 / span).clamp(0., 1.);
                                 changed = true;
                             }
                         });
                     }
+                    ui.small("Shift + drag: 10× finer · − / +: 0.01 unit, Shift: 0.001");
                     if ui.selectable_label(self.section_pick, "Pick face to place cut").clicked() {
                         self.cancel_pending();
                         self.section_pick = !self.section_pick;
@@ -976,10 +1035,14 @@ impl Tools {
                         changed = true;
                     }
                     if self.section_pick {
-                        ui.label("Click a model face. The cut follows its surface plane.");
+                        if self.pending {
+                            ui.horizontal(|ui| { ui.spinner(); ui.label("Reading selected face…"); });
+                        } else {
+                            ui.label("Click a model face. The cut follows its surface plane.");
+                        }
                         if !self.message.is_empty() { ui.label(&self.message); }
                     } else if self.section_normal.is_some() {
-                        ui.label("Face-aligned cut · slider moves parallel to the face");
+                        ui.label("Face selected · slider moves parallel to the face");
                     }
                     if ui.button("Look at cut").clicked() {
                         camera.look_at_plane(self.section_direction(), self.flip);
@@ -1410,6 +1473,107 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
+    // Exercise the same widgets used by the section panel, not arithmetic stand-ins.
+    fn section_input_frame(
+        ctx: &egui::Context, kind: usize, value: &mut f64,
+        modifiers: egui::Modifiers, events: Vec<egui::Event>,
+    ) -> egui::Rect {
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 300.))),
+            modifiers, events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().slider_width = 300.;
+                match kind {
+                    0 => {
+                        let mut position = *value as f32;
+                        rect = super::section_slider(ui, &mut position).rect;
+                        *value = f64::from(position);
+                    }
+                    1 => rect = super::section_offset(ui, value, "mm").rect,
+                    _ => {
+                        let (response, delta) = super::section_nudge(ui, "+");
+                        *value += delta;
+                        rect = response.rect;
+                    }
+                }
+            });
+        });
+        rect
+    }
+
+    fn section_pointer(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    #[test]
+    fn section_shift_drag_is_ten_times_finer_and_release_does_not_jump() {
+        for kind in [0, 1] {
+            let drag = |modifiers: egui::Modifiers| {
+                let ctx = egui::Context::default();
+                let mut value = 0.5;
+                let rect = section_input_frame(&ctx, kind, &mut value, modifiers, vec![]);
+                section_input_frame(&ctx, kind, &mut value, modifiers, vec![]);
+                let start = rect.center();
+                section_input_frame(&ctx, kind, &mut value, modifiers,
+                    vec![egui::Event::PointerMoved(start), section_pointer(start, true, modifiers)]);
+                let mid = start + egui::vec2(20., 0.);
+                section_input_frame(&ctx, kind, &mut value, modifiers, vec![egui::Event::PointerMoved(mid)]);
+                let before = value;
+                let end = mid + egui::vec2(20., 0.);
+                section_input_frame(&ctx, kind, &mut value, modifiers, vec![egui::Event::PointerMoved(end)]);
+                let delta = value - before;
+                let before_release = value;
+                section_input_frame(&ctx, kind, &mut value, modifiers, vec![section_pointer(end, false, modifiers)]);
+                assert!((value - before_release).abs() < 0.000002, "release jumped: widget {kind}");
+                delta
+            };
+            let normal = drag(egui::Modifiers::NONE);
+            let fine = drag(egui::Modifiers::SHIFT);
+            assert!(fine > 0., "fine drag must actually move widget {kind}");
+            assert!((normal / fine - 10.).abs() < 0.02, "widget {kind}: normal={normal}, fine={fine}");
+            let combined = drag(egui::Modifiers { shift: true, ctrl: true, ..Default::default() });
+            assert!((normal / combined - 10.).abs() < 0.02,
+                "Shift must remain fine with Ctrl held: widget {kind}");
+        }
+    }
+
+    #[test]
+    fn section_shift_press_does_not_jump_and_nudge_remembers_pointer_modifiers() {
+        let ctx = egui::Context::default();
+        let mut value = 0.5;
+        let rect = section_input_frame(&ctx, 0, &mut value, egui::Modifiers::NONE, vec![]);
+        let pos = rect.right_center() - egui::vec2(10., 0.);
+        section_input_frame(&ctx, 0, &mut value, egui::Modifiers::SHIFT,
+            vec![egui::Event::PointerMoved(pos), section_pointer(pos, true, egui::Modifiers::SHIFT)]);
+        assert_eq!(value, 0.5, "Shift press must not jump to absolute pointer position");
+        let moved = pos - egui::vec2(20., 0.);
+        section_input_frame(&ctx, 0, &mut value, egui::Modifiers::SHIFT,
+            vec![egui::Event::PointerMoved(moved)]);
+        assert!(value < 0.5 && value > 0.48);
+        let before = value;
+        section_input_frame(&ctx, 0, &mut value, egui::Modifiers::NONE, vec![]);
+        assert_eq!(value, before, "releasing Shift during drag must not jump");
+        section_input_frame(&ctx, 0, &mut value, egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(egui::pos2(-1000., moved.y))]);
+        assert_eq!(value, 0., "drag must clamp at the section range boundary");
+
+        for fine in [false, true] {
+            let ctx = egui::Context::default();
+            let mut value = 0.;
+            let rect = section_input_frame(&ctx, 2, &mut value, egui::Modifiers::NONE, vec![]);
+            let pos = rect.center();
+            let modifiers = if fine { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            // Some native event sequences deliver modifier state on the pointer
+            // event before RawInput.modifiers catches up, or release Shift first.
+            section_input_frame(&ctx, 2, &mut value, egui::Modifiers::NONE,
+                vec![egui::Event::PointerMoved(pos), section_pointer(pos, true, modifiers)]);
+            section_input_frame(&ctx, 2, &mut value, egui::Modifiers::NONE,
+                vec![section_pointer(pos, false, egui::Modifiers::NONE)]);
+            assert!((value - if fine { 0.001 } else { 0.01 }).abs() < 1e-12);
+        }
+    }
     use super::*;
     #[test]
     fn a_redraw_event_does_not_schedule_another_redraw() {
