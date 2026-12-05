@@ -18,7 +18,7 @@ use super::{markup, trace, Viewer};
 const VERSION: u32 = 1;
 /// The longest a hot instance stays hidden waiting for its model. Until it
 /// is revealed, the previous instance remains on screen.
-pub const MODEL_WAIT: Duration = Duration::from_secs(20);
+pub const MODEL_WAIT: Duration = Duration::from_secs(120);
 /// A camera drag changes the session every frame; write at most this often.
 const WRITE_INTERVAL: Duration = Duration::from_millis(100);
 const USAGE: &str = "Usage: vtx --hot-in SESSION.json --hot-out SESSION.json [MODEL]";
@@ -33,6 +33,8 @@ pub struct Session {
     pub measure: bool,
     pub parts_open: bool,
     pub annotate_open: bool,
+    #[serde(default)]
+    pub(super) annotations: Option<markup::HotNotes>,
     pub window: Option<WindowRect>,
 }
 
@@ -152,7 +154,8 @@ impl Hot {
             }
         }
         // Ready only once the session is on disk for the next instance.
-        if !self.ready && self.written.is_some() {
+        if !self.ready && self.written.is_some()
+            && self.pending.is_none() && (model.is_none() || viewer.scene.is_some()) {
             let mut ready = self.out.clone().into_os_string();
             ready.push(".ready");
             match replace(Path::new(&ready), std::process::id().to_string().as_bytes()) {
@@ -204,6 +207,7 @@ impl Session {
             measure: ui.is_some_and(|ui| ui.tools.measure),
             parts_open: ui.is_some_and(|ui| ui.tools.parts_open),
             annotate_open: ui.is_some_and(|ui| ui.tools.markup.open),
+            annotations: ui.map(|ui| ui.tools.markup.hot_notes()),
             window,
         }
     }
@@ -229,6 +233,9 @@ impl Session {
             ui.tools.measure = self.measure;
             ui.tools.parts_open = self.parts_open;
             ui.tools.markup.open = self.annotate_open;
+            if let Some(notes) = self.annotations {
+                ui.tools.markup.restore_hot_notes(notes, scene);
+            }
         }
         viewer.parts_visibility_changed();
         Ok(())

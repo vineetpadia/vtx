@@ -14,9 +14,10 @@ only then terminates the previous development instance. Failed builds or failed
 replacement startup keep that instance alive. This is process replacement, not
 in-process code patching. Large models must load again on each replacement.
 
-The session captures the model, camera/review view, hidden parts, section settings,
-several panel toggles, and window geometry. It is not a general autosave of every
-UI state. Save important work normally. There can be a small gap between the
+The session captures the model, camera/review view, hidden parts, arbitrary face-aligned
+section settings, unsaved annotation notes and draft text, several panel toggles, and
+window geometry. It is not a general autosave of every UI state. Save important work
+normally. There can be a small gap between the
 session snapshot read by a replacement and its activation, so avoid editing the
 old window while the replacement loads.
 
@@ -52,10 +53,28 @@ the same changes, so normally run only one.
 
 ## Validation and limits
 
-The watcher CLI and noninteractive event loop have been exercised with mocked
-builds and processes, including a failed readiness check preserving the old
-instance and build-only mode never launching a process. Real build/readiness and
-large-model session restoration must also be checked on the active development
-window before claiming end-to-end activation. The ready timeout is 30 seconds,
-and the desktop model reveal timeout is 20 seconds. A slow or failed model load
-can therefore reveal a replacement before the intended model has fully loaded.
+The watcher CLI and noninteractive event loop were exercised with mocked builds
+and processes, including failed-readiness rollback. Real build/readiness and automatic
+replacement were also exercised on `MK3_cutting_assembly_light.step`. A recorded
+incremental rebuild took 8.1 seconds and its replacement was ready in 21.9 seconds.
+The configured readiness timeout is 150 seconds and the model reveal grace is
+120 seconds. Readiness requires loaded geometry and completion of incoming-session
+restoration. These timeout changes take effect when starting a new watcher.
+
+The desktop regression suite covers fine section positioning, face-normal restoration,
+unit conversion and unsaved annotation draft serialization. GPU section-face checks
+passed on `sample.step` and the MK3 light assembly. The existing STEP triangulator
+still emits caught assertion diagnostics for some MK3 faces. This change does not
+claim to fix STEP import fidelity or eliminate those diagnostics.
+
+## Section interaction
+
+Open Section, then use the wider slider for coarse placement. The Position field
+accepts typed coordinates in model-derived mm/in or explicitly labelled unknown
+units. The minus/plus buttons move 0.01 display unit, or 0.001 with Shift held.
+Choose **Pick face to place cut**, then click a visible mesh face. The full model
+is temporarily shown for picking. The plane follows the clicked triangle normal,
+including tilted faces and exploded component placement. On curved faces this is
+a mesh-derived local plane, not an exact analytic tangent. Slide or edit Position
+to move the plane parallel to that face, Flip to reverse the retained side, and
+Look at cut to align the view. X/Y/Z return to world-axis cuts.

@@ -287,7 +287,7 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, scene: &Scene, open: &mut bool, frame: egui::Frame) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, scene: &Scene, open: &mut bool, frame: egui::Frame, dock: &mut f32) -> bool {
         if self.rows.is_empty() {
             self.load(scene);
         }
@@ -298,12 +298,14 @@ impl Panel {
         self.update_visibility(&state);
         let selected = state.selected();
         let mut action = None;
-        egui::Window::new("Parts")
+        let top = *dock;
+        let panel = egui::Window::new("Parts")
             .id(egui::Id::new("parts-panel"))
             .title_bar(false)
             .frame(frame)
-            .anchor(egui::Align2::LEFT_TOP, [18., 66.])
-            .default_width(244.)
+            .anchor(egui::Align2::LEFT_TOP, [super::ui::DOCK_MARGIN, top])
+            .min_width(super::ui::DOCK_WIDTH)
+            .max_width(super::ui::DOCK_WIDTH)
             .fade_in(false)
             .fade_out(false)
             .resizable(false)
@@ -320,7 +322,9 @@ impl Panel {
                         action = Some(PanelAction::Reset);
                     }
                 });
-                let height = (ctx.screen_rect().height() - 180.).clamp(82., 390.);
+                // The list takes what is left between this panel's top and the
+                // status bar, after its header, buttons, and frame.
+                let height = (ctx.screen_rect().height() - top - 160.).clamp(82., 390.);
                 egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true])
                     .show_rows(ui, 25., self.shown.len(), |ui, visible_rows| {
                         for &index in &self.shown[visible_rows] {
@@ -357,6 +361,7 @@ impl Panel {
                         }
                     });
             });
+        super::ui::dock_below(dock, panel.map(|panel| panel.response.rect));
         drop(state);
         let review = &scene.parts_review;
         if !*open {

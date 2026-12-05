@@ -16,6 +16,18 @@ const BUSY_NOTICE: std::time::Duration = std::time::Duration::from_millis(250);
 pub fn schedule_repaint(event: &WindowEvent, repaint: bool) -> bool {
     repaint && !matches!(event, WindowEvent::RedrawRequested)
 }
+/// Tool panels dock below the toolbar, this far from the window edge.
+pub(super) const DOCK_TOP: f32 = 66.;
+pub(super) const DOCK_MARGIN: f32 = 18.;
+const DOCK_GAP: f32 = 12.;
+/// Every docked panel has this content width, so each column has one edge.
+pub(super) const DOCK_WIDTH: f32 = 252.;
+/// Advance a side's dock cursor past a panel drawn at it this frame.
+pub(super) fn dock_below(cursor: &mut f32, panel: Option<egui::Rect>) {
+    if let Some(rect) = panel {
+        *cursor = rect.bottom() + DOCK_GAP;
+    }
+}
 /// The header every tool panel shares: title at left, close at right.
 /// Returns true when the close control was clicked.
 pub(super) fn panel_header(ui: &mut egui::Ui, title: &str, close_hint: &str) -> bool {
@@ -113,6 +125,8 @@ pub struct Tools {
     busy_since: Option<std::time::Instant>,
     deferred: Option<(Option<[f32; 3]>, PickContext)>,
     pub(super) axis: usize,
+    pub section_pick: bool,
+    section_normal: Option<[f32; 3]>,
     position: f32,
     flip: bool,
     source_units: Option<f64>,
@@ -150,6 +164,8 @@ impl Default for Tools {
             busy_since: None,
             deferred: None,
             axis: 0,
+            section_pick: false,
+            section_normal: None,
             position: 0.5,
             flip: false,
             source_units: None,
@@ -178,12 +194,44 @@ pub fn angle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f64> {
     })
 }
 impl Tools {
-    pub fn section_settings(&self) -> (bool, usize, f32, bool) {
-        (self.section, self.axis, self.position, self.flip)
+    pub fn section_settings(&self) -> (bool, usize, f32, bool, Option<[f32; 3]>) {
+        (self.section, self.axis, self.position, self.flip, self.section_normal)
     }
 
-    pub fn restore_section(&mut self, section: (bool, usize, f32, bool)) {
-        (self.section, self.axis, self.position, self.flip) = section;
+    pub fn restore_section(&mut self, section: (bool, usize, f32, bool, Option<[f32; 3]>)) {
+        (self.section, self.axis, self.position, self.flip, self.section_normal) = section;
+        self.section_pick = false;
+    }
+
+    fn section_direction(&self) -> [f32; 3] {
+        self.section_normal.unwrap_or_else(|| {
+            let mut normal = [0.; 3];
+            normal[self.axis] = 1.;
+            normal
+        })
+    }
+
+    pub fn section_picked(&mut self, point: Option<[f32; 3]>, context: &PickContext, scene: &Scene, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.pending = false;
+        if !self.section_pick || self.serial != context.serial {
+            return;
+        }
+        let hit = point.and_then(|p| match super::section::nearest_face_plane(scene, device, queue, p) {
+            Ok(hit) => hit,
+            Err(error) => { self.message = format!("Could not read face: {error}"); None }
+        });
+        let Some(hit) = hit else {
+            self.message = "No face here. Click a visible model face.".into();
+            return;
+        };
+        let plane = hit.plane.clip();
+        let normal = [plane[0], plane[1], plane[2]];
+        let [min, max] = super::section::projection_bounds(scene, &context.camera, normal);
+        self.section_normal = Some(normal);
+        self.position = if max > min { ((plane[3] - min) / (max - min)).clamp(0., 1.) } else { 0.5 };
+        self.flip = false;
+        self.section_pick = false;
+        self.message.clear();
     }
 
     pub fn needs_features(&self) -> bool {
@@ -602,16 +650,18 @@ impl Tools {
                     });
                 });
             });
-        if let Some(scene) = scene.filter(|scene| scene.explosion.is_some() && self.parts_open) {
-            changed |= self.parts_panel.show(ctx, scene, &mut self.parts_open, tool_frame());
-        }
+        // Panels stack down each side. Each starts where the one above it
+        // ended this frame, so open panels never overlap or jump.
+        let mut left = DOCK_TOP;
+        let mut right = DOCK_TOP;
         if self.measure {
-            egui::Window::new("Measure")
+            let panel = egui::Window::new("Measure")
                 .id(egui::Id::new("measure-panel"))
                 .title_bar(false)
                 .frame(tool_frame())
-                .anchor(egui::Align2::RIGHT_TOP, [-18., 66.])
-                .default_width(264.)
+                .anchor(egui::Align2::RIGHT_TOP, [-DOCK_MARGIN, right])
+                .min_width(DOCK_WIDTH)
+                .max_width(DOCK_WIDTH)
                 .fade_in(false)
                 .fade_out(false)
                 .resizable(false)
@@ -858,14 +908,16 @@ impl Tools {
                         ui.label(if status.is_empty() { " " } else { status });
                     }
                 });
+            dock_below(&mut right, panel.map(|panel| panel.response.rect));
         }
         if self.section {
-            egui::Window::new("Section")
+            let panel = egui::Window::new("Section")
                 .id(egui::Id::new("section-panel"))
                 .title_bar(false)
                 .frame(tool_frame())
-                .anchor(egui::Align2::LEFT_TOP, [18., 66.])
-                .default_width(232.)
+                .anchor(egui::Align2::LEFT_TOP, [DOCK_MARGIN, left])
+                .min_width(380.)
+                .max_width(380.)
                 .fade_in(false)
                 .fade_out(false)
                 .resizable(false)
@@ -873,29 +925,77 @@ impl Tools {
                 .show(ctx, |ui| {
                     if panel_header(ui, "Section", "Close section · S") {
                         self.section = false;
+                        self.section_pick = false;
                         changed = true;
                     }
                     ui.horizontal(|ui| {
                         for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
-                            changed |= ui.selectable_value(&mut self.axis, i, *label).changed();
+                            if ui.selectable_label(self.section_normal.is_none() && self.axis == i, *label).clicked() {
+                                self.axis = i;
+                                self.section_normal = None;
+                                self.section_pick = false;
+                                self.cancel_pending();
+                                changed = true;
+                            }
                         }
                         changed |= ui.checkbox(&mut self.flip, "Flip").changed();
                     });
                     ui.spacing_mut().slider_width = ui.available_width();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.position, 0.0..=1.0).show_value(false))
-                        .changed();
+                    ui.spacing_mut().interact_size.y = 30.;
+                    changed |= ui.add(egui::Slider::new(&mut self.position, 0.0..=1.0)
+                        .step_by(0.000001).smart_aim(false).show_value(false)).changed();
+                    if let Some(scene) = scene {
+                        let [min, max] = super::section::projection_bounds(scene, camera, self.section_direction());
+                        let span = max - min;
+                        let (unit, suffix) = self.scale(scene);
+                        let mut offset = f64::from(min + self.position * span) * unit;
+                        ui.horizontal(|ui| {
+                            ui.label("Position");
+                            if ui.add(egui::DragValue::new(&mut offset).speed(0.01)
+                                .min_decimals(3).max_decimals(6)
+                                .suffix(format!(" {suffix}"))).changed() && span > 0. {
+                                self.position = ((offset / unit - f64::from(min)) / f64::from(span)).clamp(0., 1.) as f32;
+                                changed = true;
+                            }
+                            let step = if ui.input(|i| i.modifiers.shift) { 0.001 } else { 0.01 };
+                            let delta = if ui.button("−").on_hover_text("Back 0.01 unit. Hold Shift for 0.001.").clicked() { -step }
+                                else if ui.button("+").on_hover_text("Forward 0.01 unit. Hold Shift for 0.001.").clicked() { step } else { 0. };
+                            if delta != 0. && span > 0. {
+                                self.position = (self.position + (delta / unit) as f32 / span).clamp(0., 1.);
+                                changed = true;
+                            }
+                        });
+                    }
+                    if ui.selectable_label(self.section_pick, "Pick face to place cut").clicked() {
+                        self.cancel_pending();
+                        self.section_pick = !self.section_pick;
+                        self.measure = false;
+                        self.edge_discovery = false;
+                        self.hovered = None;
+                        self.markup.placing = false;
+                        changed = true;
+                    }
+                    if self.section_pick {
+                        ui.label("Click a model face. The cut follows its surface plane.");
+                        if !self.message.is_empty() { ui.label(&self.message); }
+                    } else if self.section_normal.is_some() {
+                        ui.label("Face-aligned cut · slider moves parallel to the face");
+                    }
                     if ui.button("Look at cut").clicked() {
-                        camera.look_at_cut(self.axis, self.flip);
+                        camera.look_at_plane(self.section_direction(), self.flip);
                         changed = true;
                     }
                 });
+            dock_below(&mut left, panel.map(|panel| panel.response.rect));
+        }
+        if let Some(scene) = scene.filter(|scene| scene.explosion.is_some() && self.parts_open) {
+            changed |= self.parts_panel.show(ctx, scene, &mut self.parts_open, tool_frame(), &mut left);
         }
         if let Some(scene) = scene {
             let was_placing = self.markup.placing;
-            if let Some(view) = self.markup.show(ctx, scene, camera, size, tool_frame()) {
+            if let Some(view) = self.markup.show(ctx, scene, camera, size, tool_frame(), &mut right) {
                 view.restore(camera);
-                (self.section, self.axis, self.position, self.flip) = view.section();
+                self.restore_section(view.section());
                 self.cancel_pending();
                 changed = true;
             }
@@ -913,15 +1013,15 @@ impl Tools {
         }
         let old_clip = camera.clip;
         camera.clip = [0.; 4];
-        if self.section {
+        if self.section && !self.section_pick {
             if let Some(scene) = scene {
                 let sign = if self.flip { -1. } else { 1. };
-                let bounds = scene.exploded_bounds(camera.explode, camera.legacy_explode);
-                camera.clip[self.axis] = sign;
-                camera.clip[3] = sign
-                    * (bounds[0][self.axis]
-                        + self.position
-                            * (bounds[1][self.axis] - bounds[0][self.axis]));
+                let normal = self.section_direction();
+                let [min, max] = super::section::projection_bounds(scene, camera, normal);
+                for i in 0..3 {
+                    camera.clip[i] = sign * normal[i];
+                }
+                camera.clip[3] = sign * (min + self.position * (max - min));
             }
         }
         changed |= old_clip != camera.clip;
@@ -1174,7 +1274,11 @@ impl Ui {
         style.animation_time = 0.;
         style.spacing.button_padding = Vec2::new(10., 6.);
         style.spacing.item_spacing = Vec2::new(8., 8.);
-        ctx.set_style(style);
+        // egui keeps a style per theme and follows the system theme, which
+        // is unknown here (so `set_style` would fill the dark slot) and
+        // reported later by the window. Pin VTX's one light design.
+        ctx.set_theme(egui::Theme::Light);
+        ctx.set_style_of(egui::Theme::Light, style);
         Self {
             ctx,
             state: None,
@@ -1222,6 +1326,9 @@ impl Ui {
                     egui::Pos2::ZERO,
                     egui::vec2(size[0] as f32, size[1] as f32),
                 )),
+                // Report a theme as a real window does, so offscreen checks
+                // render the style users actually see.
+                system_theme: Some(egui::Theme::Light),
                 ..Default::default()
             }
         };
@@ -1550,6 +1657,47 @@ mod tests {
         assert!((distance([0.; 3], [3., 4., 0.]) - 5.).abs() < 1e-12);
         assert!((angle([1., 0., 0.], [0.; 3], [0., 1., 0.]).unwrap() - 90.).abs() < 1e-12);
         assert!(angle([0.; 3], [0.; 3], [1.; 3]).is_none());
+    }
+    #[test]
+    fn face_section_survives_restore_and_supports_fine_positions() {
+        let ctx = egui::Context::default();
+        let scene = sample_scene(Some(0.001));
+        let normal = [0.6, 0.8, 0.];
+        let mut tools = Tools::default();
+        tools.restore_section((true, 0, 0.500001, false, Some(normal)));
+        let mut camera = Camera::default();
+        let mut show = |tools: &mut Tools, camera: &mut Camera| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                tools.show(ctx, Some(&scene), camera, [1280, 832], "test", &Activity::Idle);
+            });
+        };
+        show(&mut tools, &mut camera);
+        assert_eq!(&camera.clip[..3], &normal);
+        assert!((camera.clip[3] - 70.00014).abs() < 0.00002);
+        let saved = tools.section_settings();
+        tools.section_pick = true;
+        show(&mut tools, &mut camera);
+        assert_eq!(camera.clip, [0.; 4], "face selection shows the full model");
+        tools.restore_section(saved);
+        show(&mut tools, &mut camera);
+        assert_eq!(tools.section_settings(), saved);
+        assert!(!tools.section_pick);
+        assert_eq!(tools.scale(&scene), (1., "mm"));
+        tools.inches = true;
+        assert!((tools.scale(&scene).0 - 1. / 25.4).abs() < 1e-12);
+    }
+    #[test]
+    fn hot_reload_keeps_unsaved_annotation_draft_text() {
+        let scene = sample_scene(Some(0.001));
+        let mut markup = super::super::markup::Markup::default();
+        markup.placing = true;
+        markup.picked(Some([25.; 3]), &Camera::default(), &scene);
+        let mut snapshot = serde_json::to_value(markup.hot_notes()).unwrap();
+        snapshot["draft"]["text"] = serde_json::json!("Unfinished section review");
+        let mut restored = super::super::markup::Markup::default();
+        restored.restore_hot_notes(serde_json::from_value(snapshot.clone()).unwrap(), &scene);
+        assert!(restored.unsaved());
+        assert_eq!(serde_json::to_value(restored.hot_notes()).unwrap(), snapshot);
     }
     #[test]
     fn edge_clicks_replace_ctrl_adds_and_ctrl_deselects() {

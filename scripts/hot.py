@@ -27,7 +27,7 @@ BUILD = [
 ]
 POLL = 0.3
 DEBOUNCE = 0.4
-READY_TIMEOUT = 30.0
+READY_TIMEOUT = 150.0
 ERROR_LINES = 20
 RUN_FILE = re.compile(r"^(?:vtx-(\d+)(?:\.exe)?|session-(\d+)\.json(?:\..+)?)$")
 

@@ -38,19 +38,22 @@ struct Section {
     axis: usize,
     position: f32,
     flip: bool,
+    #[serde(default)]
+    normal: Option<[f32; 3]>,
 }
 
 impl View {
     fn capture(camera: &Camera, scene: &Scene) -> Self {
-        let section = camera.clip[..3]
-            .iter()
-            .position(|v| v.abs() > 0.5)
-            .map(|axis| {
-                let sign = camera.clip[axis];
-                let bounds = scene.exploded_bounds(camera.explode, camera.legacy_explode);
-                let span = bounds[1][axis] - bounds[0][axis];
+        let normal = [camera.clip[0], camera.clip[1], camera.clip[2]];
+        let section = (normal.iter().map(|v| v * v).sum::<f32>() > 0.5)
+            .then(|| {
+                let axis = (0..3).max_by(|&a, &b| normal[a].abs().total_cmp(&normal[b].abs())).unwrap();
+                let sign = if normal[axis] < 0. { -1. } else { 1. };
+                let normal = normal.map(|v| v * sign);
+                let bounds = super::section::projection_bounds(scene, camera, normal);
+                let span = bounds[1] - bounds[0];
                 let position = if span > 0. {
-                    ((camera.clip[3] / sign - bounds[0][axis]) / span).clamp(0., 1.)
+                    ((camera.clip[3] / sign - bounds[0]) / span).clamp(0., 1.)
                 } else {
                     0.5
                 };
@@ -58,6 +61,7 @@ impl View {
                     axis,
                     position,
                     flip: sign < 0.,
+                    normal: Some(normal),
                 }
             });
         Self {
@@ -80,7 +84,9 @@ impl View {
             && (self.explode == 0. || scene.explosion.is_some())
             && self
                 .section
-                .is_none_or(|s| s.axis < 3 && (0. ..=1.).contains(&s.position))
+                .is_none_or(|s| s.axis < 3 && (0. ..=1.).contains(&s.position)
+                    && s.normal.is_none_or(|n| n.iter().all(|v| v.is_finite())
+                        && (0.99..=1.01).contains(&n.iter().map(|v| v * v).sum::<f32>())))
     }
 
     pub fn restore(self, camera: &mut Camera) {
@@ -93,20 +99,20 @@ impl View {
         camera.legacy_explode = self.explode > 0. && !self.clearance_layout;
     }
 
-    pub fn section(self) -> (bool, usize, f32, bool) {
-        self.section.map_or((false, 0, 0.5, false), |s| {
-            (true, s.axis, s.position, s.flip)
+    pub fn section(self) -> (bool, usize, f32, bool, Option<[f32; 3]>) {
+        self.section.map_or((false, 0, 0.5, false, None), |s| {
+            (true, s.axis, s.position, s.flip, s.normal)
         })
     }
 
     /// Record the section as the tool holds it, rather than as recovered
     /// from the clip plane, so it restores exactly.
-    pub(super) fn set_section(&mut self, (on, axis, position, flip): (bool, usize, f32, bool)) {
-        self.section = on.then_some(Section { axis, position, flip });
+    pub(super) fn set_section(&mut self, (on, axis, position, flip, normal): (bool, usize, f32, bool, Option<[f32; 3]>)) {
+        self.section = on.then_some(Section { axis, position, flip, normal });
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Note {
     anchor: [f32; 3],
     view: View,
@@ -171,7 +177,29 @@ pub struct Markup {
     model: Option<(PathBuf, u64, std::time::SystemTime)>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct HotNotes {
+    notes: Vec<Note>,
+    selected: Option<usize>,
+    draft: Option<Note>,
+    dirty: bool,
+}
+
 impl Markup {
+    pub(super) fn hot_notes(&self) -> HotNotes {
+        HotNotes { notes: self.notes.clone(), selected: self.selected,
+            draft: self.draft.clone(), dirty: self.dirty }
+    }
+
+    pub(super) fn restore_hot_notes(&mut self, notes: HotNotes, scene: &Scene) {
+        let valid = |n: &Note| n.anchor.iter().all(|v| v.is_finite()) && n.view.valid(scene);
+        if notes.notes.iter().all(valid) && notes.draft.as_ref().is_none_or(valid) {
+            self.selected = notes.selected.filter(|&i| i < notes.notes.len());
+            self.notes = notes.notes;
+            self.draft = notes.draft;
+            self.dirty = notes.dirty;
+        }
+    }
     pub fn set_model(&mut self, path: PathBuf, stamp: Option<(u64, std::time::SystemTime)>) {
         let path = path.canonicalize().unwrap_or(path);
         self.model = stamp.map(|(size, modified)| (path, size, modified));
@@ -378,18 +406,19 @@ impl Markup {
         camera: &Camera,
         size: [u32; 2],
         frame: egui::Frame,
+        dock: &mut f32,
     ) -> Option<View> {
         if !self.open {
             return None;
         }
         let mut restore = None;
         let mut open = self.open;
-        egui::Window::new("Annotations")
+        let panel = egui::Window::new("Annotations")
             .title_bar(false)
             .frame(frame)
-            .anchor(egui::Align2::RIGHT_TOP, [-18., 66.])
-            .default_width(248.)
-            .max_width(290.)
+            .anchor(egui::Align2::RIGHT_TOP, [-super::ui::DOCK_MARGIN, *dock])
+            .min_width(super::ui::DOCK_WIDTH)
+            .max_width(super::ui::DOCK_WIDTH)
             .fade_in(false)
             .fade_out(false)
             .collapsible(false)
@@ -501,6 +530,7 @@ impl Markup {
                     ui.label(RichText::new(&self.message).size(11.));
                 }
             });
+        super::ui::dock_below(dock, panel.map(|panel| panel.response.rect));
         self.open = open;
         if !open {
             self.placing = false;

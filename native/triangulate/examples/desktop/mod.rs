@@ -15,6 +15,7 @@ mod picking;
 mod render;
 mod saved_image;
 mod ui;
+mod section;
 mod ui_gpu;
 mod updates;
 
@@ -1257,7 +1258,10 @@ impl ApplicationHandler<Event> for App {
                             } else if let (Some(ui), Some(scene), Some(context)) =
                                 (&mut viewer.ui, &viewer.scene, viewer.pick_context.take())
                             {
-                                if ui.tools.markup.placing {
+                                if ui.tools.section && ui.tools.section_pick {
+                                    ui.tools.section_picked(point, &context, scene,
+                                        &viewer.renderer.uploader.device, &viewer.renderer.uploader.queue);
+                                } else if ui.tools.markup.placing {
                                     if ui.tools.serial == context.serial {
                                         ui.tools.markup.picked(point, &context.camera, scene);
                                     }
@@ -1694,7 +1698,7 @@ impl ApplicationHandler<Event> for App {
                                     as u32,
                             ]);
                             if let Some(ui) = &mut viewer.ui {
-                                if !ui.tools.measure && !ui.tools.markup.placing {
+                                if !ui.tools.measure && !ui.tools.markup.placing && !(ui.tools.section && ui.tools.section_pick) {
                                     if ui.tools.mode != ui::Mode::Edge {
                                         ui.tools.clear();
                                     }
@@ -1909,7 +1913,7 @@ pub fn run() -> Result<()> {
     if startup.as_deref().is_some_and(|arg| arg == "--ui-check") {
         let model = args
             .next()
-            .ok_or("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup]")?;
+            .ok_or("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
         let output = args.next().ok_or("Missing UI screenshot output")?;
         let mode = args.next().unwrap_or_else(|| "clean".into());
         return render::inspect_check(

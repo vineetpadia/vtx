@@ -1732,19 +1732,58 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         }
         ui.tools.parts_open = true;
     }
-    ui.tools.measure = mode == "measure";
+    ui.tools.measure = matches!(mode, "measure" | "panels");
     if mode == "measure" {
         ui.tools.mode = super::ui::Mode::Distance;
     }
-    ui.tools.section = matches!(mode, "section" | "section-face");
+    ui.tools.section = matches!(mode, "section" | "section-face" | "panels");
+    if mode == "panels" {
+        // Every tool panel at once, to check how they share the window.
+        ui.tools.parts_open = scene.explosion.is_some();
+        ui.tools.markup.open = true;
+    }
     if mode == "section-face" {
         ui.tools.axis = 2;
+        camera.clip = [0.; 4];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &view, &depth, Some(&scene), &camera,
+            width as f32 / height as f32, [width, height]);
+        queue.submit([encoder.finish()]);
+        let pixels = read_rgba(device, queue, &texture, width, height)?;
+        let picker = Picker::new(&renderer);
+        let mut hit = None;
+        'search: for y in (height / 4..height * 3 / 4).step_by(19) {
+            for x in (width / 3..width * 3 / 4).step_by(19) {
+                let pixel = ((y * width + x) * 4) as usize;
+                if pixels[pixel..pixel + 3].iter().all(|v| *v > 246) { continue; }
+                let pending = picker.begin(&renderer, &scene, [width, height], [x, y]);
+                device.poll(wgpu::PollType::Wait)?;
+                if let Some(point) = pending.poll(device)?.flatten() {
+                    hit = Some((point, [x, y]));
+                    break 'search;
+                }
+            }
+        }
+        let (point, at) = hit.ok_or("Could not GPU-pick a section face")?;
+        ui.tools.section_pick = true;
+        ui.tools.section_picked(Some(point), &super::ui::PickContext {
+            camera: camera.clone(), size: [width, height], at,
+            serial: ui.tools.serial, additive: false,
+        }, &scene, device, queue);
+        let (_, _, position, _, normal) = ui.tools.section_settings();
+        let normal = normal.ok_or("Face pick did not create a section plane")?;
+        let [min, max] = super::section::projection_bounds(&scene, &camera, normal);
+        let offset = min + position * (max - min);
+        let residual = (normal.iter().zip(point).map(|(n, p)| n * p).sum::<f32>() - offset).abs();
+        if ui.tools.section_pick || residual > scene.diameter * 1e-4 {
+            return Err("Face-picked section did not pass through the clicked point".into());
+        }
     }
     if mode == "ortho" {
         camera.orthographic = true;
         camera.frame(&scene, width as f32 / height as f32);
     }
-    let mut picked = 0;
+    let mut picked = if mode == "section-face" { 1 } else { 0 };
     if mode == "markup" || mode == "explode-markup" {
         let pixels = read_rgba(device, queue, &texture, width, height)?;
         let picker = Picker::new(&renderer);
