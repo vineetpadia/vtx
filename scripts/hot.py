@@ -1,11 +1,12 @@
 """Hot reload for VTX Desktop.
 
-Usage: python scripts/hot.py [MODEL]
+Usage: python scripts/hot.py [--watch-only] [--no-launch] [MODEL]
 Builds the `hot` profile, runs the app, and rebuilds whenever native/**/*.rs, *.wgsl or
 Cargo.toml changes. Each good build replaces the running window in place, keeping its model,
 view, panels and position. Close the window or press Ctrl+C to stop.
 """
 
+import argparse
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE = ROOT / "native"
 TARGET = NATIVE / "target"
-RUN = TARGET / "hot-run"
+RUN = TARGET / "hot-run" / str(os.getpid())
 EXE = ".exe" if os.name == "nt" else ""
 BUILT = TARGET / "hot" / "examples" / ("vtx" + EXE)
 BUILD = [
@@ -160,8 +161,10 @@ def stop(process):
 
 
 class Launcher:
-    def __init__(self, model):
+    def __init__(self, model, watch_only=False, no_launch=False):
         self.model = model
+        self.watch_only = watch_only
+        self.no_launch = no_launch
         self.current = None  # (n, process)
         self.starting = None
 
@@ -170,11 +173,18 @@ class Launcher:
         clean(keep=None)
         snapshot = sources()
         event = None
+        say("watching native sources; session directory: {}".format(RUN))
+        if self.watch_only:
+            say("waiting for a source change before the first build")
+            snapshot, event = self.wait_for_change(snapshot)
         while True:
             ok, took, output = build()
             self.check_running()
             if ok:
-                self.swap(event, took)
+                if self.no_launch:
+                    say(prefix(event) + "built in {:.1f} s; launch disabled".format(took))
+                else:
+                    self.swap(event, took)
             else:
                 keeping = "keeping the running app" if self.current else "waiting for a change"
                 say(prefix(event) + "build failed in {:.1f} s; {}".format(took, keeping))
@@ -239,17 +249,23 @@ class Launcher:
 
 
 def main():
-    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
-        sys.exit(__doc__)
-    model = os.path.abspath(sys.argv[1]) if len(sys.argv) == 2 else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", nargs="?", help="model to open in a new hot-enabled window")
+    parser.add_argument("--watch-only", action="store_true",
+                        help="wait for the first source change instead of building immediately")
+    parser.add_argument("--no-launch", action="store_true",
+                        help="rebuild only, without opening or replacing any desktop window")
+    args = parser.parse_args()
+    model = os.path.abspath(args.model) if args.model else None
     if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # pipes and logs: keep "·" readable
-    launcher = Launcher(model)
+    launcher = Launcher(model, watch_only=args.watch_only, no_launch=args.no_launch)
     try:
         launcher.run()
     except KeyboardInterrupt:
-        launcher.shutdown()
         say("stopped")
+    finally:
+        launcher.shutdown()
 
 
 if __name__ == "__main__":
