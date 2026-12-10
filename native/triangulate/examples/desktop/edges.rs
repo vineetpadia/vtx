@@ -1,28 +1,13 @@
 //! Screen-space edge acceleration and finite-edge measurements.
 //! Built only after interaction, reused until the view changes.
 use super::{
-    camera::Camera,
+    camera::{aspect, Camera},
     features::{Feature, Index},
     model::Scene,
+    vec3::{add, dot, length, mul, segment_distance_2d, sub, P},
 };
 use nalgebra_glm as glm;
-type P = [f64; 3];
-fn add(a: P, b: P) -> P {
-    [0, 1, 2].map(|i| a[i] + b[i])
-}
-fn sub(a: P, b: P) -> P {
-    [0, 1, 2].map(|i| a[i] - b[i])
-}
-fn mul(a: P, s: f64) -> P {
-    a.map(|v| v * s)
-}
-fn dot(a: P, b: P) -> f64 {
-    (0..3).map(|i| a[i] * b[i]).sum()
-}
-fn norm(a: P) -> f64 {
-    dot(a, a).sqrt()
-}
-pub fn closest_segments(p: P, q: P, r: P, s: P) -> (P, P) {
+fn closest_segments(p: P, q: P, r: P, s: P) -> (P, P) {
     let u = sub(q, p);
     let v = sub(s, r);
     let w = sub(p, r);
@@ -139,7 +124,7 @@ fn nearest_pair(
     } else {
         for s in &segments[node.range.clone()] {
             let (a, b) = closest_segments(segment[0], segment[1], s[0], s[1]);
-            let distance = norm(sub(a, b));
+            let distance = length(sub(a, b));
             if distance < result.distance {
                 result.a = a;
                 result.b = b;
@@ -184,7 +169,7 @@ pub fn gap(a: &Feature, b: &Feature) -> Gap {
     if let (Feature::Line { a: p, b: q }, Feature::Line { a: r, b: s }) = (a, b) {
         let u = sub(*q, *p);
         let v = sub(*s, *r);
-        let length = norm(u) * norm(v);
+        let length = length(u) * length(v);
         if length > 1e-28 {
             result.angle = Some((dot(u, v).abs() / length).clamp(0., 1.).acos().to_degrees());
         }
@@ -205,20 +190,37 @@ pub fn key(camera: &Camera, size: [u32; 2]) -> Vec<u32> {
         .chain([u32::from(camera.orthographic)])
         .collect()
 }
-fn project(camera: &Camera, scene: &Scene, size: [u32; 2], p: P) -> Option<[f64; 2]> {
-    camera
-        .project(p.map(|v| v as f32), scene, size)
-        .map(|p| p.map(f64::from))
-}
-fn clipped(camera: &Camera, p: P) -> bool {
-    camera.clip[..3].iter().any(|v| *v != 0.)
-        && (0..3)
-            .map(|i| f64::from(camera.clip[i]) * p[i])
-            .sum::<f64>()
-            > f64::from(camera.clip[3])
+/// The visible part of each polyline segment: trimmed where it crosses the
+/// section plane, then projected to physical pixels. Yields the world and
+/// screen ends of every segment that is at least partly kept.
+pub fn visible_segments<'a>(
+    paths: &'a [Vec<P>],
+    camera: &'a Camera,
+    scene: &'a Scene,
+    size: [u32; 2],
+) -> impl Iterator<Item = ([P; 2], [[f64; 2]; 2])> + 'a {
+    paths.iter().flat_map(|path| path.windows(2)).filter_map(move |pair| {
+        let (mut p, mut q) = (pair[0], pair[1]);
+        if let Some((dp, dq)) = camera.beyond_cut(p).zip(camera.beyond_cut(q)) {
+            if dp > 0. && dq > 0. {
+                return None;
+            }
+            if (dp > 0.) != (dq > 0.) {
+                let cut = add(p, mul(sub(q, p), dp / (dp - dq)));
+                if dp > 0. {
+                    p = cut;
+                } else {
+                    q = cut;
+                }
+            }
+        }
+        let a = camera.project_f64(p, scene, size)?;
+        let b = camera.project_f64(q, scene, size)?;
+        Some(([p, q], [a, b]))
+    })
 }
 /// Shortest screen distance, in physical pixels, from `pointer` to the
-/// visible (unclipped, projectable) part of a feature's paths.
+/// visible part of a feature's paths.
 pub fn screen_distance(
     feature: &Feature,
     camera: &Camera,
@@ -226,22 +228,10 @@ pub fn screen_distance(
     size: [u32; 2],
     pointer: [f64; 2],
 ) -> f64 {
-    let mut best = f64::INFINITY;
-    for path in feature.paths() {
-        let mut previous: Option<[f64; 2]> = None;
-        for &p in path.iter() {
-            let point = if clipped(camera, p) { None } else { project(camera, scene, size, p) };
-            if let (Some(a), Some(b)) = (previous, point) {
-                let d = [b[0] - a[0], b[1] - a[1]];
-                let t = (((pointer[0] - a[0]) * d[0] + (pointer[1] - a[1]) * d[1])
-                    / (d[0] * d[0] + d[1] * d[1]).max(1e-20))
-                .clamp(0., 1.);
-                best = best.min((pointer[0] - a[0] - t * d[0]).hypot(pointer[1] - a[1] - t * d[1]));
-            }
-            previous = point;
-        }
-    }
-    best
+    let paths = feature.paths();
+    visible_segments(&paths, camera, scene, size)
+        .map(|(_, [a, b])| segment_distance_2d(pointer, a, b).0)
+        .fold(f64::INFINITY, f64::min)
 }
 struct Segment {
     a: [f64; 2],
@@ -288,80 +278,38 @@ impl ScreenEdges {
             size,
             build_ms: 0.,
         };
-        let weight = |p: P| {
-            let scale = 0.9 * (size[0] as f32 / size[1].max(1) as f32).min(1.) * camera.zoom
-                / scene.diameter;
-            let p = glm::vec3(
-                p[0] as f32 - scene.center[0] - camera.pan[0],
-                p[1] as f32 - scene.center[1] - camera.pan[1],
-                p[2] as f32 - scene.center[2] - camera.pan[2],
-            ) * scale;
-            let p = glm::quat_rotate_vec3(&camera.rotation, &p);
-            if camera.orthographic {
-                1.
-            } else {
-                f64::from((4. - p.z) * 0.25)
-            }
-        };
+        let aspect = aspect(size);
+        let weight = |p: P| f64::from(camera.view_point(p.map(|v| v as f32), scene, aspect).1);
         for (id, feature) in index.features.iter().enumerate() {
             if matches!(feature, Feature::Cylinder { .. }) {
                 continue;
             }
-            for path in feature.paths() {
-                for pair in path.windows(2) {
-                    let (mut p, mut q) = (pair[0], pair[1]);
-                    let (pc, qc) = (clipped(camera, p), clipped(camera, q));
-                    if pc && qc {
-                        continue;
-                    }
-                    if pc != qc {
-                        let d = |p: P| {
-                            (0..3)
-                                .map(|i| f64::from(camera.clip[i]) * p[i])
-                                .sum::<f64>()
-                                - f64::from(camera.clip[3])
-                        };
-                        let t = d(p) / (d(p) - d(q));
-                        let cut = add(p, mul(sub(q, p), t));
-                        if pc {
-                            p = cut;
-                        } else {
-                            q = cut;
-                        }
-                    }
-                    let (a, b) = match (
-                        project(camera, scene, size, p),
-                        project(camera, scene, size, q),
-                    ) {
-                        (Some(a), Some(b)) => (a, b),
-                        _ => continue,
-                    };
-                    let x0 = a[0].min(b[0]) - 18.;
-                    let y0 = a[1].min(b[1]) - 18.;
-                    let x1 = a[0].max(b[0]) + 18.;
-                    let y1 = a[1].max(b[1]) + 18.;
-                    if x1 < 0. || y1 < 0. || x0 > size[0] as f64 || y0 > size[1] as f64 {
-                        continue;
-                    }
-                    let first = [(x0.max(0.) / CELL) as usize, (y0.max(0.) / CELL) as usize];
-                    let last = [
-                        ((x1.max(0.) / CELL) as usize).min(cols - 1),
-                        ((y1.max(0.) / CELL) as usize).min(rows - 1),
-                    ];
-                    let s = cache.segments.len();
-                    cache.segments.push(Segment {
-                        a,
-                        b,
-                        p,
-                        q,
-                        id,
-                        wa: weight(p),
-                        wb: weight(q),
-                    });
-                    for y in first[1]..=last[1] {
-                        for x in first[0]..=last[0] {
-                            cache.cells[y * cols + x].push(s);
-                        }
+            for ([p, q], [a, b]) in visible_segments(index.paths(id), camera, scene, size) {
+                let x0 = a[0].min(b[0]) - 18.;
+                let y0 = a[1].min(b[1]) - 18.;
+                let x1 = a[0].max(b[0]) + 18.;
+                let y1 = a[1].max(b[1]) + 18.;
+                if x1 < 0. || y1 < 0. || x0 > size[0] as f64 || y0 > size[1] as f64 {
+                    continue;
+                }
+                let first = [(x0.max(0.) / CELL) as usize, (y0.max(0.) / CELL) as usize];
+                let last = [
+                    ((x1.max(0.) / CELL) as usize).min(cols - 1),
+                    ((y1.max(0.) / CELL) as usize).min(rows - 1),
+                ];
+                let s = cache.segments.len();
+                cache.segments.push(Segment {
+                    a,
+                    b,
+                    p,
+                    q,
+                    id,
+                    wa: weight(p),
+                    wb: weight(q),
+                });
+                for y in first[1]..=last[1] {
+                    for x in first[0]..=last[0] {
+                        cache.cells[y * cols + x].push(s);
                     }
                 }
             }
@@ -389,11 +337,7 @@ impl ScreenEdges {
             if circular && index.features[s.id].circle().is_none() {
                 continue;
             }
-            let d = [s.b[0] - s.a[0], s.b[1] - s.a[1]];
-            let t = (((pointer[0] - s.a[0]) * d[0] + (pointer[1] - s.a[1]) * d[1])
-                / (d[0] * d[0] + d[1] * d[1]).max(1e-20))
-            .clamp(0., 1.);
-            let distance = (pointer[0] - s.a[0] - t * d[0]).hypot(pointer[1] - s.a[1] - t * d[1]);
+            let (distance, t) = segment_distance_2d(pointer, s.a, s.b);
             if distance > radius {
                 continue;
             }
@@ -408,7 +352,7 @@ impl ScreenEdges {
         let (_, _, s, t) = best?;
         let u = (t / s.wb) / ((1. - t) / s.wa + t / s.wb);
         let world = add(s.p, mul(sub(s.q, s.p), u));
-        let expected = project(camera, scene, self.size, world)?;
+        let expected = camera.project_f64(world, scene, self.size)?;
         let at = [
             expected[0]
                 .floor()
@@ -419,10 +363,7 @@ impl ScreenEdges {
         ];
         let tolerance = index.features[s.id].circle().map_or(0., |c| {
             c.radius * (1. - (c.step * 0.5).cos()) + c.deviation * 2.
-        }) + f64::from(scene.diameter)
-            / f64::from(camera.zoom.max(1e-6))
-            / f64::from(self.size[1].max(1))
-            * 1.5;
+        }) + f64::from(camera.per_pixel(scene.diameter, self.size)) * 1.5;
         Some(Candidate {
             id: s.id,
             at,
@@ -440,7 +381,7 @@ pub fn visible(
     candidate: &Candidate,
     hit: Option<[f32; 3]>,
     camera: &Camera,
-    scene: &Scene,
+    _scene: &Scene,
 ) -> bool {
     let hit = match hit {
         Some(hit) => hit,
@@ -451,7 +392,6 @@ pub fn visible(
         &camera.rotation,
         &glm::vec3(d[0] as f32, d[1] as f32, d[2] as f32),
     );
-    let _ = scene;
     f64::from(eye.z) >= -candidate.tolerance
 }
 
@@ -461,7 +401,7 @@ mod tests {
     #[test]
     fn finite_segments_handle_parallel_skew_crossing_and_degenerate_edges() {
         let (a, b) = closest_segments([0., 0., 0.], [10., 0., 0.], [3., 4., 0.], [8., 4., 0.]);
-        assert!((norm(sub(a, b)) - 4.).abs() < 1e-12);
+        assert!((length(sub(a, b)) - 4.).abs() < 1e-12);
         let f = |a, b| Feature::Line { a, b };
         let g = gap(&f([0.; 3], [10., 0., 0.]), &f([5., -5., 2.], [5., 5., 2.]));
         assert!((g.distance - 2.).abs() < 1e-12);

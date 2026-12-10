@@ -11,6 +11,8 @@ use winit::{event::WindowEvent, window::Window};
 
 const INK: Color32 = Color32::from_rgb(28, 39, 53);
 const ACCENT: Color32 = Color32::from_rgb(0, 124, 168);
+/// How near, in logical pixels, a click must be to an edge to select it.
+const EDGE_PICK_RADIUS: f64 = 10.;
 /// Work shorter than this is never announced; it would only flash.
 const BUSY_NOTICE: std::time::Duration = std::time::Duration::from_millis(250);
 pub fn schedule_repaint(event: &WindowEvent, repaint: bool) -> bool {
@@ -181,6 +183,9 @@ pub struct Tools {
     pub serial: u64,
     busy_since: Option<std::time::Instant>,
     deferred: Option<(Option<[f32; 3]>, PickContext)>,
+    /// Screen-space edges for clicks resolved here, as the window keeps its own for hover.
+    screen_edges: Option<edges::ScreenEdges>,
+    pixels_per_point: f32,
     pub(super) axis: usize,
     pub section_pick: bool,
     section_normal: Option<[f32; 3]>,
@@ -220,6 +225,8 @@ impl Default for Tools {
             serial: 0,
             busy_since: None,
             deferred: None,
+            screen_edges: None,
+            pixels_per_point: 1.,
             axis: 0,
             section_pick: false,
             section_normal: None,
@@ -317,6 +324,7 @@ impl Tools {
     pub fn set_index(&mut self, index: Index, scene: &Scene) {
         self.indexing = false;
         self.index = Some(index);
+        self.screen_edges = None;
         if let Some((point, context)) = self.deferred.take() {
             self.picked_at(point, &context, scene);
         }
@@ -335,16 +343,7 @@ impl Tools {
         }
         self.pending = false;
         if matches!(self.mode, Mode::Diameter | Mode::Edge) {
-            let selected = self.index.as_ref().and_then(|index| {
-                index.select(
-                    &context.camera,
-                    scene,
-                    context.size,
-                    context.at,
-                    point,
-                    self.mode == Mode::Diameter,
-                )
-            });
+            let selected = self.feature_at(point, context, scene);
             if self.mode == Mode::Edge {
                 self.select_edge(selected, context.additive);
             } else {
@@ -374,6 +373,23 @@ impl Tools {
                 self.message = format!("{name} snap");
             }
         }
+    }
+    /// The edge (or, in Diameter mode, circle or cylinder wall) under a
+    /// click. Edges are found the same way as for hover and direct clicks.
+    fn feature_at(&mut self, hit: Option<[f32; 3]>, context: &PickContext, scene: &Scene) -> Option<Feature> {
+        let index = self.index.as_ref()?;
+        let (camera, size) = (&context.camera, context.size);
+        if self.screen_edges.as_ref().is_none_or(|cache| !cache.matches(camera, size)) {
+            self.screen_edges = Some(edges::ScreenEdges::new(index, camera, scene, size));
+        }
+        let circular = self.mode == Mode::Diameter;
+        let radius = EDGE_PICK_RADIUS * f64::from(self.pixels_per_point);
+        self.screen_edges
+            .as_ref()?
+            .nearest(index, context.at, radius, circular, scene, camera)
+            .filter(|c| edges::visible(c, hit, camera, scene))
+            .map(|c| index.features[c.id].clone())
+            .or_else(|| circular.then(|| index.wall_at(camera, hit)).flatten())
     }
     pub fn select_edge(&mut self, feature: Option<Feature>, additive: bool) {
         if let Some(feature) = feature {
@@ -469,6 +485,7 @@ impl Tools {
         activity: &Activity,
     ) -> bool {
         let mut changed = false;
+        self.pixels_per_point = ctx.pixels_per_point();
         let old_explode = camera.explode;
         let old_explode_layout = camera.legacy_explode;
         self.dragging_explode = false;
@@ -1156,31 +1173,10 @@ impl Tools {
                     }
                 }
                 for (feature, color) in highlights {
-                    for path in feature.paths() {
-                        for pair in path.windows(2) {
-                            let clipped = |p: [f64; 3]| {
-                                camera.clip[..3].iter().any(|v| *v != 0.)
-                                    && (0..3)
-                                        .map(|i| f64::from(camera.clip[i]) * p[i])
-                                        .sum::<f64>()
-                                        > f64::from(camera.clip[3])
-                            };
-                            if clipped(pair[0]) || clipped(pair[1]) {
-                                continue;
-                            }
-                            if let (Some(a), Some(b)) = (
-                                camera.project(pair[0].map(|v| v as f32), scene, size),
-                                camera.project(pair[1].map(|v| v as f32), scene, size),
-                            ) {
-                                painter.line_segment(
-                                    [
-                                        egui::pos2(a[0] / ppp, a[1] / ppp),
-                                        egui::pos2(b[0] / ppp, b[1] / ppp),
-                                    ],
-                                    egui::Stroke::new(2.5, color),
-                                );
-                            }
-                        }
+                    let paths = feature.paths();
+                    for (_, ends) in edges::visible_segments(&paths, camera, scene, size) {
+                        let [a, b] = ends.map(|p| egui::pos2(p[0] as f32 / ppp, p[1] as f32 / ppp));
+                        painter.line_segment([a, b], egui::Stroke::new(2.5, color));
                     }
                     if let Some(c) = feature.circle() {
                         if let Some(p) = camera.project(c.center.map(|v| v as f32), scene, size) {
@@ -1667,8 +1663,8 @@ mod tests {
             exact: false,
             step: 0.1,
         };
-        let index = Index {
-            features: vec![
+        let index = Index::new(
+            vec![
                 Feature::Circle(circle.clone()),
                 Feature::Cylinder {
                     rim: circle,
@@ -1679,58 +1675,123 @@ mod tests {
                     b: [75., 25., 50.],
                 },
             ],
-            elapsed_ms: 0.,
-        };
-        let at = |p| {
-            let p = camera.project(p, &scene, [1000, 800]).unwrap();
+            0.,
+        );
+        let size = [1000, 800];
+        let at = |camera: &Camera, p| {
+            let p = camera.project(p, &scene, size).unwrap();
             [p[0] as u32, p[1] as u32]
         };
+        let mut tools = Tools {
+            measure: true,
+            mode: Mode::Diameter,
+            ..Default::default()
+        };
+        tools.set_index(index, &scene);
+        let mut pick = |camera: &Camera, p: [f32; 3], hit: [f32; 3]| {
+            let context = PickContext {
+                camera: camera.clone(),
+                size,
+                at: at(camera, p),
+                serial: tools.serial,
+                additive: false,
+            };
+            tools.picked_at(Some(hit), &context, &scene);
+            tools.selected.clone()
+        };
         let rim = [62.7, 50., 50.];
-        assert!(index
-            .select(&camera, &scene, [1000, 800], at(rim), Some(rim), true)
-            .is_some());
+        assert!(matches!(pick(&camera, rim, rim), Some(Feature::Circle(_))));
         let wall = [62.7, 50., 60.];
-        assert!(matches!(
-            index.select(&camera, &scene, [1000, 800], at(wall), Some(wall), true),
-            Some(Feature::Cylinder { .. })
-        ));
-        assert!(index
-            .select(
-                &camera,
-                &scene,
-                [1000, 800],
-                at(rim),
-                Some([62.7, 50., 80.]),
-                true
-            )
-            .is_none());
+        assert!(matches!(pick(&camera, wall, wall), Some(Feature::Cylinder { .. })));
+        assert!(pick(&camera, rim, [62.7, 50., 80.]).is_none());
+        let mut cut = camera.clone();
+        cut.clip = [0., 0., 1., 40.];
+        assert!(pick(&cut, rim, rim).is_none());
+        let index = tools.index.as_ref().unwrap();
         assert_eq!(
-            index
-                .snap(&camera, &scene, [1000, 800], at([50.; 3]), None)
-                .unwrap(),
+            index.snap(&camera, &scene, size, at(&camera, [50.; 3]), None).unwrap(),
             ([50., 50., 70.], "Center")
         );
         assert!(index
-            .snap(
-                &camera,
-                &scene,
-                [1000, 800],
-                at([50.; 3]),
-                Some([50., 50., 80.])
-            )
+            .snap(&camera, &scene, size, at(&camera, [50.; 3]), Some([50., 50., 80.]))
             .is_none());
-        camera.clip = [0., 0., 1., 40.];
-        let p = camera.project(rim, &scene, [1000, 800]).unwrap();
-        assert!(index
-            .select(
-                &camera,
-                &scene,
-                [1000, 800],
-                [p[0] as u32, p[1] as u32],
-                Some(rim),
-                true
-            )
-            .is_none());
+    }
+    #[test]
+    fn an_edge_crossing_the_section_keeps_its_visible_part() {
+        let scene = sample_scene(Some(0.001));
+        let mut camera = Camera::default();
+        camera.rotation = glm::quat_identity();
+        camera.clip = [1., 0., 0., 40.];
+        let size = [1000, 800];
+        let line = Feature::Line {
+            a: [25., 50., 50.],
+            b: [75., 50., 50.],
+        };
+        let paths = line.paths();
+        let kept: Vec<_> = edges::visible_segments(&paths, &camera, &scene, size).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, [[25., 50., 50.], [40., 50., 50.]]);
+        let pointer = |camera: &Camera, p| camera.project(p, &scene, size).unwrap().map(f64::from);
+        let near = pointer(&camera, [30., 50., 50.]);
+        let cut_away = pointer(&camera, [60., 50., 50.]);
+        assert!(edges::screen_distance(&line, &camera, &scene, size, near) < 1.);
+        assert!(edges::screen_distance(&line, &camera, &scene, size, cut_away) > 20.);
+        camera.clip = [-1., 0., 0., -40.];
+        let kept: Vec<_> = edges::visible_segments(&paths, &camera, &scene, size).collect();
+        assert_eq!(kept[0].0, [[40., 50., 50.], [75., 50., 50.]]);
+        let mut tools = Tools {
+            measure: true,
+            index: Some(Index::new(vec![line.clone()], 0.)),
+            ..Default::default()
+        };
+        tools.picked_at(
+            None,
+            &PickContext {
+                camera: camera.clone(),
+                size,
+                at: cut_away.map(|v| v as u32),
+                serial: tools.serial,
+                additive: false,
+            },
+            &scene,
+        );
+        assert_eq!(tools.selected, Some(line));
+    }
+    #[test]
+    fn a_click_while_edges_load_selects_what_a_direct_click_would() {
+        let scene = sample_scene(Some(0.001));
+        let mut camera = Camera::default();
+        camera.rotation = glm::quat_identity();
+        let size = [1000, 800];
+        let line = Feature::Line {
+            a: [25., 50., 50.],
+            b: [75., 50., 50.],
+        };
+        let index = Index::new(vec![line.clone()], 0.);
+        let cache = edges::ScreenEdges::new(&index, &camera, &scene, size);
+        let p = camera.project([50.; 3], &scene, size).unwrap();
+        for offset in [3., 12.] {
+            let at = [p[0] as u32, (p[1] + offset) as u32];
+            let direct = cache
+                .nearest(&index, at, EDGE_PICK_RADIUS, false, &scene, &camera)
+                .map(|c| index.features[c.id].clone());
+            let mut tools = Tools {
+                measure: true,
+                indexing: true,
+                ..Default::default()
+            };
+            let context = PickContext {
+                camera: camera.clone(),
+                size,
+                at,
+                serial: tools.serial,
+                additive: false,
+            };
+            tools.picked_at(Some([50., 50. - offset as f32 * 0.2, 0.]), &context, &scene);
+            tools.set_index(Index::new(vec![line.clone()], 0.), &scene);
+            assert_eq!(tools.selected, direct, "offset {offset}");
+            assert_eq!(direct.is_some(), f64::from(offset) < EDGE_PICK_RADIUS);
+        }
     }
     #[test]
     fn measurement_units_are_explicit_and_convert_mm_to_inches() {
@@ -1910,10 +1971,7 @@ mod tests {
             a: [25., 50., 50.],
             b: [75., 50., 50.],
         };
-        let index = Index {
-            features: vec![line],
-            elapsed_ms: 0.,
-        };
+        let index = Index::new(vec![line], 0.);
         let size = [1000, 800];
         let cache = edges::ScreenEdges::new(&index, &camera, &scene, size);
         let p = camera.project([50.; 3], &scene, size).unwrap();
