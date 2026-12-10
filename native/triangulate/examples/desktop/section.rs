@@ -212,6 +212,15 @@ pub fn nearest_face_plane(
         return Ok(None);
     }
     let review = scene.parts_review.state();
+    let tolerance = f64::from(scene.diameter) * 1e-4;
+    // Twice the tolerance absorbs f32 rounding in the stored bounds.
+    let near = |[lo, hi]: [[f32; 3]; 2], offset: [f32; 3]| {
+        let gap = |i: usize| {
+            let (lo, hi) = (f64::from(lo[i] + offset[i]), f64::from(hi[i] + offset[i]));
+            (lo - point[i]).max(point[i] - hi).max(0.)
+        };
+        (0..3).map(|i| gap(i) * gap(i)).sum::<f64>() <= 4. * tolerance * tolerance
+    };
     let mut best: Option<FacePlane> = None;
     for (part_index, part) in scene.parts.iter().enumerate() {
         if part.points || part.lines {
@@ -219,6 +228,21 @@ pub fn nearest_face_plane(
         }
         let batches = review.batches(part_index);
         if batches.is_some_and(<[_]>::is_empty) {
+            continue;
+        }
+        let count = part.instances.as_ref().map_or(1, |i| i.count);
+        let candidates: Vec<u32> = super::parts::pick_ranges(batches, count)
+            .flatten()
+            .filter(|&instance| match &part.instances {
+                Some(batch) => {
+                    let offset = batch.components.get(instance as usize).zip(scene.explosion.as_ref())
+                        .map_or([0.; 3], |(&id, explosion)| explosion.applied_offset(id));
+                    batch.bounds.get(instance as usize).is_none_or(|&bounds| near(bounds, offset))
+                }
+                None => near(part.bounds, [0.; 3]),
+            })
+            .collect();
+        if candidates.is_empty() {
             continue;
         }
         let mut mesh = super::readback::read_mesh(
@@ -231,8 +255,7 @@ pub fn nearest_face_plane(
         )?;
         mesh.indices.truncate(part.count as usize);
         let local: Vec<Point> = mesh.positions.iter().map(|p| p.map(f64::from)).collect();
-        let count = part.instances.as_ref().map_or(1, |i| i.count);
-        for instance in super::parts::pick_ranges(batches, count).flatten() {
+        for instance in candidates {
             let matrix = if part.instances.is_some() {
                 let m = mesh.instances.get(instance as usize).ok_or("Invalid instance matrix buffer")?;
                 Some(m.map(|row| row.map(f64::from)))
@@ -273,7 +296,7 @@ pub fn nearest_face_plane(
             }
         }
     }
-    Ok(best.filter(|hit| hit.distance <= f64::from(scene.diameter) * 1e-4)
+    Ok(best.filter(|hit| hit.distance <= tolerance)
         .map(|mut hit| {
             hit.plane.offset = dot(hit.plane.normal, point);
             hit

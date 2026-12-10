@@ -144,6 +144,15 @@ impl Explosion {
         }
     }
 
+    /// Translation currently written to a component's instance matrices.
+    pub fn applied_offset(&self, component: usize) -> [f32; 3] {
+        let (amount, legacy) = *self.applied.lock().unwrap();
+        if amount == 0. {
+            return [0.; 3];
+        }
+        self.offsets(legacy)[component].map(|v| v * amount)
+    }
+
     pub fn guides(&self, amount: f32, visible: impl Fn(usize) -> bool) -> Vec<([f32; 3], [f32; 3])> {
         self.components
             .iter()
