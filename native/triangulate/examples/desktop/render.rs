@@ -874,8 +874,10 @@ impl Renderer {
             }),
             ..Default::default()
         });
+        // Without transparent parts this pass equals the one above; the
+        // composite then reads an empty buffer and gets the same edges.
         if camera.edges && scene.is_some_and(|s| s.raster_size.is_none()) {
-            if let Some(scene) = scene {
+            if let Some(scene) = scene.filter(|s| s.parts.iter().any(|p| p.transparent)) {
                 self.draw_parts(&mut pass, scene, false, true, camera);
             }
         }
