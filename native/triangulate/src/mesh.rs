@@ -22,6 +22,8 @@ pub struct Mesh {
 
 pub struct PlacedBody {
     pub entity: usize,
+    /// The solid's STEP label.
+    pub name: String,
     pub placement: usize,
     pub vertices: std::ops::Range<usize>,
     pub triangles: std::ops::Range<usize>,

@@ -20,8 +20,6 @@ use crate::{
 };
 use nurbs::{BSplineSurface, SampledCurve, SampledSurface, NURBSSurface, KnotVector};
 
-const SAVE_DEBUG_SVGS: bool = false;
-const SAVE_PANIC_SVGS: bool = false;
 const UNSTYLED: DVec3 = DVec3::new(-1.0, -1.0, -1.0);
 const DEFAULT_COLOR: DVec3 = DVec3::new(0.5, 0.5, 0.5);
 
@@ -207,70 +205,57 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
                 let v_start = mesh.verts.len();
                 let t_start = mesh.triangles.len();
                 let style = FaceStyle { colors: &colors, inherited: surface_color(&colors, id.0) };
-                match &s[*id] {
-                    Entity::ManifoldSolidBrep(b) =>
-                        closed_shell(s, b.outer, &mut mesh, &mut stats, style),
-                    Entity::ShellBasedSurfaceModel(b) =>
+                let name = match &s[*id] {
+                    Entity::ManifoldSolidBrep(b) => {
+                        closed_shell(s, b.outer, &mut mesh, &mut stats, style);
+                        b.name.0
+                    },
+                    Entity::ShellBasedSurfaceModel(b) => {
                         for v in &b.sbsm_boundary {
                             shell(s, *v, &mut mesh, &mut stats, style);
-                        },
-                    Entity::BrepWithVoids(b) =>
+                        }
+                        b.name.0
+                    },
+                    Entity::BrepWithVoids(b) => {
                         // TODO: handle voids
-                        closed_shell(s, b.outer, &mut mesh, &mut stats, style),
+                        closed_shell(s, b.outer, &mut mesh, &mut stats, style);
+                        b.name.0
+                    },
                     _ => {
                         warn!("Skipping {:?} (not a known solid)", s[*id]);
                         return (mesh, stats);
                     },
                 };
 
-                // Build copies of the mesh by copying and applying transforms
-                let v_end = mesh.verts.len();
-                let t_end = mesh.triangles.len();
-                if t_start != t_end {
-                    mesh.bodies.push(mesh::PlacedBody {
-                        entity: id.0, placement: 0, vertices: v_start..v_end, triangles: t_start..t_end,
-                    });
-                }
-                for (placement, (mat, inherited)) in placements.iter().enumerate().skip(1) {
-                    let copy_v = mesh.verts.len();
-                    let copy_t = mesh.triangles.len();
+                // Copy the untransformed body for each later placement, then
+                // transform the original in place for the first one.
+                let (v_end, t_end) = (mesh.verts.len(), mesh.triangles.len());
+                for placement in (1..placements.len()).chain([0]) {
+                    let (mat, inherited) = placements[placement];
+                    let (vertices, triangles) = if placement == 0 {
+                        (v_start..v_end, t_start..t_end)
+                    } else {
+                        let (copy_v, copy_t) = (mesh.verts.len(), mesh.triangles.len());
+                        mesh.verts.extend_from_within(v_start..v_end);
+                        let offset = (copy_v - v_start) as u32;
+                        mesh.triangles.extend_from_within(t_start..t_end);
+                        for t in &mut mesh.triangles[copy_t..] {
+                            t.verts.add_scalar_mut(offset);
+                        }
+                        (copy_v..mesh.verts.len(), copy_t..mesh.triangles.len())
+                    };
                     let fallback = inherited.unwrap_or(DEFAULT_COLOR);
                     mesh.has_colors |= inherited.is_some();
-                    for v in v_start..v_end {
-                        let p = mesh.verts[v].pos;
-                        let p_h = DVec4::new(p.x, p.y, p.z, 1.0);
-                        let pos = (mat * p_h).xyz();
-
-                        let color = mesh.verts[v].color;
-                        let color = if color.x < 0.0 { fallback } else { color };
-                        mesh.verts.push(mesh::Vertex { pos, color });
-                    }
-                    let offset = mesh.verts.len() - v_end;
-                    for t in t_start..t_end {
-                        let mut tri = mesh.triangles[t];
-                        tri.verts.add_scalar_mut(offset as u32);
-                        mesh.triangles.push(tri);
+                    for v in &mut mesh.verts[vertices.clone()] {
+                        v.pos = (mat * DVec4::new(v.pos.x, v.pos.y, v.pos.z, 1.0)).xyz();
+                        if v.color.x < 0.0 {
+                            v.color = fallback;
+                        }
                     }
                     if t_start != t_end {
                         mesh.bodies.push(mesh::PlacedBody {
-                            entity: id.0, placement, vertices: copy_v..mesh.verts.len(),
-                            triangles: copy_t..mesh.triangles.len(),
+                            entity: id.0, name: name.to_owned(), placement, vertices, triangles,
                         });
-                    }
-                }
-
-                // Now that we've built all of the other copies of the mesh,
-                // re-use the original mesh and apply the first transform
-                let (mat, inherited) = placements[0];
-                let fallback = inherited.unwrap_or(DEFAULT_COLOR);
-                mesh.has_colors |= inherited.is_some();
-                for v in v_start..v_end {
-                    let p = mesh.verts[v].pos;
-                    let p_h = DVec4::new(p.x, p.y, p.z, 1.0);
-                    mesh.verts[v].pos = (mat * p_h).xyz();
-
-                    if mesh.verts[v].color.x < 0.0 {
-                        mesh.verts[v].color = fallback;
                     }
                 }
                 (mesh, stats)
@@ -295,6 +280,33 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
         eprintln!("Face phases (summed worker ms): surface={surface:.2}, contours={contours:.2}, projection={projection:.2}, cdt={cdt:.2}");
     }
     (mesh, stats)
+}
+
+/// A triangulated STEP model with its declared length unit.
+pub struct Triangulated {
+    pub mesh: Mesh,
+    pub stats: Stats,
+    pub meters_per_unit: Option<f64>,
+    /// Time spent flattening, parsing and triangulating.
+    pub phases: [std::time::Duration; 3],
+}
+
+/// Flattens, parses and triangulates STEP file contents. The input is
+/// dropped once flattened, before the larger parse and mesh allocations.
+pub fn triangulate_step(input: impl AsRef<[u8]>) -> Triangulated {
+    let start = std::time::Instant::now();
+    let flat = StepFile::strip_flatten(input.as_ref());
+    drop(input);
+    let flattened = start.elapsed();
+    let step = StepFile::parse(&flat);
+    let parsed = start.elapsed();
+    let (mesh, stats) = triangulate(&step);
+    Triangulated {
+        mesh,
+        stats,
+        meters_per_unit: StepFile::length_unit(&flat),
+        phases: [flattened, parsed - flattened, start.elapsed() - parsed],
+    }
 }
 
 fn item_defined_transformation(s: &StepFile, t: Id<ItemDefinedTransformation_>) -> DMat4 {
@@ -564,37 +576,26 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     }) || pts.iter().any(|point| !point.0.is_finite() || !point.1.is_finite()) {
         return Err(Error::InvalidFacePosition);
     }
-    let debug_points = SAVE_PANIC_SVGS.then(|| pts.clone());
-    let result = std::panic::catch_unwind(|| {
-        let mut pts = pts;
-        loop {
-            let mut t = match cdt::Triangulation::new_with_edges(&pts, &edges) {
-                Err(e) => break Err(e),
-                Ok(t) => t,
-            };
-            match t.run() {
-                Ok(()) => break Ok(t),
-                // If triangulation failed due to a Steiner point on a fixed
-                // edge, then reassign that point to pts[0] (so it will be
-                // ignored as a duplicate)
-                Err(cdt::Error::PointOnFixedEdge(p)) if p >= bonus_points => {
-                    pts[p] = pts[0];
-                    continue;
-                },
-                Err(e) => {
-                    if SAVE_DEBUG_SVGS {
-                        let filename = format!("err{}.svg", face.face_geometry.0);
-                        t.save_debug_svg(&filename)
-                            .expect("Could not save debug SVG");
-                    }
-                    break Err(e)
-                },
-            }
+    let result = loop {
+        let mut t = match cdt::Triangulation::new_with_edges(&pts, &edges) {
+            Err(e) => break Err(e),
+            Ok(t) => t,
+        };
+        match t.run() {
+            Ok(()) => break Ok(t),
+            // If triangulation failed due to a Steiner point on a fixed
+            // edge, then reassign that point to pts[0] (so it will be
+            // ignored as a duplicate)
+            Err(cdt::Error::PointOnFixedEdge(p)) if p >= bonus_points => {
+                pts[p] = pts[0];
+                continue;
+            },
+            Err(e) => break Err(e),
         }
-    });
+    };
     mark(3);
     match result {
-        Ok(Ok(t)) => {
+        Ok(t) => {
             for (a, b, c) in t.triangles() {
                 let a = (a + offset) as u32;
                 let b = (b + offset) as u32;
@@ -608,23 +609,12 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                 });
             }
         },
-        Ok(Err(e)) => {
+        Err(e) => {
             error!("Got error while triangulating {}: {:?}",
                    face.face_geometry.0, e);
             stats.num_errors += 1;
             mesh.verts.truncate(v_start);
         },
-        Err(e) => {
-            error!("Got panic while triangulating {}: {:?}",
-                   face.face_geometry.0, e);
-            if let Some(points) = debug_points {
-                let filename = format!("panic{}.svg", face.face_geometry.0);
-                cdt::save_debug_panic(&points, &edges, &filename)
-                    .expect("Could not save debug SVG");
-            }
-            stats.num_panics += 1;
-            mesh.verts.truncate(v_start);
-        }
     }
     Ok(())
 }
@@ -658,22 +648,8 @@ fn get_surface(s: &StepFile, surf: ap214::Surface) -> Result<Surface, Error> {
         },
         Entity::BSplineSurfaceWithKnots(b) =>
         {
-            // TODO: make KnotVector::from_multiplicies accept iterators?
-            let u_knots: Vec<f64> = b.u_knots.iter().map(|k| k.0).collect();
-            let u_multiplicities: Vec<usize> = b.u_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let u_knot_vec = KnotVector::from_multiplicities(
-                b.u_degree.try_into().expect("Got negative degree"),
-                &u_knots, &u_multiplicities);
-
-            let v_knots: Vec<f64> = b.v_knots.iter().map(|k| k.0).collect();
-            let v_multiplicities: Vec<usize> = b.v_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let v_knot_vec = KnotVector::from_multiplicities(
-                b.v_degree.try_into().expect("Got negative degree"),
-                &v_knots, &v_multiplicities);
+            let u_knot_vec = knot_vector(b.u_degree, &b.u_knots, &b.u_multiplicities);
+            let v_knot_vec = knot_vector(b.v_degree, &b.v_knots, &b.v_multiplicities);
 
             let control_points_list = control_points_2d(s, &b.control_points_list);
 
@@ -700,22 +676,8 @@ fn get_surface(s: &StepFile, surf: ap214::Surface) -> Result<Surface, Error> {
                 return Err(Error::UnknownCurveType)
             };
 
-            // TODO: make KnotVector::from_multiplicies accept iterators?
-            let u_knots: Vec<f64> = bspline.u_knots.iter().map(|k| k.0).collect();
-            let u_multiplicities: Vec<usize> = bspline.u_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let u_knot_vec = KnotVector::from_multiplicities(
-                bspline.u_degree.try_into().expect("Got negative degree"),
-                &u_knots, &u_multiplicities);
-
-            let v_knots: Vec<f64> = bspline.v_knots.iter().map(|k| k.0).collect();
-            let v_multiplicities: Vec<usize> = bspline.v_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let v_knot_vec = KnotVector::from_multiplicities(
-                bspline.v_degree.try_into().expect("Got negative degree"),
-                &v_knots, &v_multiplicities);
+            let u_knot_vec = knot_vector(bspline.u_degree, &bspline.u_knots, &bspline.u_multiplicities);
+            let v_knot_vec = knot_vector(bspline.v_degree, &bspline.v_knots, &bspline.v_multiplicities);
 
             let control_points_list = control_points_2d(
                     s, &bspline.control_points_list)
@@ -743,6 +705,14 @@ fn get_surface(s: &StepFile, surf: ap214::Surface) -> Result<Surface, Error> {
             Err(Error::UnknownSurfaceType)
         },
     }
+}
+
+fn knot_vector(degree: i64, knots: &[ParameterValue], multiplicities: &[i64]) -> KnotVector {
+    let knots: Vec<f64> = knots.iter().map(|k| k.0).collect();
+    let multiplicities: Vec<usize> = multiplicities.iter()
+        .map(|&k| k.try_into().expect("Got negative multiplicity"))
+        .collect();
+    KnotVector::from_multiplicities(degree.try_into().expect("Got negative degree"), &knots, &multiplicities)
 }
 
 fn control_points_1d(s: &StepFile, row: &Vec<CartesianPoint>) -> Vec<DVec3> {
@@ -836,13 +806,7 @@ fn curve(s: &StepFile, edge_curve: &ap214::EdgeCurve_,
             let control_points_list = control_points_1d(
                 s, &c.control_points_list);
 
-            let knots: Vec<f64> = c.knots.iter().map(|k| k.0).collect();
-            let multiplicities: Vec<usize> = c.knot_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let knot_vec = KnotVector::from_multiplicities(
-                c.degree.try_into().expect("Got negative degree"),
-                &knots, &multiplicities);
+            let knot_vec = knot_vector(c.degree, &c.knots, &c.knot_multiplicities);
 
             let curve = nurbs::BSplineCurve::new(
                 c.closed_curve.0.unwrap() == false,
@@ -864,13 +828,7 @@ fn curve(s: &StepFile, edge_curve: &ap214::EdgeCurve_,
                 warn!("Could not get RationalBSplineCurve from {:?}", v[1]);
                 return Err(Error::UnknownCurveType)
             };
-            let knots: Vec<f64> = bspline.knots.iter().map(|k| k.0).collect();
-            let multiplicities: Vec<usize> = bspline.knot_multiplicities.iter()
-                .map(|&k| k.try_into().expect("Got negative multiplicity"))
-                .collect();
-            let knot_vec = KnotVector::from_multiplicities(
-                bspline.degree.try_into().expect("Got negative degree"),
-                &knots, &multiplicities);
+            let knot_vec = knot_vector(bspline.degree, &bspline.knots, &bspline.knot_multiplicities);
 
             let control_points_list = control_points_1d(
                     s, &bspline.control_points_list)

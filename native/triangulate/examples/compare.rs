@@ -1,6 +1,5 @@
 use std::{env, fs, io::{self, Write}, path::Path, time::Instant};
-use step::step_file::StepFile;
-use triangulate::triangulate::triangulate;
+use triangulate::triangulate::{triangulate_step, Triangulated};
 
 mod obj;
 mod gltf_mesh;
@@ -124,12 +123,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let input = fs::read(&path)?;
     let read = start.elapsed();
-    let flat = StepFile::strip_flatten(&input);
-    let scan = start.elapsed();
-    let step = StepFile::parse(&flat);
-    let parse = start.elapsed();
-    let (mesh, stats) = triangulate(&step);
-    let elapsed = start.elapsed();
+    let Triangulated { mesh, stats, phases: [scan, parse, triangulate], .. } = triangulate_step(input);
+    let (scan, parse, elapsed) = (read + scan, read + scan + parse, read + scan + parse + triangulate);
     if output.as_deref() == Some("--stream") {
         if mesh.triangles.is_empty() {
             return Err("native engine returned no triangles".into());

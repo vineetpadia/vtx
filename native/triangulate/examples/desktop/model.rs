@@ -8,7 +8,6 @@ use std::{
     time::Instant,
 };
 
-use step::step_file::StepFile;
 use wgpu::util::DeviceExt;
 
 use super::Result;
@@ -1359,11 +1358,9 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
             }
         }
         "stp" | "step" | "p21" => {
-            let bytes = fs::read(path)?;
-            let flat = StepFile::strip_flatten(&bytes);
-            builder.scene.meters_per_unit = step_length_unit(&flat);
-            let step = StepFile::parse(&flat);
-            let (mesh, stats) = triangulate::triangulate::triangulate(&step);
+            let triangulate::triangulate::Triangulated { mesh, stats, meters_per_unit, .. } =
+                triangulate::triangulate::triangulate_step(fs::read(path)?);
+            builder.scene.meters_per_unit = meters_per_unit;
             let points: Vec<Point> = mesh
                 .verts
                 .iter()
@@ -1396,15 +1393,8 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 bodies.sort_unstable_by_key(|body| (body.entity, body.placement));
                 let components = builder.reserve_components(bodies.len());
                 for (body, id) in bodies.into_iter().zip(components) {
-                    use step::ap214::Entity;
-                    let name = match &step.0[body.entity] {
-                        Entity::ManifoldSolidBrep(value) => value.name.0,
-                        Entity::BrepWithVoids(value) => value.name.0,
-                        Entity::ShellBasedSurfaceModel(value) => value.name.0,
-                        _ => "",
-                    };
-                    if !name.trim().is_empty() {
-                        builder.scene.parts_review.labels.insert(id, name.replace('/', "∕"));
+                    if !body.name.trim().is_empty() {
+                        builder.scene.parts_review.labels.insert(id, body.name.replace('/', "∕"));
                     }
                     let vertices = body.vertices;
                     let base = u32::try_from(vertices.start)?;
@@ -1470,58 +1460,6 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         builder.scene.diameter,
     );
     Ok(builder.scene)
-}
-
-/// The length unit a STEP file declares, in meters. Units are usually
-/// complex instances such as `( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,
-/// .METRE.) )`, which the entity parser does not map. Returns `None` when no
-/// unit is declared or when declarations disagree; measurements then ask.
-fn step_length_unit(data: &[u8]) -> Option<f64> {
-    let mut found: Option<f64> = None;
-    for at in memchr::memmem::find_iter(data, b"LENGTH_UNIT") {
-        let after = &data[at + b"LENGTH_UNIT".len()..];
-        if after.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
-            continue;
-        }
-        let start = data[..at].iter().rposition(|&b| b == b'=' || b == b';').map_or(0, |i| i + 1);
-        let end = data[at..].iter().position(|&b| b == b';').map_or(data.len(), |i| at + i);
-        let entity: Vec<u8> = data[start..end].iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
-        let entity = String::from_utf8_lossy(&entity).to_ascii_uppercase();
-        let meters = if let Some(rest) = entity.split("CONVERSION_BASED_UNIT('").nth(1) {
-            match rest.split('\'').next().unwrap_or("") {
-                "INCH" | "INCHES" => 0.0254,
-                "FOOT" | "FEET" => 0.3048,
-                "MILLIMETRE" | "MILLIMETER" | "MM" => 0.001,
-                "CENTIMETRE" | "CENTIMETER" | "CM" => 0.01,
-                "METRE" | "METER" | "M" => 1.,
-                _ => continue,
-            }
-        } else if let Some(rest) = entity.split("SI_UNIT(").nth(1) {
-            let mut args = rest.split(&[',', ')'][..]);
-            let prefix = args.next().unwrap_or("");
-            if args.next() != Some(".METRE.") {
-                continue;
-            }
-            match prefix {
-                "$" | "" => 1.,
-                ".KILO." => 1e3,
-                ".DECI." => 1e-1,
-                ".CENTI." => 1e-2,
-                ".MILLI." => 1e-3,
-                ".MICRO." => 1e-6,
-                ".NANO." => 1e-9,
-                _ => continue,
-            }
-        } else {
-            continue;
-        };
-        match found {
-            None => found = Some(meters),
-            Some(previous) if (previous - meters).abs() <= previous * 1e-9 => {}
-            Some(_) => return None,
-        }
-    }
-    found
 }
 
 fn read_stl(bytes: &[u8]) -> Result<Vec<Point>> {
@@ -1601,23 +1539,4 @@ fn read_ascii_stl(mut input: &str) -> Result<Vec<Point>> {
         return Err("Invalid ASCII STL geometry".into());
     }
     Ok(points)
-}
-
-#[cfg(test)]
-mod unit_tests {
-    use super::step_length_unit;
-    #[test]
-    fn step_length_units_are_read_from_complex_instances() {
-        let mm = b"DATA;#24=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#25=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));ENDSEC;";
-        assert_eq!(step_length_unit(mm), Some(0.001));
-        let spaced = b"#1 = ( LENGTH_UNIT ( ) NAMED_UNIT ( * ) SI_UNIT ( $ , .METRE. ) );";
-        assert_eq!(step_length_unit(spaced), Some(1.));
-        let inch = b"#9=(CONVERSION_BASED_UNIT('INCH',#8)LENGTH_UNIT()NAMED_UNIT(#7));#8=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#6);";
-        assert_eq!(step_length_unit(inch), Some(0.0254));
-        let repeated = b"#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));";
-        assert_eq!(step_length_unit(repeated), Some(0.001));
-        let conflicting = b"#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#2=(CONVERSION_BASED_UNIT('INCH',#3)LENGTH_UNIT()NAMED_UNIT(#4));";
-        assert_eq!(step_length_unit(conflicting), None);
-        assert_eq!(step_length_unit(b"#1=CARTESIAN_POINT('',(0.,0.,0.));"), None);
-    }
 }

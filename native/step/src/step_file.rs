@@ -148,6 +148,58 @@ impl<'a> StepFile<'a> {
         blocks
     }
 
+    /// The length unit a STEP file declares, in meters. Units are usually
+    /// complex instances such as `( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,
+    /// .METRE.) )`, which the entity parser does not map. Returns `None` when no
+    /// unit is declared or when declarations disagree; measurements then ask.
+    pub fn length_unit(data: &[u8]) -> Option<f64> {
+        let mut found: Option<f64> = None;
+        for at in memchr::memmem::find_iter(data, b"LENGTH_UNIT") {
+            let after = &data[at + b"LENGTH_UNIT".len()..];
+            if after.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
+                continue;
+            }
+            let start = data[..at].iter().rposition(|&b| b == b'=' || b == b';').map_or(0, |i| i + 1);
+            let end = data[at..].iter().position(|&b| b == b';').map_or(data.len(), |i| at + i);
+            let entity: Vec<u8> = data[start..end].iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+            let entity = String::from_utf8_lossy(&entity).to_ascii_uppercase();
+            let meters = if let Some(rest) = entity.split("CONVERSION_BASED_UNIT('").nth(1) {
+                match rest.split('\'').next().unwrap_or("") {
+                    "INCH" | "INCHES" => 0.0254,
+                    "FOOT" | "FEET" => 0.3048,
+                    "MILLIMETRE" | "MILLIMETER" | "MM" => 0.001,
+                    "CENTIMETRE" | "CENTIMETER" | "CM" => 0.01,
+                    "METRE" | "METER" | "M" => 1.,
+                    _ => continue,
+                }
+            } else if let Some(rest) = entity.split("SI_UNIT(").nth(1) {
+                let mut args = rest.split(&[',', ')'][..]);
+                let prefix = args.next().unwrap_or("");
+                if args.next() != Some(".METRE.") {
+                    continue;
+                }
+                match prefix {
+                    "$" | "" => 1.,
+                    ".KILO." => 1e3,
+                    ".DECI." => 1e-1,
+                    ".CENTI." => 1e-2,
+                    ".MILLI." => 1e-3,
+                    ".MICRO." => 1e-6,
+                    ".NANO." => 1e-9,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            match found {
+                None => found = Some(meters),
+                Some(previous) if (previous - meters).abs() <= previous * 1e-9 => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
     pub fn entity<T: FromEntity<'a>>(&'a self, i: Id<T>) -> Option<&'a T> {
         self.0.get(i.0).and_then(T::try_from_entity)
     }
@@ -201,5 +253,20 @@ mod tests {
         assert!(matches!(step.0[1], Entity::_EmptySlot));
         assert!(matches!(step.0[2], Entity::CartesianPoint(_)));
         assert!(matches!(step.0[10], Entity::_FailedToParse));
+    }
+
+    #[test]
+    fn step_length_units_are_read_from_complex_instances() {
+        let mm = b"DATA;#24=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#25=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));ENDSEC;";
+        assert_eq!(StepFile::length_unit(mm), Some(0.001));
+        let spaced = b"#1 = ( LENGTH_UNIT ( ) NAMED_UNIT ( * ) SI_UNIT ( $ , .METRE. ) );";
+        assert_eq!(StepFile::length_unit(spaced), Some(1.));
+        let inch = b"#9=(CONVERSION_BASED_UNIT('INCH',#8)LENGTH_UNIT()NAMED_UNIT(#7));#8=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#6);";
+        assert_eq!(StepFile::length_unit(inch), Some(0.0254));
+        let repeated = b"#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));";
+        assert_eq!(StepFile::length_unit(repeated), Some(0.001));
+        let conflicting = b"#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#2=(CONVERSION_BASED_UNIT('INCH',#3)LENGTH_UNIT()NAMED_UNIT(#4));";
+        assert_eq!(StepFile::length_unit(conflicting), None);
+        assert_eq!(StepFile::length_unit(b"#1=CARTESIAN_POINT('',(0.,0.,0.));"), None);
     }
 }
