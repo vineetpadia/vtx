@@ -18,6 +18,7 @@ mod ui;
 mod section;
 mod ui_gpu;
 mod updates;
+mod vec3;
 
 // A surface pick must use the literal pointer pixel, never an edge-snapped
 // candidate left over from measurement or automatic edge discovery.
