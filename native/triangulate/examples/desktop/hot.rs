@@ -60,6 +60,8 @@ pub struct Hot {
     written: Option<String>,
     last_write: Option<Instant>,
     due: Option<Instant>,
+    /// An event arrived since the session was last captured.
+    changed: bool,
     ready: bool,
 }
 
@@ -93,6 +95,7 @@ impl Hot {
             written: None,
             last_write: None,
             due: None,
+            changed: true,
             ready: false,
         };
         Ok((hot, model))
@@ -115,9 +118,24 @@ impl Hot {
         self.due
     }
 
+    /// An event may have changed the session.
+    pub fn changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// Capture only after an event or when a deferred write is due, not on
+    /// every timer wakeup of the event loop.
+    fn capture_due(&self, now: Instant) -> bool {
+        self.changed || self.due.is_some_and(|due| due <= now)
+    }
+
     /// Once the window is revealed: keep the session file current and
     /// announce readiness.
     pub fn persist(&mut self, viewer: &Viewer, model: Option<&Path>) {
+        if !self.capture_due(Instant::now()) {
+            return;
+        }
+        self.changed = false;
         let window = self.window_rect(&viewer.window);
         let json = match &mut self.pending {
             Some(pending) => {
@@ -277,4 +295,24 @@ fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_is_captured_only_after_events_or_when_a_write_is_due() {
+        let (mut hot, _) =
+            Hot::from_args("--hot-out".into(), &mut std::iter::once("out.json".into())).unwrap();
+        let now = Instant::now();
+        assert!(hot.capture_due(now));
+        hot.changed = false;
+        assert!(!hot.capture_due(now));
+        hot.due = Some(now + WRITE_INTERVAL);
+        assert!(!hot.capture_due(now));
+        assert!(hot.capture_due(now + WRITE_INTERVAL));
+        hot.due = None;
+        hot.changed();
+        assert!(hot.capture_due(now));
+    }
 }

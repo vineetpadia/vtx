@@ -91,6 +91,13 @@ mod interaction_tests {
         assert_eq!(shortcut("o", ModifiersState::ALT), None);
     }
     #[test]
+    fn hover_search_over_empty_canvas_needs_no_frame() {
+        let mut interaction = Interaction::default();
+        let mut tools = ui::Tools::default();
+        assert!(!interaction.hover_found(None, &mut tools));
+        assert!(interaction.hover_queue.is_none());
+    }
+    #[test]
     fn section_face_pick_never_uses_measurement_edge_snapping() {
         let mut tools = ui::Tools::default();
         assert!(edge_pick_enabled(&tools));
@@ -308,6 +315,18 @@ impl Interaction {
         *self = Self::default();
     }
 
+    /// Queue a hover search result for its visibility pick. Returns whether
+    /// a frame is needed: to begin that pick, or to drop a highlight. A
+    /// pointer moving over empty canvas presents no extra frame.
+    fn hover_found(&mut self, found: Option<edges::Candidate>, tools: &mut ui::Tools) -> bool {
+        let redraw = found.is_some() || tools.hovered.is_some();
+        if found.is_none() {
+            tools.hovered = None;
+        }
+        self.hover_queue = found;
+        redraw
+    }
+
     /// The edge nearest `at` within `radius`, rebuilding the screen-space
     /// edge cache when the view changed.
     fn nearest(
@@ -506,7 +525,8 @@ impl Viewer {
     }
     /// Keep the hover highlight exactly while the pointer is on its edge.
     /// A highlight left behind a moving pointer, or dropped and restored
-    /// around a camera step, reads as a flash.
+    /// around a camera step, reads as a flash. Run at the start of each
+    /// frame: every pointer move and camera change is followed by one.
     fn revalidate_hover(&mut self) {
         let (Some(ui), Some(scene)) = (self.ui.as_mut(), self.scene.as_ref()) else {
             return;
@@ -524,7 +544,6 @@ impl Viewer {
         });
         if !keep {
             ui.tools.hovered = None;
-            self.window.request_redraw();
         }
     }
 
@@ -900,10 +919,15 @@ impl Viewer {
                         && !ui.ctx.is_pointer_over_area()
                     {
                         let visible = edges::visible(&candidate, point, &self.camera, scene);
-                        ui.tools.hovered = ui.tools.index.as_ref().and_then(|index| {
+                        let hovered = ui.tools.index.as_ref().and_then(|index| {
                             visible.then(|| index.features[candidate.id].clone())
                         });
+                        if ui.tools.hovered != hovered {
+                            ui.tools.hovered = hovered;
+                            self.window.request_redraw();
+                        }
                     }
+                    return;
                 }
                 PickKind::Click(context, candidate) => {
                     trace(format_args!("canvas pick result {point:?} section={} serial={}/{}", ui.tools.section_pick, context.serial, ui.tools.serial));
@@ -954,12 +978,10 @@ impl Viewer {
         if let Some(index) = &ui.tools.index {
             self.interaction.hover_due = None;
             let circular = ui.tools.measure && ui.tools.mode == ui::Mode::Diameter;
-            self.interaction.hover_queue =
-                self.interaction.nearest(index, &self.camera, scene, size, at, radius, circular);
-            if self.interaction.hover_queue.is_none() {
-                ui.tools.hovered = None;
+            let found = self.interaction.nearest(index, &self.camera, scene, size, at, radius, circular);
+            if self.interaction.hover_found(found, &mut ui.tools) {
+                self.window.request_redraw();
             }
-            self.window.request_redraw();
         } else if ui.tools.index_failed {
             self.interaction.hover_due = None;
         }
@@ -1206,6 +1228,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        if let Some(hot) = &mut self.hot {
+            hot.changed();
+        }
         let loaded = match event {
             Event::Loaded(loaded) => {
                 trace(format_args!("loaded {}", loaded.name));
@@ -1525,8 +1550,13 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Pointer motion alone changes nothing a hot session records; a
+        // drag it drives is followed by a frame.
         if !matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::AxisMotion { .. }) {
             trace(format_args!("event {event:?}"));
+            if let Some(hot) = &mut self.hot {
+                hot.changed();
+            }
         }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
@@ -1880,8 +1910,6 @@ impl ApplicationHandler<Event> for App {
                     }
                     viewer.scene_dirty = true;
                     viewer.window.request_redraw();
-                } else {
-                    viewer.revalidate_hover();
                 }
                 viewer.queue_hover(std::time::Duration::ZERO, false);
             }
@@ -1906,9 +1934,8 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.scene_dirty = true;
                 // Zoom is anchored at the pointer, so the edge under it usually
-                // stays under it. Recheck rather than drop the highlight, and
-                // search again once the wheel settles instead of every notch.
-                viewer.revalidate_hover();
+                // stays under it. The frame rechecks rather than drops the
+                // highlight; search again once the wheel settles, not every notch.
                 viewer.queue_hover(WHEEL_SETTLE, true);
                 viewer.window.request_redraw();
             }
