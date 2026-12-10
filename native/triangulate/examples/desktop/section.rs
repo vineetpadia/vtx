@@ -56,12 +56,7 @@ impl Plane {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FacePlane {
     pub plane: Plane,
-    pub closest_point: Point,
     pub distance: f64,
-    pub part: usize,
-    /// Index in the sorted instance buffer, not a component ID.
-    pub instance: Option<usize>,
-    pub triangle: usize,
 }
 
 fn finite(p: Point) -> bool {
@@ -102,7 +97,7 @@ pub fn nearest_triangle_plane(
         return None;
     }
     let mut best: Option<FacePlane> = None;
-    for (triangle, [a, b, c]) in triangles.into_iter().enumerate() {
+    for [a, b, c] in triangles {
         if !finite(a) || !finite(b) || !finite(c) {
             continue;
         }
@@ -143,14 +138,7 @@ pub fn nearest_triangle_plane(
         };
         let distance = dot(sub(point, closest_point), sub(point, closest_point)).sqrt();
         if distance.is_finite() && best.as_ref().is_none_or(|old| distance < old.distance) {
-            best = Some(FacePlane {
-                plane,
-                closest_point,
-                distance,
-                part: 0,
-                instance: None,
-                triangle,
-            });
+            best = Some(FacePlane { plane, distance });
         }
     }
     best
@@ -267,7 +255,7 @@ pub fn nearest_face_plane(
                     [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
                 })
             };
-            for (triangle, ids) in mesh.indices.chunks_exact(3).enumerate() {
+            for ids in mesh.indices.chunks_exact(3) {
                 let (Some(&a), Some(&b), Some(&c)) =
                     (local.get(ids[0] as usize), local.get(ids[1] as usize), local.get(ids[2] as usize))
                 else {
@@ -287,9 +275,6 @@ pub fn nearest_face_plane(
                 {
                     hit.plane = hit.plane.flipped();
                 }
-                hit.part = part_index;
-                hit.instance = part.instances.as_ref().map(|_| instance as usize);
-                hit.triangle = triangle;
                 if best.as_ref().is_none_or(|old| hit.distance < old.distance) {
                     best = Some(hit);
                 }
@@ -313,21 +298,17 @@ mod tests {
         assert_eq!(hit.plane.normal, [0., 0., 1.]);
         assert_eq!(hit.plane.offset, 2.);
         assert!((hit.distance - 0.1).abs() < 1e-12);
-        assert_eq!(hit.closest_point, [0.5, 0.5, 2.]);
         assert_eq!(hit.plane.flipped().clip(), [-0., -0., -1., -2.]);
     }
     #[test]
     fn finite_triangle_distance_not_infinite_plane() {
         let distant = TRI.map(|p| add(p, [100., 0., 0.]));
         let near = TRI.map(|p| add(p, [0., 0., 0.2]));
-        assert_eq!(
-            nearest_triangle_plane([0.5, 0.5, 2.], [distant, near])
-                .unwrap()
-                .triangle,
-            1
-        );
+        let hit = nearest_triangle_plane([0.5, 0.5, 2.], [distant, near]).unwrap();
+        assert!((hit.plane.offset - 2.2).abs() < 1e-12);
+        // Nearest to (1, 1, 2) on the hypotenuse, not the plane point itself.
         let hit = nearest_triangle_plane([2., 2., 2.], [TRI]).unwrap();
-        assert_eq!(hit.closest_point, [1., 1., 2.]);
+        assert!((hit.distance - 2f64.sqrt()).abs() < 1e-12);
     }
     #[test]
     fn arbitrary_normal_and_translated_geometry() {

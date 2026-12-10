@@ -1601,7 +1601,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     let mut camera = Camera::default();
     camera.fit(&scene, width as f32 / height as f32);
     if mode == "section-face" {
-        camera.look_at_cut(2, false);
+        camera.look_at_plane([0., 0., 1.], false);
         camera.frame(&scene, width as f32 / height as f32);
         camera.clip = [0., 0., 1., scene.center[2]];
     }
