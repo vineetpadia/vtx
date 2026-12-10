@@ -27,18 +27,6 @@ Updates default to public `vineetpadia/vtx` releases, with no GitHub CLI, login,
 
 Windows builds include the C runtime statically. Mac builds are app bundles with an ad hoc signature; distribution signing and notarization require an Apple Developer identity. Linux builds use Ubuntu 22.04 as their base. Packages include third-party notices and dependency license files. The release workflow's packaging helper is `scripts/package_release.py`.
 
-## Optional IGES extension
-
-Install the Open CASCADE SDK and build the bridge with the matching C++ toolchain:
-
-```sh
-cmake -S native/iges_bridge -B native/target/iges_bridge -DCMAKE_PREFIX_PATH=/path/to/occt -DCMAKE_BUILD_TYPE=Release
-cmake --build native/target/iges_bridge --config Release
-cmake --install native/target/iges_bridge --config Release --prefix "$PWD/native/target/release/examples"
-```
-
-Place the SDK's runtime libraries beside the executable or on the platform's library path. Windows was tested with OCCT 7.9.3. `VTX_IGES_DEFLECTION` changes the default linear deflection of 0.25.
-
 ## Browser viewer
 
 The optional browser viewer uses a local Python 3.10+ server and WebGL2:
