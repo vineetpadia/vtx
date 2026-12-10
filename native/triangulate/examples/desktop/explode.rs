@@ -134,11 +134,13 @@ impl Explosion {
             .get_or_init(|| plan(&self.components, self.center, self.diameter))
     }
 
-    pub fn displacement(&self, component: usize, axis: usize, amount: f32, legacy: bool) -> f32 {
+    /// How far a component moves along `direction`.
+    pub fn displacement(&self, component: usize, direction: [f32; 3], amount: f32, legacy: bool) -> f32 {
         if amount == 0. {
             0.
         } else {
-            self.offsets(legacy)[component][axis] * amount
+            let offset = self.offsets(legacy)[component];
+            AXES.iter().map(|&i| offset[i] * direction[i]).sum::<f32>() * amount
         }
     }
 

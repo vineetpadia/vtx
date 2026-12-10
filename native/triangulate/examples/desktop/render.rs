@@ -1145,8 +1145,7 @@ impl Renderer {
             SectionPipelines::new(&self.uploader.device, self.format, &self.mesh_layout, &self.mesh_shader)
         });
         pass.set_stencil_reference(0);
-        let axis = camera.clip[..3].iter().position(|v| v.abs() > 0.5).unwrap();
-        let cut = camera.clip[3] / camera.clip[axis];
+        let normal = [camera.clip[0], camera.clip[1], camera.clip[2]];
         let mut bodies = std::collections::BTreeMap::<usize, Vec<_>>::new();
         let review = scene.parts_review.state();
         for part in scene.parts.iter().filter(|part| !part.points && !part.lines) {
@@ -1157,8 +1156,8 @@ impl Renderer {
                         bodies.entry(*body).or_default().push((part, instance));
                     }
                 } else {
-                    let [lo, hi] = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
-                    if lo[axis] < cut && cut < hi[axis] {
+                    let bounds = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
+                    if crosses(span(bounds, normal), camera.clip[3]) {
                         self.draw_section_body(pass, pipelines, &[(part, instance)], false);
                     }
                 }
@@ -1166,16 +1165,13 @@ impl Renderer {
         }
         for (id, body) in bodies {
             let shift = scene.explosion.as_ref().map_or(0., |explosion| {
-                explosion.displacement(id, axis, camera.explode, camera.legacy_explode)
+                explosion.displacement(id, normal, camera.explode, camera.legacy_explode)
             });
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            for (part, instance) in &body {
-                let bounds = part.instances.as_ref().unwrap().bounds[*instance as usize];
-                lo = lo.min(bounds[0][axis]);
-                hi = hi.max(bounds[1][axis]);
-            }
-            if lo + shift < cut && cut < hi + shift {
+            let [lo, hi] = body.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], (part, instance)| {
+                let [a, b] = span(part.instances.as_ref().unwrap().bounds[*instance as usize], normal);
+                [lo.min(a), hi.max(b)]
+            });
+            if crosses([lo + shift, hi + shift], camera.clip[3]) {
                 self.draw_section_body(pass, pipelines, &body, review.selected() == Some(id));
             }
         }
@@ -1330,6 +1326,17 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Extent of a box along a unit plane normal; empty for invalid bounds.
+fn span(bounds: [[f32; 3]; 2], normal: [f32; 3]) -> [f32; 2] {
+    super::section::aabb_projection_bounds(bounds, normal.map(f64::from))
+        .map_or([f32::INFINITY, f32::NEG_INFINITY], |span| span.map(|v| v as f32))
+}
+
+/// Whether a plane at `offset` cuts a body spanning `span` along its normal.
+fn crosses(span: [f32; 2], offset: f32) -> bool {
+    span[0] < offset && offset < span[1]
 }
 
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
@@ -2263,4 +2270,21 @@ fn offscreen(
         eprintln!("VTX: {detail}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oblique_plane_cuts_box_beyond_its_axis_range() {
+        let n = std::f32::consts::FRAC_1_SQRT_2;
+        let unit = [[0.; 3], [1.; 3]];
+        // dot((0.85, 0.85, z), n) = 1.2: inside the box, yet 1.2 / n is past x = 1.
+        assert!(crosses(span(unit, [n, n, 0.]), 1.2));
+        assert!(!crosses(span(unit, [n, n, 0.]), 1.5));
+        assert!(!crosses(span(unit, [n, n, 0.]), -0.1));
+        assert!(crosses(span(unit, [0., 0., -1.]), -0.5));
+        assert!(!crosses(span([[1.; 3], [0.; 3]], [1., 0., 0.]), 0.5));
+    }
 }
