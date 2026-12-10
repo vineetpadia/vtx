@@ -1,6 +1,10 @@
 //! Lazy feature recognition. Opening a model retains no second CPU mesh.
 //! Readback, welding and fitting happen on a cancellable worker, once requested.
-use super::{camera::Camera, model::Scene};
+use super::{
+    camera::Camera,
+    model::Scene,
+    vec3::{add, cross, dot, length, mul, sub, unit, P},
+};
 use nalgebra_glm as glm;
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,33 +15,6 @@ use std::{
         mpsc, Arc,
     },
 };
-type P = [f64; 3];
-fn add(a: P, b: P) -> P {
-    [0, 1, 2].map(|i| a[i] + b[i])
-}
-fn sub(a: P, b: P) -> P {
-    [0, 1, 2].map(|i| a[i] - b[i])
-}
-fn mul(a: P, s: f64) -> P {
-    a.map(|v| v * s)
-}
-fn dot(a: P, b: P) -> f64 {
-    (0..3).map(|i| a[i] * b[i]).sum()
-}
-fn cross(a: P, b: P) -> P {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-fn length(a: P) -> f64 {
-    dot(a, a).sqrt()
-}
-fn unit(a: P) -> Option<P> {
-    let n = length(a);
-    (n > 1e-20 && n.is_finite()).then(|| mul(a, 1. / n))
-}
 fn f32p(a: P) -> [f32; 3] {
     a.map(|v| v as f32)
 }
@@ -82,18 +59,6 @@ impl Circle {
         (dot(d, self.normal()).powi(2)
             + (dot(d, self.u).hypot(dot(d, self.v)) - self.radius).powi(2))
         .sqrt()
-    }
-    fn distance(&self, p: P) -> f64 {
-        let d = sub(p, self.center);
-        let x = dot(d, self.u);
-        let y = dot(d, self.v);
-        let angle = y.atan2(x);
-        let progress = ((angle - self.start) * self.sweep.signum()).rem_euclid(TAU);
-        if !self.full() && progress > self.sweep.abs() {
-            return length(sub(p, self.at(self.start)))
-                .min(length(sub(p, self.at(self.start + self.sweep))));
-        }
-        (dot(d, self.normal()).powi(2) + (x.hypot(y) - self.radius).powi(2)).sqrt()
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +145,8 @@ impl Feature {
 #[derive(Default)]
 pub struct Index {
     pub features: Vec<Feature>,
+    /// World-space polylines of each feature, built once rather than per view.
+    paths: Vec<Vec<Vec<P>>>,
     pub elapsed_ms: f64,
 }
 
@@ -566,119 +533,44 @@ fn transform_feature(f: &Feature, m: [[f32; 4]; 3]) -> Option<Feature> {
     }
 }
 
-fn screen(camera: &Camera, scene: &Scene, size: [u32; 2], p: P) -> Option<[f64; 2]> {
-    camera
-        .project(f32p(p), scene, size)
-        .map(|p| p.map(f64::from))
-}
-fn clipped(camera: &Camera, p: P) -> bool {
-    camera.clip[..3].iter().any(|v| *v != 0.)
-        && (0..3)
-            .map(|i| f64::from(camera.clip[i]) * p[i])
-            .sum::<f64>()
-            > f64::from(camera.clip[3])
-}
-fn segment_distance(at: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let t = (((at[0] - a[0]) * d[0] + (at[1] - a[1]) * d[1])
-        / (d[0] * d[0] + d[1] * d[1]).max(1e-20))
-    .clamp(0., 1.);
-    (at[0] - a[0] - t * d[0]).hypot(at[1] - a[1] - t * d[1])
-}
 impl Index {
-    pub fn select(
-        &self,
-        camera: &Camera,
-        scene: &Scene,
-        size: [u32; 2],
-        at: [u32; 2],
-        hit: Option<[f32; 3]>,
-        circular: bool,
-    ) -> Option<Feature> {
-        let hit = hit.map(f64p);
-        if hit.is_some_and(|p| clipped(camera, p)) {
+    pub fn new(features: Vec<Feature>, elapsed_ms: f64) -> Self {
+        let paths = features.iter().map(Feature::paths).collect();
+        Self {
+            features,
+            paths,
+            elapsed_ms,
+        }
+    }
+    pub fn paths(&self, id: usize) -> &[Vec<P>] {
+        &self.paths[id]
+    }
+    /// The cylindrical wall under a picked surface point. Rims and other
+    /// edges are found on screen by `edges::ScreenEdges`.
+    pub fn wall_at(&self, camera: &Camera, hit: Option<[f32; 3]>) -> Option<Feature> {
+        let p = f64p(hit?);
+        if camera.clipped(p) {
             return None;
         }
-        let at = at.map(|v| v as f64 + 0.5);
-        let pixels = 14.;
-        let world_per_pixel = f64::from(scene.diameter)
-            / f64::from(camera.zoom.max(1e-6))
-            / f64::from(size[1].max(1));
-        let mut best: Option<(f64, Feature)> = None;
+        let mut best: Option<(f64, &Feature)> = None;
         for f in &self.features {
-            if circular && f.circle().is_none() {
+            let Feature::Cylinder { rim, height } = f else {
+                continue;
+            };
+            let d = sub(p, rim.center);
+            let along = dot(d, rim.normal());
+            let radial = length(sub(d, mul(rim.normal(), along)));
+            let tolerance =
+                (rim.radius * (1. - (rim.step * 0.5).cos()) * 1.2).max(rim.radius * 0.001);
+            let error = (radial - rim.radius).abs();
+            if along < height.min(0.) || along > height.max(0.) || error > tolerance {
                 continue;
             }
-            if !circular && matches!(f, Feature::Cylinder { .. }) {
-                continue;
-            }
-            if let Feature::Cylinder { rim, height } = f {
-                let p = match hit {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let d = sub(p, rim.center);
-                let along = dot(d, rim.normal());
-                let radial = length(sub(d, mul(rim.normal(), along)));
-                let tolerance =
-                    (rim.radius * (1. - (rim.step * 0.5).cos()) * 1.2).max(rim.radius * 0.001);
-                if along < height.min(0.)
-                    || along > height.max(0.)
-                    || (radial - rim.radius).abs() > tolerance
-                {
-                    continue;
-                }
-                let score = 8. + (radial - rim.radius).abs() / world_per_pixel.max(1e-20);
-                if best.as_ref().is_none_or(|b| score < b.0) {
-                    best = Some((score, f.clone()));
-                }
-                continue;
-            }
-            let mut closest = f64::INFINITY;
-            for path in f.paths() {
-                for w in path.windows(2) {
-                    if clipped(camera, w[0]) || clipped(camera, w[1]) {
-                        continue;
-                    }
-                    if let (Some(a), Some(b)) = (
-                        screen(camera, scene, size, w[0]),
-                        screen(camera, scene, size, w[1]),
-                    ) {
-                        closest = closest.min(segment_distance(at, a, b));
-                    }
-                }
-            }
-            if closest > pixels {
-                continue;
-            }
-            // Occluded/back-side features must not win over the picked visible surface.
-            if let Some(p) = hit {
-                let d = match f {
-                    Feature::Circle(c) => c.distance(p),
-                    Feature::Line { a, b } => {
-                        let ab = sub(*b, *a);
-                        let t = (dot(sub(p, *a), ab) / dot(ab, ab).max(1e-20)).clamp(0., 1.);
-                        length(sub(p, add(*a, mul(ab, t))))
-                    }
-                    Feature::Curve { points } => points
-                        .windows(2)
-                        .map(|w| {
-                            let ab = sub(w[1], w[0]);
-                            let t = (dot(sub(p, w[0]), ab) / dot(ab, ab).max(1e-20)).clamp(0., 1.);
-                            length(sub(p, add(w[0], mul(ab, t))))
-                        })
-                        .fold(f64::INFINITY, f64::min),
-                    _ => unreachable!(),
-                };
-                if d > world_per_pixel * pixels * 1.5 {
-                    continue;
-                }
-            }
-            if best.as_ref().is_none_or(|b| closest < b.0) {
-                best = Some((closest, f.clone()));
+            if best.is_none_or(|b| error < b.0) {
+                best = Some((error, f));
             }
         }
-        best.map(|b| b.1)
+        best.map(|b| b.1.clone())
     }
     pub fn snap(
         &self,
@@ -690,16 +582,13 @@ impl Index {
     ) -> Option<([f32; 3], &'static str)> {
         let at = at.map(|v| v as f64 + 0.5);
         let mut best: Option<(f64, [f32; 3], &'static str)> = None;
-        let tolerance = f64::from(scene.diameter)
-            / f64::from(camera.zoom.max(1e-6))
-            / f64::from(size[1].max(1))
-            * 20.;
+        let tolerance = f64::from(camera.per_pixel(scene.diameter, size)) * 20.;
         for f in &self.features {
             for (p, label) in f.anchors() {
-                if clipped(camera, p) {
+                if camera.clipped(p) {
                     continue;
                 }
-                let q = match screen(camera, scene, size, p) {
+                let q = match camera.project_f64(p, scene, size) {
                     Some(q) => q,
                     None => continue,
                 };
@@ -847,7 +736,6 @@ fn build(
     queue: &wgpu::Queue,
     cancel: &AtomicBool,
 ) -> std::result::Result<Index, String> {
-    use std::convert::TryInto;
     let started = std::time::Instant::now();
     let mut features = Vec::new();
     let mut curve_ranges: Vec<_> = curves.iter().map(|c| c.segments.clone()).collect();
@@ -976,10 +864,9 @@ fn build(
             features.extend(local);
         }
     }
-    Ok(Index {
-        features,
-        elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
-    })
+    let mut index = Index::new(features, 0.);
+    index.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    Ok(index)
 }
 
 #[cfg(test)]
