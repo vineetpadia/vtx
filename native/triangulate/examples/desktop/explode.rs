@@ -134,12 +134,23 @@ impl Explosion {
             .get_or_init(|| plan(&self.components, self.center, self.diameter))
     }
 
-    pub fn displacement(&self, component: usize, axis: usize, amount: f32, legacy: bool) -> f32 {
+    /// How far a component moves along `direction`.
+    pub fn displacement(&self, component: usize, direction: [f32; 3], amount: f32, legacy: bool) -> f32 {
         if amount == 0. {
             0.
         } else {
-            self.offsets(legacy)[component][axis] * amount
+            let offset = self.offsets(legacy)[component];
+            AXES.iter().map(|&i| offset[i] * direction[i]).sum::<f32>() * amount
         }
+    }
+
+    /// Translation currently written to a component's instance matrices.
+    pub fn applied_offset(&self, component: usize) -> [f32; 3] {
+        let (amount, legacy) = *self.applied.lock().unwrap();
+        if amount == 0. {
+            return [0.; 3];
+        }
+        self.offsets(legacy)[component].map(|v| v * amount)
     }
 
     pub fn guides(&self, amount: f32, visible: impl Fn(usize) -> bool) -> Vec<([f32; 3], [f32; 3])> {

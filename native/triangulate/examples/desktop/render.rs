@@ -874,8 +874,10 @@ impl Renderer {
             }),
             ..Default::default()
         });
+        // Without transparent parts this pass equals the one above; the
+        // composite then reads an empty buffer and gets the same edges.
         if camera.edges && scene.is_some_and(|s| s.raster_size.is_none()) {
-            if let Some(scene) = scene {
+            if let Some(scene) = scene.filter(|s| s.parts.iter().any(|p| p.transparent)) {
                 self.draw_parts(&mut pass, scene, false, true, camera);
             }
         }
@@ -1143,8 +1145,7 @@ impl Renderer {
             SectionPipelines::new(&self.uploader.device, self.format, &self.mesh_layout, &self.mesh_shader)
         });
         pass.set_stencil_reference(0);
-        let axis = camera.clip[..3].iter().position(|v| v.abs() > 0.5).unwrap();
-        let cut = camera.clip[3] / camera.clip[axis];
+        let normal = [camera.clip[0], camera.clip[1], camera.clip[2]];
         let mut bodies = std::collections::BTreeMap::<usize, Vec<_>>::new();
         let review = scene.parts_review.state();
         for part in scene.parts.iter().filter(|part| !part.points && !part.lines) {
@@ -1155,8 +1156,8 @@ impl Renderer {
                         bodies.entry(*body).or_default().push((part, instance));
                     }
                 } else {
-                    let [lo, hi] = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
-                    if lo[axis] < cut && cut < hi[axis] {
+                    let bounds = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
+                    if crosses(span(bounds, normal), camera.clip[3]) {
                         self.draw_section_body(pass, pipelines, &[(part, instance)], false);
                     }
                 }
@@ -1164,16 +1165,13 @@ impl Renderer {
         }
         for (id, body) in bodies {
             let shift = scene.explosion.as_ref().map_or(0., |explosion| {
-                explosion.displacement(id, axis, camera.explode, camera.legacy_explode)
+                explosion.displacement(id, normal, camera.explode, camera.legacy_explode)
             });
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            for (part, instance) in &body {
-                let bounds = part.instances.as_ref().unwrap().bounds[*instance as usize];
-                lo = lo.min(bounds[0][axis]);
-                hi = hi.max(bounds[1][axis]);
-            }
-            if lo + shift < cut && cut < hi + shift {
+            let [lo, hi] = body.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], (part, instance)| {
+                let [a, b] = span(part.instances.as_ref().unwrap().bounds[*instance as usize], normal);
+                [lo.min(a), hi.max(b)]
+            });
+            if crosses([lo + shift, hi + shift], camera.clip[3]) {
                 self.draw_section_body(pass, pipelines, &body, review.selected() == Some(id));
             }
         }
@@ -1330,6 +1328,17 @@ impl Renderer {
     }
 }
 
+/// Extent of a box along a unit plane normal; empty for invalid bounds.
+fn span(bounds: [[f32; 3]; 2], normal: [f32; 3]) -> [f32; 2] {
+    super::section::aabb_projection_bounds(bounds, normal.map(f64::from))
+        .map_or([f32::INFINITY, f32::NEG_INFINITY], |span| span.map(|v| v as f32))
+}
+
+/// Whether a plane at `offset` cuts a body spanning `span` along its normal.
+fn crosses(span: [f32; 2], offset: f32) -> bool {
+    span[0] < offset && offset < span[1]
+}
+
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -1341,46 +1350,28 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 /// A one-shot capture submitted on the existing live GPU. Mapping and PNG
 /// encoding finish later; neither blocks the first interactive frame.
 pub struct Snapshot {
-    buffer: wgpu::Buffer,
-    receive: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+    readback: super::readback::Readback,
     pub path: std::path::PathBuf,
     pub bgra: bool,
 }
 impl Snapshot {
     pub fn pixels(&self, device: &wgpu::Device) -> Result<Option<Vec<u8>>> {
-        device.poll(wgpu::PollType::Poll)?;
-        match self.receive.try_recv() {
-            Ok(status) => {
-                status?;
-                let pixels = self.buffer.slice(..).get_mapped_range().to_vec();
-                self.buffer.unmap();
-                Ok(Some(pixels))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        self.readback.try_take(device)
     }
 }
 impl Renderer {
     pub fn snapshot(&self, scene: &Scene, path: std::path::PathBuf) -> Result<Snapshot> {
         let (width, height) = (1920, 1440);
-        let size = extent(width, height);
         let device = &self.uploader.device;
         let image = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("VTX live preview snapshot"),
-            size,
+            size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("VTX live snapshot readback"),
-            size: u64::from(width * height * 4),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut camera = Camera::default();
@@ -1394,28 +1385,8 @@ impl Renderer {
             width as f32 / height as f32,
             [width, height],
         );
-        encoder.copy_texture_to_buffer(
-            image.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-            },
-            size,
-        );
-        self.uploader.queue.submit([encoder.finish()]);
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |status| {
-                let _ = send.send(status);
-            });
         Ok(Snapshot {
-            buffer,
-            receive,
+            readback: super::readback::Readback::texture(device, &self.uploader.queue, encoder, &image),
             path,
             bgra: matches!(
                 self.format,
@@ -1462,7 +1433,7 @@ pub fn bench_open(paths: &[std::path::PathBuf]) -> Result<()> {
         let submission = renderer.uploader.queue.submit([encoder.finish()]);
         renderer.uploader.device.poll(wgpu::PollType::WaitForSubmissionIndex(submission))?;
         let frame = start.elapsed().as_secs_f64() * 1000.;
-        let pixels = read_rgba(&renderer.uploader.device, &renderer.uploader.queue, &color, width, height)?;
+        let pixels = read_rgba(&renderer.uploader.device, &renderer.uploader.queue, &color)?;
         if pixels.chunks_exact(4).all(|p| p == &pixels[..4]) {
             return Err("Successive-open check rendered a uniform background".into());
         }
@@ -1506,7 +1477,7 @@ pub fn bench_stability(paths: &[std::path::PathBuf]) -> Result<()> {
     };
     let luma = |camera: &Camera| -> Result<Vec<u8>> {
         frame(camera)?;
-        let pixels = read_rgba(device, &renderer.uploader.queue, &color, width, height)?;
+        let pixels = read_rgba(device, &renderer.uploader.queue, &color)?;
         Ok(pixels.chunks_exact(4).map(|p| ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8).collect())
     };
     let edge_mask = |camera: &Camera| -> Result<Vec<bool>> {
@@ -1593,42 +1564,9 @@ pub fn bench_stability(paths: &[std::path::PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn read_rgba(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("VTX UI check pixels"),
-        size: u64::from(width * height * 4),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-        },
-        extent(width, height),
-    );
-    queue.submit([encoder.finish()]);
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = send.send(r);
-    });
-    device.poll(wgpu::PollType::Wait)?;
-    receive.recv()??;
-    let pixels = buffer.slice(..).get_mapped_range().to_vec();
-    buffer.unmap();
-    Ok(pixels)
+fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+    let encoder = device.create_command_encoder(&Default::default());
+    super::readback::Readback::texture(device, queue, encoder, texture).wait(device)
 }
 
 /// Render the actual native UI to a deterministic artifact and validate GPU
@@ -1663,7 +1601,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     let mut camera = Camera::default();
     camera.fit(&scene, width as f32 / height as f32);
     if mode == "section-face" {
-        camera.look_at_cut(2, false);
+        camera.look_at_plane([0., 0., 1.], false);
         camera.frame(&scene, width as f32 / height as f32);
         camera.clip = [0., 0., 1., scene.center[2]];
     }
@@ -1686,21 +1624,21 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     );
     queue.submit([encoder.finish()]);
     if mode == "explode" || mode == "explode-markup" {
-        let exploded = read_rgba(device, queue, &texture, width, height)?;
+        let exploded = read_rgba(device, queue, &texture)?;
         let mut assembled = Camera { explode: 0., ..camera.clone() };
         assembled.frame(&scene, width as f32 / height as f32);
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &view, &depth, Some(&scene), &assembled,
             width as f32 / height as f32, [width, height]);
         queue.submit([encoder.finish()]);
-        let baseline = read_rgba(device, queue, &texture, width, height)?;
+        let baseline = read_rgba(device, queue, &texture)?;
         for amount in [camera.explode, 0., camera.explode] {
             let (view_camera, expected) = if amount == 0. { (&assembled, &baseline) } else { (&camera, &exploded) };
             let mut encoder = device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &view, &depth, Some(&scene), view_camera,
                 width as f32 / height as f32, [width, height]);
             queue.submit([encoder.finish()]);
-            if read_rgba(device, queue, &texture, width, height)? != *expected {
+            if read_rgba(device, queue, &texture)? != *expected {
                 return Err("Changing explode position did not restore the expected geometry".into());
             }
         }
@@ -1709,13 +1647,13 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     if mode == "parts" {
         let explosion = scene.explosion.as_ref().ok_or("Parts check needs an assembly")?;
         let first = explosion.component_ids().next().unwrap();
-        let baseline = read_rgba(device, queue, &texture, width, height)?;
+        let baseline = read_rgba(device, queue, &texture)?;
         let draw = || -> Result<Vec<u8>> {
             let mut encoder = device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &view, &depth, Some(&scene), &camera,
                 width as f32 / height as f32, [width, height]);
             queue.submit([encoder.finish()]);
-            read_rgba(device, queue, &texture, width, height)
+            read_rgba(device, queue, &texture)
         };
         scene.parts_review.isolate(&scene, first);
         let isolated = draw()?;
@@ -1742,6 +1680,13 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         ui.tools.parts_open = scene.explosion.is_some();
         ui.tools.markup.open = true;
     }
+    if mode == "section-oblique" {
+        // A diagonal plane through the centre, as a face pick would set it.
+        let normal = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.];
+        let [min, max] = super::section::projection_bounds(&scene, &camera, normal);
+        let center = normal[0] * scene.center[0] + normal[1] * scene.center[1];
+        ui.tools.restore_section((true, 0, (center - min) / (max - min), false, Some(normal)));
+    }
     if mode == "section-face" {
         ui.tools.axis = 2;
         camera.clip = [0.; 4];
@@ -1749,7 +1694,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         renderer.draw(&mut encoder, &view, &depth, Some(&scene), &camera,
             width as f32 / height as f32, [width, height]);
         queue.submit([encoder.finish()]);
-        let pixels = read_rgba(device, queue, &texture, width, height)?;
+        let pixels = read_rgba(device, queue, &texture)?;
         let picker = Picker::new(&renderer);
         let mut hit = None;
         'search: for y in (height / 4..height * 3 / 4).step_by(19) {
@@ -1785,7 +1730,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     }
     let mut picked = if mode == "section-face" { 1 } else { 0 };
     if mode == "markup" || mode == "explode-markup" {
-        let pixels = read_rgba(device, queue, &texture, width, height)?;
+        let pixels = read_rgba(device, queue, &texture)?;
         let picker = Picker::new(&renderer);
         let mut point = None;
         for y in (height / 4..height * 3 / 4).step_by(13) {
@@ -2039,18 +1984,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         }
     }
     if mode == "measure" {
-        let coverage = read_rgba(
-            device,
-            queue,
-            &renderer
-                .style_targets
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .scene_texture,
-            width,
-            height,
-        )?;
+        let coverage = read_rgba(device, queue, &renderer.style_targets.borrow().as_ref().unwrap().scene_texture)?;
         let pixels: Vec<_> = coverage
             .chunks_exact(4)
             .enumerate()
@@ -2101,7 +2035,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         ui.paint(device, queue, &mut encoder, &view, [width, height], &frame);
         queue.submit([encoder.finish()]);
     }
-    let pixels = read_rgba(device, queue, &texture, width, height)?;
+    let pixels = read_rgba(device, queue, &texture)?;
     image::save_buffer(output, &pixels, width, height, image::ColorType::Rgba8)?;
     println!(
         "ui_mode={mode} gpu_picks={picked} result={} total_ms={:.2}",
@@ -2145,18 +2079,6 @@ fn offscreen(
     });
     let view = color.create_view(&Default::default());
     let depth = renderer.depth(width, height);
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("VTX check readback"),
-        size: u64::from(width * height * 4),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let coverage = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("VTX check model coverage"),
-        size: u64::from(width * height * 4),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
     let initialized = init.elapsed();
     let start = Instant::now();
     let _ = sender.send(renderer.uploader.clone());
@@ -2185,58 +2107,10 @@ fn offscreen(
     device.poll(wgpu::PollType::WaitForSubmissionIndex(submission))?;
     let completed = start.elapsed();
 
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        color.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-        },
-        size,
-    );
-    encoder.copy_texture_to_buffer(
-        renderer
-            .style_targets
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .scene_texture
-            .as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &coverage,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-        },
-        size,
-    );
-    renderer.uploader.queue.submit([encoder.finish()]);
-    let slice = readback.slice(..);
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    slice.map_async(wgpu::MapMode::Read, move |status| {
-        let _ = send.send(status);
-    });
-    device.poll(wgpu::PollType::Wait)?;
-    receive.recv()??;
-    let pixels = slice.get_mapped_range();
-    let coverage_slice = coverage.slice(..);
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    coverage_slice.map_async(wgpu::MapMode::Read, move |status| {
-        let _ = send.send(status);
-    });
-    device.poll(wgpu::PollType::Wait)?;
-    receive.recv()??;
-    let visible = coverage_slice
-        .get_mapped_range()
-        .chunks_exact(4)
-        .filter(|pixel| pixel[3] != 0)
-        .count();
+    let queue = &renderer.uploader.queue;
+    let pixels = read_rgba(device, queue, &color)?;
+    let coverage = read_rgba(device, queue, &renderer.style_targets.borrow().as_ref().unwrap().scene_texture)?;
+    let visible = coverage.chunks_exact(4).filter(|pixel| pixel[3] != 0).count();
     if visible == 0 {
         return Err("The GPU rendered only the background".into());
     }
@@ -2254,4 +2128,21 @@ fn offscreen(
         eprintln!("VTX: {detail}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oblique_plane_cuts_box_beyond_its_axis_range() {
+        let n = std::f32::consts::FRAC_1_SQRT_2;
+        let unit = [[0.; 3], [1.; 3]];
+        // dot((0.85, 0.85, z), n) = 1.2: inside the box, yet 1.2 / n is past x = 1.
+        assert!(crosses(span(unit, [n, n, 0.]), 1.2));
+        assert!(!crosses(span(unit, [n, n, 0.]), 1.5));
+        assert!(!crosses(span(unit, [n, n, 0.]), -0.1));
+        assert!(crosses(span(unit, [0., 0., -1.]), -0.5));
+        assert!(!crosses(span([[1.; 3], [0.; 3]], [1., 0., 0.]), 0.5));
+    }
 }
