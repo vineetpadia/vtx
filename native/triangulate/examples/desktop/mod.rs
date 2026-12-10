@@ -150,6 +150,12 @@ use self::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(windows)]
+use embedded::EmbeddedPreview as Preview;
+/// The embedded Explorer preview exists only on Windows.
+#[cfg(not(windows))]
+type Preview = std::convert::Infallible;
+
 /// Opt-in frame trace for diagnosing presentation: `VTX_FRAME_TRACE=1`.
 /// One line per presented frame or notable loop event, with milliseconds
 /// since process start, on stderr.
@@ -374,10 +380,8 @@ struct Viewer {
     /// A hot-reloaded window that was maximized, maximized once revealed.
     maximize_on_reveal: bool,
     ui: Option<ui::Ui>,
-    ui_enabled: bool,
     ui_repaint: Option<Instant>,
     name: String,
-    model_identity: Option<(PathBuf, Option<file_review::Stamp>)>,
     scene_dirty: bool,
     picker: Option<picking::Picker>,
     interaction: Interaction,
@@ -392,8 +396,7 @@ struct Viewer {
 impl Viewer {
     fn new(
         event_loop: &ActiveEventLoop,
-        preview_parent: Option<usize>,
-        cache: Option<PathBuf>,
+        embedded: Option<Preview>,
         opening: Option<String>,
         hot: Option<&hot::Hot>,
     ) -> Result<Self> {
@@ -409,7 +412,7 @@ impl Viewer {
             .with_title(title)
             .with_window_icon(Some(icon))
             .with_inner_size(LogicalSize::new(1100, 760))
-            .with_visible(preview_parent.is_some());
+            .with_visible(embedded.is_some());
         // A hot-reloaded window takes the place of the one it replaces.
         let rect = hot.and_then(|hot| hot.window);
         let attributes = match rect {
@@ -426,17 +429,11 @@ impl Viewer {
             (None, _) => Duration::ZERO,
         };
         #[cfg(windows)]
-        let embedded = preview_parent
-            .map(|parent| embedded::EmbeddedPreview::new(parent, cache))
-            .transpose()?;
-        #[cfg(windows)]
         let attributes = if let Some(preview) = &embedded {
             preview.attributes(attributes)?
         } else {
             attributes
         };
-        #[cfg(not(windows))]
-        let _ = (preview_parent, cache);
         let window = Arc::new(event_loop.create_window(attributes)?);
         trace(format_args!("window created {:?}", window.inner_size()));
         let size = window.inner_size();
@@ -468,8 +465,7 @@ impl Viewer {
         let depth = renderer.depth(config.width, config.height);
         // Build the interface before the first frame. Creating it lazily
         // showed a bare window, then the model, then the toolbar a frame later.
-        let ui_enabled = preview_parent.is_none();
-        let ui = ui_enabled.then(|| {
+        let ui = embedded.is_none().then(|| {
             let mut ui = ui::Ui::new(&window, &renderer.uploader.device, config.format);
             if let Some(name) = opening {
                 ui.activity = ui::Activity::opening(name);
@@ -477,7 +473,7 @@ impl Viewer {
             ui
         });
         // Measured from GPU readiness: the model import runs in parallel.
-        let reveal = (preview_parent.is_none()).then(|| Instant::now() + grace);
+        let reveal = embedded.is_none().then(|| Instant::now() + grace);
         window.request_redraw();
         Ok(Self {
             window,
@@ -496,10 +492,8 @@ impl Viewer {
             reveal,
             maximize_on_reveal: rect.is_some_and(|rect| rect.maximized),
             ui,
-            ui_enabled,
             ui_repaint: None,
             name: "Open a model".into(),
-            model_identity: None,
             scene_dirty: true,
             picker: None,
             interaction: Interaction::default(),
@@ -528,6 +522,7 @@ impl Viewer {
     /// around a camera step, reads as a flash. Run at the start of each
     /// frame: every pointer move and camera change is followed by one.
     fn revalidate_hover(&mut self) {
+        let size = self.size();
         let (Some(ui), Some(scene)) = (self.ui.as_mut(), self.scene.as_ref()) else {
             return;
         };
@@ -537,7 +532,6 @@ impl Viewer {
         // Slightly wider than the pick radius, so the highlight does not
         // toggle while the pointer sits on the boundary.
         let reach = HOVER_KEEP_RADIUS * self.window.scale_factor();
-        let size = [self.config.width, self.config.height];
         let camera = &self.camera;
         let keep = self.cursor.is_some_and(|p| {
             edges::screen_distance(feature, camera, scene, size, [p.x, p.y]) <= reach
@@ -577,6 +571,20 @@ impl Viewer {
         }
     }
 
+    fn aspect(&self) -> f32 {
+        self.config.width as f32 / self.config.height as f32
+    }
+
+    /// Frame the whole model in view.
+    fn frame_scene(&mut self) {
+        let aspect = self.aspect();
+        if let Some(scene) = &self.scene {
+            self.camera.frame(scene, aspect);
+            self.scene_dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
     fn size(&self) -> [u32; 2] {
         [self.config.width, self.config.height]
     }
@@ -611,16 +619,10 @@ impl Viewer {
         let legacy_explode = self.camera.legacy_explode;
         let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
         let placing = self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick));
-        let ui_frame = if let Some(ui) = &mut self.ui {
-            Some(ui.begin(
-                Some(&self.window),
-                self.scene.as_ref(),
-                &mut self.camera,
-                [self.config.width, self.config.height],
-                &self.name,
-            ))
-        } else {
-            None
+        let (aspect, surface_size) = (self.aspect(), self.size());
+        let ui_frame = match &mut self.ui {
+            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, surface_size, &self.name)),
+            None => None,
         };
         if self.scene.as_ref().is_some_and(|scene| scene.parts_review.visibility_revision() != visibility) {
             self.parts_visibility_changed();
@@ -650,8 +652,8 @@ impl Viewer {
                 &self.depth,
                 self.scene.as_ref(),
                 &self.camera,
-                self.config.width as f32 / self.config.height as f32,
-                [self.config.width, self.config.height],
+                aspect,
+                surface_size,
             );
             self.scene_dirty = false;
         }
@@ -661,7 +663,7 @@ impl Viewer {
                 &self.renderer.uploader.queue,
                 &mut encoder,
                 &view,
-                [self.config.width, self.config.height],
+                surface_size,
                 ui_frame,
             );
         }
@@ -693,7 +695,6 @@ impl Viewer {
             self.queue_hover(std::time::Duration::ZERO, false);
         }
         if let Some((at, additive)) = self.interaction.click.take().filter(|_| self.scene.is_some()) {
-            trace(format_args!("begin canvas pick {at:?} section={:?}", self.ui.as_ref().map(|ui| (ui.tools.section_pick, ui.tools.serial))));
             let context = ui::PickContext {
                 camera: self.camera.clone(),
                 size: self.size(),
@@ -727,12 +728,7 @@ impl Viewer {
             embedded::EmbeddedPreview::presented_zoom(&self.window, self.camera.zoom);
         }
         if let Some(started) = self.first_frame.take() {
-            if std::env::var_os("STEPFLASH_PROFILE").is_some() {
-                eprintln!(
-                    "vtx_first_present_ms={:.3}",
-                    started.elapsed().as_secs_f64() * 1000.0
-                );
-            }
+            trace(format_args!("first present {:.3} ms after open", started.elapsed().as_secs_f64() * 1000.));
             #[cfg(windows)]
             if let Some(preview) = &self.embedded {
                 self.preview_child = preview
@@ -930,7 +926,6 @@ impl Viewer {
                     return;
                 }
                 PickKind::Click(context, candidate) => {
-                    trace(format_args!("canvas pick result {point:?} section={} serial={}/{}", ui.tools.section_pick, context.serial, ui.tools.serial));
                     if ui.tools.section && ui.tools.section_pick {
                         let uploader = &self.renderer.uploader;
                         ui.tools.section_picked(point, &context, scene, &uploader.device, &uploader.queue);
@@ -984,6 +979,41 @@ impl Viewer {
             }
         } else if ui.tools.index_failed {
             self.interaction.hover_due = None;
+        }
+    }
+
+    /// Write the first frame's snapshot to the Explorer preview cache once
+    /// its readback completes.
+    #[cfg(windows)]
+    fn save_snapshot(&mut self) {
+        let (Some(preview), Some(snapshot)) = (&self.embedded, &self.snapshot) else {
+            return;
+        };
+        match snapshot.pixels(&self.renderer.uploader.device) {
+            Ok(Some(mut pixels)) => {
+                let snapshot = self.snapshot.take().unwrap();
+                let parent = preview.parent;
+                let child = self.preview_child.unwrap_or(0);
+                let _ = thread::Builder::new()
+                    .name("vtx preview cache".into())
+                    .spawn(move || {
+                        if snapshot.bgra {
+                            for p in pixels.chunks_exact_mut(4) {
+                                p.swap(0, 2);
+                            }
+                        }
+                        if image::save_buffer(&snapshot.path, &pixels, 1920, 1440, image::ColorType::Rgba8)
+                            .is_ok()
+                        {
+                            embedded::EmbeddedPreview::cached(parent, child);
+                        }
+                    });
+            }
+            Err(error) => {
+                eprintln!("VTX: snapshot readback failed: {error}");
+                self.snapshot = None;
+            }
+            Ok(None) => (),
         }
     }
 
@@ -1055,8 +1085,7 @@ struct App {
     startup: Option<PathBuf>,
     loading: bool,
     fatal: Option<Box<dyn Error>>,
-    preview_parent: Option<usize>,
-    preview_cache: Option<PathBuf>,
+    preview: Option<Preview>,
     updater: updates::Controller,
     current_file: Option<PathBuf>,
     current_stamp: Option<file_review::Stamp>,
@@ -1121,6 +1150,28 @@ impl App {
         match self.start_load(path, uploader) {
             Ok(()) => self.reload_in_progress = Some(automatic),
             Err(error) => self.viewer.as_mut().unwrap().open_failed(&name, &error.to_string()),
+        }
+    }
+
+    fn show_update_state(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            if let Some(ui) = &mut viewer.ui {
+                ui.update_state = self.updater.state.clone();
+            }
+            viewer.window.request_redraw();
+        }
+    }
+
+    fn choose_and_open(&mut self) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let path = rfd::FileDialog::new()
+            .add_filter("Models and drawings", model::FORMATS)
+            .set_parent(&*viewer.window)
+            .pick_file();
+        if let Some(path) = path {
+            self.open(path);
         }
     }
 
@@ -1202,8 +1253,7 @@ impl ApplicationHandler<Event> for App {
                 .map(|(name, _)| name.clone());
             let mut viewer = match Viewer::new(
                 event_loop,
-                self.preview_parent,
-                self.preview_cache.clone(),
+                self.preview.clone(),
                 opening,
                 self.hot.as_ref(),
             ) {
@@ -1259,12 +1309,7 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Update(notice) => {
                 self.updater.receive(notice);
-                if let Some(viewer) = &mut self.viewer {
-                    if let Some(ui) = &mut viewer.ui {
-                        ui.update_state = self.updater.state.clone();
-                    }
-                    viewer.window.request_redraw();
-                }
+                self.show_update_state();
                 return;
             }
         };
@@ -1282,30 +1327,7 @@ impl ApplicationHandler<Event> for App {
         match loaded.result {
             Ok(scene) => {
                 viewer.set_activity(ui::Activity::Idle);
-                let mut title = format!("VTX  ·  {}", loaded.name);
-                if scene.triangles > 0 {
-                    title.push_str(&format!("  ·  {} triangles", scene.triangles));
-                }
-                if scene.points > 0 {
-                    title.push_str(&format!("  ·  {} points", scene.points));
-                }
-                if scene.lines > 0 {
-                    title.push_str(&format!("  ·  {} segments", scene.lines));
-                }
-                if let Some(notice) = scene.notice {
-                    title.push_str("  ·  ");
-                    title.push_str(notice);
-                }
-                if scene.issues > 0 {
-                    title.push_str(&format!("  ·  {} import warnings", scene.issues));
-                }
-                if !scene.diagnostics.is_empty() {
-                    title.push_str("  ·  I: details");
-                }
-                if viewer.ui_enabled {
-                    title = format!("VTX  ·  {}", loaded.name);
-                }
-                viewer.window.set_title(&title);
+                viewer.window.set_title(&format!("VTX  ·  {}", loaded.name));
                 viewer.name = loaded.name.clone();
                 let old_scene = viewer.scene.as_ref().filter(|_| reload.is_some());
                 let restore_camera = old_scene.is_some_and(|old| old.plan_view == scene.plan_view);
@@ -1321,9 +1343,6 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.current_file = Some(loaded.path.clone());
                 self.current_stamp = loaded.model_stamp;
-                if viewer.ui_enabled {
-                    viewer.model_identity = Some((loaded.path, loaded.model_stamp));
-                }
                 viewer.camera.clip = [0.; 4];
                 if !restore_camera || scene.explosion.is_none() {
                     viewer.camera.explode = 0.;
@@ -1344,8 +1363,8 @@ impl ApplicationHandler<Event> for App {
                     if let Some(markup) = markup {
                         ui.tools.markup = markup;
                         ui.tools.markup.placing = false;
-                    } else if let Some((path, stamp)) = &viewer.model_identity {
-                        ui.tools.markup.set_model(path.clone(), *stamp);
+                    } else {
+                        ui.tools.markup.set_model(loaded.path, loaded.model_stamp);
                     }
                 }
                 if let Some(old) = old_scene.filter(|_| restore_camera) {
@@ -1355,10 +1374,7 @@ impl ApplicationHandler<Event> for App {
                         viewer.camera.pan[axis] += old.center[axis] - scene.center[axis];
                     }
                 } else {
-                    viewer.camera.fit(
-                        &scene,
-                        viewer.config.width as f32 / viewer.config.height as f32,
-                    );
+                    viewer.camera.fit(&scene, viewer.aspect());
                 }
                 viewer.scene = Some(scene);
                 viewer.first_frame = Some(loaded.started);
@@ -1383,7 +1399,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Err(error) => {
-                if self.preview_parent.is_some() {
+                if self.preview.is_some() {
                     self.fatal = Some(Box::new(error));
                     event_loop.exit();
                 } else {
@@ -1409,7 +1425,7 @@ impl ApplicationHandler<Event> for App {
             self.reload(true);
         }
         let first_view = self.viewer.as_ref().is_some_and(|v| {
-            v.ui_enabled && v.ui.is_some() && v.reveal.is_none() && v.first_frame.is_none()
+            v.ui.is_some() && v.reveal.is_none() && v.first_frame.is_none()
         }) && !self.loading;
         let manual = self
             .viewer
@@ -1421,12 +1437,7 @@ impl ApplicationHandler<Event> for App {
             self.updater.check(manual, move |notice| {
                 let _ = proxy.send_event(Event::Update(notice));
             });
-            if let Some(viewer) = &mut self.viewer {
-                if let Some(ui) = &mut viewer.ui {
-                    ui.update_state = self.updater.state.clone();
-                }
-                viewer.window.request_redraw();
-            }
+            self.show_update_state();
         }
         let restart = self
             .viewer
@@ -1449,17 +1460,13 @@ impl ApplicationHandler<Event> for App {
                 }
                 Err(error) => {
                     self.updater.state.message = error;
-                    if let Some(viewer) = &mut self.viewer {
-                        if let Some(ui) = &mut viewer.ui {
-                            ui.update_state = self.updater.state.clone();
-                        }
-                        viewer.window.request_redraw();
-                    }
+                    self.show_update_state();
                 }
             }
         }
+        let mut deadline = None;
         if let Some(viewer) = &mut self.viewer {
-            if viewer.ui_enabled {
+            if viewer.ui.is_some() {
                 viewer.poll_features();
                 viewer.poll_pick();
                 if viewer.ui.as_ref().is_some_and(|ui| !hover_allowed(&ui.tools)) {
@@ -1472,81 +1479,32 @@ impl ApplicationHandler<Event> for App {
                 }
                 // A one-pixel pick completes in well under a millisecond, so a
                 // coarse poll would dominate hover latency.
-                let deadline = if viewer.interaction.pick.is_some() {
-                    Some(Instant::now() + std::time::Duration::from_millis(2))
+                deadline = if viewer.interaction.pick.is_some() {
+                    Some(Instant::now() + Duration::from_millis(2))
                 } else if viewer.interaction.feature_job.is_some() {
-                    Some(Instant::now() + std::time::Duration::from_millis(8))
+                    Some(Instant::now() + Duration::from_millis(8))
                 } else {
-                    match (viewer.ui_repaint, viewer.interaction.hover_due) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    }
+                    [viewer.ui_repaint, viewer.interaction.hover_due].iter().flatten().min().copied()
                 };
-                event_loop.set_control_flow(deadline.map_or(
-                    winit::event_loop::ControlFlow::Wait,
-                    winit::event_loop::ControlFlow::WaitUntil,
-                ));
             }
-        }
-        #[cfg(windows)]
-        if let Some(viewer) = &mut self.viewer {
+            #[cfg(windows)]
             if let Some(preview) = &viewer.embedded {
                 if !preview.alive() {
                     event_loop.exit();
                     return;
                 }
-                if let Some(snapshot) = &viewer.snapshot {
-                    match snapshot.pixels(&viewer.renderer.uploader.device) {
-                        Ok(Some(mut pixels)) => {
-                            let snapshot = viewer.snapshot.take().unwrap();
-                            let parent = preview.parent;
-                            let child = viewer.preview_child.unwrap_or(0);
-                            let _ = thread::Builder::new()
-                                .name("vtx preview cache".into())
-                                .spawn(move || {
-                                    if snapshot.bgra {
-                                        for p in pixels.chunks_exact_mut(4) {
-                                            p.swap(0, 2);
-                                        }
-                                    }
-                                    if image::save_buffer(
-                                        &snapshot.path,
-                                        &pixels,
-                                        1920,
-                                        1440,
-                                        image::ColorType::Rgba8,
-                                    )
-                                    .is_ok()
-                                    {
-                                        embedded::EmbeddedPreview::cached(parent, child);
-                                    }
-                                });
-                        }
-                        Err(error) => {
-                            eprintln!("VTX: snapshot readback failed: {error}");
-                            viewer.snapshot = None;
-                        }
-                        Ok(None) => (),
-                    }
-                }
+                viewer.save_snapshot();
                 let delay = if viewer.snapshot.is_some() { 16 } else { 500 };
-                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                    Instant::now() + std::time::Duration::from_millis(delay),
-                ));
+                deadline = Some(Instant::now() + Duration::from_millis(delay));
             }
         }
         let reveal = self.viewer.as_ref().and_then(|v| v.reveal);
         let hot = self.hot.as_ref().and_then(hot::Hot::deadline);
-        for deadline in [self.updater.deadline(), reveal, hot].into_iter().flatten().copied() {
-            use winit::event_loop::ControlFlow;
-            match event_loop.control_flow() {
-                ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-                ControlFlow::WaitUntil(current) if deadline < current => {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline))
-                }
-                _ => (),
-            }
-        }
+        let deadline = [deadline, self.updater.deadline(), reveal, hot].iter().flatten().min().copied();
+        event_loop.set_control_flow(deadline.map_or(
+            winit::event_loop::ControlFlow::Wait,
+            winit::event_loop::ControlFlow::WaitUntil,
+        ));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -1569,9 +1527,6 @@ impl ApplicationHandler<Event> for App {
         }
         if let Some(ui) = &mut viewer.ui {
             let response = ui.event(&viewer.window, &event);
-            if matches!(&event, WindowEvent::MouseInput { .. }) {
-                trace(format_args!("mouse UI consumed={} cursor={:?} section_pick={}", response.consumed, viewer.cursor, ui.tools.section_pick));
-            }
             if ui::schedule_repaint(&event, response.repaint) {
                 viewer.window.request_redraw();
             }
@@ -1597,7 +1552,7 @@ impl ApplicationHandler<Event> for App {
                     return;
                 }
                 cad_import::shutdown();
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     if let Err(error) = self.updater.apply_on_exit(false, Vec::new()) {
                         eprintln!("VTX: {error}");
                     }
@@ -1605,7 +1560,7 @@ impl ApplicationHandler<Event> for App {
                 event_loop.exit();
             }
             WindowEvent::DroppedFile(path) => {
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     self.open(path)
                 }
             }
@@ -1621,12 +1576,11 @@ impl ApplicationHandler<Event> for App {
                     event_loop.exit();
                 }
             },
-            WindowEvent::ModifiersChanged(modifiers) => viewer.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && !event.repeat =>
             {
                 use winit::keyboard::{Key, NamedKey};
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     use file_review::Action;
                     let action = match event.logical_key.as_ref() {
                         Key::Character(key) if key.eq_ignore_ascii_case("r")
@@ -1673,7 +1627,7 @@ impl ApplicationHandler<Event> for App {
                         ui.tools.section = !ui.tools.section;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if self.preview_parent.is_some()
+                    } else if self.preview.is_some()
                         && matches!(shortcut, Shortcut::Section | Shortcut::Explode)
                     {
                         if let Some(scene) = &viewer.scene {
@@ -1685,22 +1639,16 @@ impl ApplicationHandler<Event> for App {
                                 };
                             } else if shortcut == Shortcut::Explode && scene.explosion.is_some() {
                                 viewer.camera.explode = if viewer.camera.explode == 0. { 1. } else { 0. };
-                                viewer.camera.frame(scene, viewer.config.width as f32 / viewer.config.height as f32);
+                                viewer.camera.frame(scene, viewer.aspect());
                             }
                             viewer.scene_dirty = true;
                             viewer.window.request_redraw();
                         }
                     } else if shortcut == Shortcut::Open
-                        && self.preview_parent.is_none()
+                        && self.preview.is_none()
                         && !self.loading
                     {
-                        let path = rfd::FileDialog::new()
-                            .add_filter("Models and drawings", model::FORMATS)
-                            .set_parent(&*viewer.window)
-                            .pick_file();
-                        if let Some(path) = path {
-                            self.open(path);
-                        }
+                        self.choose_and_open();
                     } else if shortcut == Shortcut::Edges {
                         viewer.camera.edges = !viewer.camera.edges;
                         viewer.scene_dirty = true;
@@ -1738,20 +1686,10 @@ impl ApplicationHandler<Event> for App {
                                 .show();
                         }
                     } else if shortcut == Shortcut::Frame {
-                        if let Some(scene) = &viewer.scene {
-                            viewer.camera.frame(
-                                scene,
-                                viewer.config.width as f32 / viewer.config.height as f32,
-                            );
-                            viewer.scene_dirty = true;
-                            viewer.window.request_redraw();
-                        }
+                        viewer.frame_scene();
                     } else if shortcut == Shortcut::Fit {
                         if let Some(scene) = &viewer.scene {
-                            viewer.camera.fit(
-                                scene,
-                                viewer.config.width as f32 / viewer.config.height as f32,
-                            );
+                            viewer.camera.fit(scene, viewer.aspect());
                         }
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
@@ -1792,7 +1730,6 @@ impl ApplicationHandler<Event> for App {
                         let (Some(start), Some(end)) = (viewer.interaction.press.take(), viewer.cursor) else {
                             return;
                         };
-                        trace(format_args!("canvas release {start:?}->{end:?} pending={}", viewer.interaction.pick.is_some()));
                         if viewer.scene.as_ref().is_some_and(|s| s.raster_size.is_some())
                             && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing) {
                             return;
@@ -1854,14 +1791,7 @@ impl ApplicationHandler<Event> for App {
                                 viewer.navigation.double_click_ms,
                             )
                         {
-                            if let Some(scene) = &viewer.scene {
-                                viewer.camera.frame(
-                                    scene,
-                                    viewer.config.width as f32 / viewer.config.height as f32,
-                                );
-                                viewer.scene_dirty = true;
-                                viewer.window.request_redraw();
-                            }
+                            viewer.frame_scene();
                         }
                     }
                 }
@@ -1952,13 +1882,7 @@ impl ApplicationHandler<Event> for App {
                 .as_mut()
                 .is_some_and(|ui| std::mem::take(&mut ui.tools.open))
             {
-                let path = rfd::FileDialog::new()
-                    .add_filter("Models and drawings", model::FORMATS)
-                    .set_parent(&*viewer.window)
-                    .pick_file();
-                if let Some(path) = path {
-                    self.open(path);
-                }
+                self.choose_and_open();
             }
         }
     }
@@ -1967,93 +1891,66 @@ impl ApplicationHandler<Event> for App {
 pub fn run() -> Result<()> {
     updates::startup();
     let mut args = std::env::args_os().skip(1);
-    let startup = args.next();
-    if startup.as_deref().is_some_and(|s| s == "--version") {
-        println!("VTX {}", updates::VERSION);
-        return Ok(());
-    }
-    if startup.as_deref().is_some_and(|s| s == "--update-smoke") {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --update-smoke LOCAL_FEED [--apply]")?;
-        let apply = args.next().is_some_and(|s| s == "--apply");
-        return updates::smoke(Path::new(&path), apply).map_err(Into::into);
-    }
-    if startup
-        .as_deref()
-        .is_some_and(|arg| arg == "--saved-preview")
-    {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --saved-preview MODEL OUTPUT.png")?;
-        let output = args.next().ok_or("Missing preview output path")?;
-        return crate::solidworks::saved_preview(Path::new(&path), Path::new(&output));
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--preview") {
-        let path = args.next().ok_or("Usage: vtx --preview MODEL OUTPUT.png")?;
-        let output = args.next().ok_or("Missing preview output path")?;
-        let allow_incomplete = args
-            .next()
-            .is_some_and(|s| s == "--allow-incomplete-decals");
-        return render::preview(Path::new(&path), Path::new(&output), allow_incomplete);
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--check") {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --check MODEL [SCREENSHOT.png]")?;
-        let screenshot = args.next();
-        return render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--bench-open") {
-        return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--bench-stability") {
-        return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--ui-check") {
-        let model = args
-            .next()
-            .ok_or("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
-        let output = args.next().ok_or("Missing UI screenshot output")?;
-        let mode = args.next().unwrap_or_else(|| "clean".into());
-        return render::inspect_check(
-            Path::new(&model),
-            Path::new(&output),
-            &mode.to_string_lossy(),
-        );
-    }
-    let (hot, startup) = match startup {
-        Some(first) if first == "--hot-in" || first == "--hot-out" => {
-            let (hot, model) = hot::Hot::from_args(first, &mut args)?;
-            (Some(hot), model.map(PathBuf::into_os_string))
+    let first = args.next();
+    let mut arg = |usage: &'static str| args.next().ok_or(usage);
+    let (startup, hot, preview) = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--version") => {
+            println!("VTX {}", updates::VERSION);
+            return Ok(());
         }
-        startup => (None, startup),
-    };
-    let mut preview_parent = None;
-    let mut preview_cache = None;
-    let startup = if startup
-        .as_deref()
-        .is_some_and(|s| s == "--explorer-preview")
-    {
-        #[cfg(not(windows))]
-        return Err("Embedded Explorer preview requires Windows".into());
-        let parent = args
-            .next()
-            .ok_or("Missing Explorer preview owner")?
-            .to_string_lossy()
-            .parse::<usize>()?;
-        let model = args.next().ok_or("Missing Explorer model path")?;
-        preview_parent = Some(parent);
-        preview_cache = args.next().map(PathBuf::from);
-        #[cfg(windows)]
-        let _ = embedded::EmbeddedPreview::new(parent, preview_cache.clone())?;
-        Some(model)
-    } else {
-        startup
+        Some("--update-smoke") => {
+            let path = arg("Usage: vtx --update-smoke LOCAL_FEED [--apply]")?;
+            let apply = args.next().is_some_and(|s| s == "--apply");
+            return updates::smoke(Path::new(&path), apply).map_err(Into::into);
+        }
+        Some("--saved-preview") => {
+            let path = arg("Usage: vtx --saved-preview MODEL OUTPUT.png")?;
+            let output = arg("Missing preview output path")?;
+            return crate::solidworks::saved_preview(Path::new(&path), Path::new(&output));
+        }
+        Some("--preview") => {
+            let path = arg("Usage: vtx --preview MODEL OUTPUT.png")?;
+            let output = arg("Missing preview output path")?;
+            let allow_incomplete = args.next().is_some_and(|s| s == "--allow-incomplete-decals");
+            return render::preview(Path::new(&path), Path::new(&output), allow_incomplete);
+        }
+        Some("--check") => {
+            let path = arg("Usage: vtx --check MODEL [SCREENSHOT.png]")?;
+            let screenshot = args.next();
+            return render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
+        }
+        Some("--bench-open") => {
+            return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
+        }
+        Some("--bench-stability") => {
+            return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
+        }
+        Some("--ui-check") => {
+            let model = arg("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
+            let output = arg("Missing UI screenshot output")?;
+            let mode = args.next().unwrap_or_else(|| "clean".into());
+            return render::inspect_check(Path::new(&model), Path::new(&output), &mode.to_string_lossy());
+        }
+        Some("--hot-in" | "--hot-out") => {
+            let (hot, model) = hot::Hot::from_args(first.unwrap(), &mut args)?;
+            (model, Some(hot), None)
+        }
+        Some("--explorer-preview") => {
+            #[cfg(not(windows))]
+            return Err("Embedded Explorer preview requires Windows".into());
+            #[cfg(windows)]
+            {
+                let parent = arg("Missing Explorer preview owner")?.to_string_lossy().parse::<usize>()?;
+                let model = arg("Missing Explorer model path")?;
+                let preview = embedded::EmbeddedPreview::new(parent, args.next().map(PathBuf::from))?;
+                (Some(PathBuf::from(model)), None, Some(preview))
+            }
+        }
+        _ => (first.map(PathBuf::from), None, None),
     };
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(windows)]
-    if preview_parent.is_some() {
+    if preview.is_some() {
         use winit::platform::windows::EventLoopBuilderExtWindows;
         builder.with_dpi_aware(false);
     }
@@ -2061,11 +1958,10 @@ pub fn run() -> Result<()> {
     let mut app = App {
         proxy: event_loop.create_proxy(),
         viewer: None,
-        startup: startup.map(PathBuf::from),
+        startup,
         loading: false,
         fatal: None,
-        preview_parent,
-        preview_cache,
+        preview,
         updater: updates::Controller::default(),
         current_file: None,
         current_stamp: None,
