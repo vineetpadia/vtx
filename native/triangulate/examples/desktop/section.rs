@@ -5,8 +5,6 @@
 //! `Explosion::apply` for the picked frame, before changing the explosion amount.
 //! Live instance buffers already contain both placement and explosion translation.
 
-use std::convert::TryInto;
-
 pub type Point = [f64; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,52 +221,21 @@ pub fn nearest_face_plane(
         if batches.is_some_and(<[_]>::is_empty) {
             continue;
         }
-        let bytes = read(&part.positions, device, queue)?;
-        let positions = if let Some(source) = &part.source_positions {
-            read(source, device, queue)?
-        } else {
-            bytes.clone()
-        };
-        let local: Vec<Point> = positions
-            .chunks_exact(12)
-            .map(|b| {
-                [0, 1, 2]
-                    .map(|i| f64::from(f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())))
-            })
-            .collect();
-        let indices: Vec<usize> = if part.obj_corners {
-            bytes
-                .chunks_exact(8)
-                .take(part.count as usize)
-                .map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize)
-                .collect()
-        } else if let Some(buffer) = &part.indices {
-            read(buffer, device, queue)?
-                .chunks_exact(4)
-                .take(part.count as usize)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .collect()
-        } else {
-            (0..(part.count as usize).min(local.len())).collect()
-        };
-        let matrices = part
-            .instances
-            .as_ref()
-            .map(|instances| read(&instances.transforms, device, queue))
-            .transpose()?;
+        let mut mesh = super::readback::read_mesh(
+            &part.positions,
+            part.source_positions.as_ref(),
+            part.indices.as_ref(),
+            part.instances.as_ref().map(|i| &i.transforms),
+            device,
+            queue,
+        )?;
+        mesh.indices.truncate(part.count as usize);
+        let local: Vec<Point> = mesh.positions.iter().map(|p| p.map(f64::from)).collect();
         let count = part.instances.as_ref().map_or(1, |i| i.count);
         for instance in super::parts::pick_ranges(batches, count).flatten() {
-            let matrix = if let Some(bytes) = &matrices {
-                let start = instance as usize * 48;
-                let bytes = bytes
-                    .get(start..start + 48)
-                    .ok_or("Invalid instance matrix buffer")?;
-                Some([0, 1, 2].map(|r| {
-                    [0, 1, 2, 3].map(|c| {
-                        let i = (r * 4 + c) * 4;
-                        f64::from(f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()))
-                    })
-                }))
+            let matrix = if part.instances.is_some() {
+                let m = mesh.instances.get(instance as usize).ok_or("Invalid instance matrix buffer")?;
+                Some(m.map(|row| row.map(f64::from)))
             } else {
                 None
             };
@@ -277,9 +244,9 @@ pub fn nearest_face_plane(
                     [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
                 })
             };
-            for (triangle, ids) in indices.chunks_exact(3).enumerate() {
+            for (triangle, ids) in mesh.indices.chunks_exact(3).enumerate() {
                 let (Some(&a), Some(&b), Some(&c)) =
-                    (local.get(ids[0]), local.get(ids[1]), local.get(ids[2]))
+                    (local.get(ids[0] as usize), local.get(ids[1] as usize), local.get(ids[2] as usize))
                 else {
                     return Err("Invalid mesh triangle index".into());
                 };
@@ -311,44 +278,6 @@ pub fn nearest_face_plane(
             hit.plane.offset = dot(hit.plane.normal, point);
             hit
         }))
-}
-
-fn read(
-    buffer: &wgpu::Buffer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> Result<Vec<u8>, String> {
-    if buffer.size() == 0 {
-        return Ok(Vec::new());
-    }
-    if buffer.size() > 384 * 1024 * 1024 {
-        return Err("Section geometry buffer exceeds 384 MiB readback limit".into());
-    }
-    if !buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) {
-        return Err("Section geometry buffer is not readable".into());
-    }
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("VTX section face readback"),
-        size: buffer.size(),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device
-        .poll(wgpu::PollType::Wait)
-        .map_err(|e| e.to_string())?;
-    rx.recv()
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let bytes = staging.slice(..).get_mapped_range().to_vec();
-    staging.unmap();
-    Ok(bytes)
 }
 
 #[cfg(test)]

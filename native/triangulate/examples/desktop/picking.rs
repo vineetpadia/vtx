@@ -1,30 +1,17 @@
 //! On-demand, asynchronous surface picking. No CPU mesh copy or startup index.
 use super::{model::Scene, render::Renderer, Result};
 use std::convert::TryInto;
-pub struct Pending {
-    buffer: wgpu::Buffer,
-    receive: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
-}
+pub struct Pending(super::readback::Readback);
 impl Pending {
     pub fn poll(&self, device: &wgpu::Device) -> Result<Option<Option<[f32; 3]>>> {
-        device.poll(wgpu::PollType::Poll)?;
-        match self.receive.try_recv() {
-            Ok(status) => {
-                status?;
-                let view = self.buffer.slice(..).get_mapped_range();
-                let values: Vec<f32> = view[..16]
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect();
-                let point = (values[3] > 0.5 && values[..3].iter().all(|v| v.is_finite()))
-                    .then(|| [values[0], values[1], values[2]]);
-                drop(view);
-                self.buffer.unmap();
-                Ok(Some(point))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.0.try_take(device)?.map(|bytes| {
+            let values: Vec<f32> = bytes[..16]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            (values[3] > 0.5 && values[..3].iter().all(|v| v.is_finite()))
+                .then(|| [values[0], values[1], values[2]])
+        }))
     }
 }
 pub struct Picker {
@@ -287,36 +274,7 @@ impl Picker {
                 }
             }
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("VTX picked point"),
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            self.image.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
-                },
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-        Pending { buffer, receive }
+        Pending(super::readback::Readback::texture(device, queue, encoder, &self.image))
     }
 }
 

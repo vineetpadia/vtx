@@ -12,6 +12,7 @@ mod markup;
 mod navigation;
 mod parts;
 mod picking;
+mod readback;
 mod render;
 mod saved_image;
 mod ui;
