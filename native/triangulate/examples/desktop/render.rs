@@ -1744,6 +1744,13 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         ui.tools.parts_open = scene.explosion.is_some();
         ui.tools.markup.open = true;
     }
+    if mode == "section-oblique" {
+        // A diagonal plane through the centre, as a face pick would set it.
+        let normal = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.];
+        let [min, max] = super::section::projection_bounds(&scene, &camera, normal);
+        let center = normal[0] * scene.center[0] + normal[1] * scene.center[1];
+        ui.tools.restore_section((true, 0, (center - min) / (max - min), false, Some(normal)));
+    }
     if mode == "section-face" {
         ui.tools.axis = 2;
         camera.clip = [0.; 4];
