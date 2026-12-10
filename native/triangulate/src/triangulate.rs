@@ -241,12 +241,9 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
                         let p_h = DVec4::new(p.x, p.y, p.z, 1.0);
                         let pos = (mat * p_h).xyz();
 
-                        let n = mesh.verts[v].norm;
-                        let norm = (mat * glm::vec3_to_vec4(&n)).xyz();
-
                         let color = mesh.verts[v].color;
                         let color = if color.x < 0.0 { fallback } else { color };
-                        mesh.verts.push(mesh::Vertex { pos, norm, color });
+                        mesh.verts.push(mesh::Vertex { pos, color });
                     }
                     let offset = mesh.verts.len() - v_end;
                     for t in t_start..t_end {
@@ -271,9 +268,6 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
                     let p = mesh.verts[v].pos;
                     let p_h = DVec4::new(p.x, p.y, p.z, 1.0);
                     mesh.verts[v].pos = (mat * p_h).xyz();
-
-                    let n = mesh.verts[v].norm;
-                    mesh.verts[v].norm = (mat * glm::vec3_to_vec4(&n)).xyz();
 
                     if mesh.verts[v].color.x < 0.0 {
                         mesh.verts[v].color = fallback;
@@ -521,7 +515,6 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                 num_pts += 1;
                 mesh.verts.push(mesh::Vertex {
                     pos: bound_contours[0],
-                    norm: DVec3::zeros(),
                     color: DVec3::new(0.0, 0.0, 0.0),
                 });
             },
@@ -537,7 +530,6 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                     // Also store this vertex in the 3D triangulation
                     mesh.verts.push(mesh::Vertex {
                         pos: pt,
-                        norm: DVec3::zeros(),
                         color: DVec3::new(0.0, 0.0, 0.0),
                     });
                     num_pts += 1;
@@ -632,12 +624,6 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
             }
             stats.num_panics += 1;
             mesh.verts.truncate(v_start);
-        }
-    }
-    // Flip normals of new vertices, depending on the same_sense flag
-    if !face.same_sense {
-        for v in &mut mesh.verts[v_start..] {
-            v.norm = -v.norm;
         }
     }
     Ok(())

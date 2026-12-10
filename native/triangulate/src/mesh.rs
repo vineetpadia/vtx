@@ -4,7 +4,6 @@ use nalgebra_glm::{DVec3, U32Vec3};
 #[derive(Copy, Clone, Debug)]
 pub struct Vertex {
     pub pos: DVec3,
-    pub norm: DVec3,
     pub color: DVec3,
 }
 #[derive(Copy, Clone, Debug)]
