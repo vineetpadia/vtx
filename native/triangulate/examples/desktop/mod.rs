@@ -31,9 +31,57 @@ fn canvas_pick_enabled(tools: &ui::Tools) -> bool {
         || (tools.section && tools.section_pick)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    Measure,
+    Section,
+    Explode,
+    Open,
+    Edges,
+    Background,
+    Details,
+    Frame,
+    Fit,
+}
+
+/// Letter shortcuts act only without Ctrl, Alt or the OS key (Shift is
+/// allowed), so Ctrl+S or Alt+E never toggle a tool. Ctrl+O opens a file.
+fn shortcut(key: &str, modifiers: ModifiersState) -> Option<Shortcut> {
+    let command = modifiers.control_key() || modifiers.super_key();
+    if command || modifiers.alt_key() {
+        return (command && key.eq_ignore_ascii_case("o")).then_some(Shortcut::Open);
+    }
+    Some(match key.to_ascii_lowercase().as_str() {
+        "m" => Shortcut::Measure,
+        "s" => Shortcut::Section,
+        "x" => Shortcut::Explode,
+        "e" => Shortcut::Edges,
+        "b" => Shortcut::Background,
+        "i" => Shortcut::Details,
+        "f" => Shortcut::Frame,
+        "r" => Shortcut::Fit,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn letter_shortcuts_ignore_command_and_alt_chords() {
+        let none = ModifiersState::empty();
+        assert_eq!(shortcut("s", none), Some(Shortcut::Section));
+        assert_eq!(shortcut("S", ModifiersState::SHIFT), Some(Shortcut::Section));
+        for chord in [ModifiersState::CONTROL, ModifiersState::SUPER, ModifiersState::ALT] {
+            for key in ["s", "m", "e", "b", "f", "i", "r", "x"] {
+                assert_eq!(shortcut(key, chord), None, "{key} with {chord:?}");
+            }
+        }
+        assert_eq!(shortcut("o", none), None);
+        assert_eq!(shortcut("o", ModifiersState::CONTROL), Some(Shortcut::Open));
+        assert_eq!(shortcut("O", ModifiersState::SUPER | ModifiersState::SHIFT), Some(Shortcut::Open));
+        assert_eq!(shortcut("o", ModifiersState::ALT), None);
+    }
     #[test]
     fn section_face_pick_never_uses_measurement_edge_snapping() {
         let mut tools = ui::Tools::default();
@@ -1592,38 +1640,38 @@ impl ApplicationHandler<Event> for App {
                     viewer.window.request_redraw();
                     return;
                 }
-                if let Some(key) = event.logical_key.to_text() {
-                    if key.eq_ignore_ascii_case("m") && viewer.ui.is_some() {
+                let shortcut = event.logical_key.to_text().and_then(|key| shortcut(key, viewer.modifiers));
+                if let Some(shortcut) = shortcut {
+                    if shortcut == Shortcut::Measure && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
                         ui.tools.markup.placing = false;
                         ui.tools.measure = !ui.tools.measure;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("s") && viewer.ui.is_some() {
+                    } else if shortcut == Shortcut::Section && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
                         ui.tools.section = !ui.tools.section;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
                     } else if self.preview_parent.is_some()
-                        && (key.eq_ignore_ascii_case("s") || key.eq_ignore_ascii_case("x"))
+                        && matches!(shortcut, Shortcut::Section | Shortcut::Explode)
                     {
                         if let Some(scene) = &viewer.scene {
-                            if key.eq_ignore_ascii_case("s") && !scene.plan_view && scene.raster_size.is_none() {
+                            if shortcut == Shortcut::Section && !scene.plan_view && scene.raster_size.is_none() {
                                 viewer.camera.clip = if viewer.camera.clip[0] == 0. {
                                     [1., 0., 0., scene.center[0]]
                                 } else {
                                     [0.; 4]
                                 };
-                            } else if key.eq_ignore_ascii_case("x") && scene.explosion.is_some() {
+                            } else if shortcut == Shortcut::Explode && scene.explosion.is_some() {
                                 viewer.camera.explode = if viewer.camera.explode == 0. { 1. } else { 0. };
                                 viewer.camera.frame(scene, viewer.config.width as f32 / viewer.config.height as f32);
                             }
                             viewer.scene_dirty = true;
                             viewer.window.request_redraw();
                         }
-                    } else if key.eq_ignore_ascii_case("o")
+                    } else if shortcut == Shortcut::Open
                         && self.preview_parent.is_none()
                         && !self.loading
-                        && (viewer.modifiers.control_key() || viewer.modifiers.super_key())
                     {
                         let path = rfd::FileDialog::new()
                             .add_filter("Models and drawings", model::FORMATS)
@@ -1632,15 +1680,15 @@ impl ApplicationHandler<Event> for App {
                         if let Some(path) = path {
                             self.open(path);
                         }
-                    } else if key.eq_ignore_ascii_case("e") {
+                    } else if shortcut == Shortcut::Edges {
                         viewer.camera.edges = !viewer.camera.edges;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("b") {
+                    } else if shortcut == Shortcut::Background {
                         viewer.camera.light_background = !viewer.camera.light_background;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("i") {
+                    } else if shortcut == Shortcut::Details {
                         if let Some(scene) = &viewer.scene {
                             let mut details = format!(
                                 "{} triangles\n{} import warnings\nE: edge outlines | B: light/dark background | R: fit view\n\n",
@@ -1668,7 +1716,7 @@ impl ApplicationHandler<Event> for App {
                                 .set_description(&details)
                                 .show();
                         }
-                    } else if key.eq_ignore_ascii_case("f") {
+                    } else if shortcut == Shortcut::Frame {
                         if let Some(scene) = &viewer.scene {
                             viewer.camera.frame(
                                 scene,
@@ -1677,7 +1725,7 @@ impl ApplicationHandler<Event> for App {
                             viewer.scene_dirty = true;
                             viewer.window.request_redraw();
                         }
-                    } else if key.eq_ignore_ascii_case("r") {
+                    } else if shortcut == Shortcut::Fit {
                         if let Some(scene) = &viewer.scene {
                             viewer.camera.fit(
                                 scene,
@@ -1726,11 +1774,14 @@ impl ApplicationHandler<Event> for App {
                         {
                             viewer.dragging = Some(MouseButton::Left);
                         }
-                    } else if let (Some(start), Some(end)) =
-                        (viewer.measure_click.take(), viewer.cursor)
-                    {
-                        trace(format_args!("canvas release {start:?}->{end:?} pending={}", viewer.pending_pick.is_some()));
+                    } else {
+                        // A drawing pan ends here even when the pointer left
+                        // the window before the release.
                         viewer.dragging = None;
+                        let (Some(start), Some(end)) = (viewer.measure_click.take(), viewer.cursor) else {
+                            return;
+                        };
+                        trace(format_args!("canvas release {start:?}->{end:?} pending={}", viewer.pending_pick.is_some()));
                         if viewer.scene.as_ref().is_some_and(|s| s.raster_size.is_some())
                             && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing) {
                             return;
