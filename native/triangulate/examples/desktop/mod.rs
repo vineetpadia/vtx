@@ -22,18 +22,81 @@ mod updates;
 // A surface pick must use the literal pointer pixel, never an edge-snapped
 // candidate left over from measurement or automatic edge discovery.
 fn edge_pick_enabled(tools: &ui::Tools) -> bool {
-    tools.mode == ui::Mode::Edge && !tools.markup.placing
-        && !(tools.section && tools.section_pick)
+    tools.mode == ui::Mode::Edge && !placing_point(tools)
 }
 
 fn canvas_pick_enabled(tools: &ui::Tools) -> bool {
-    tools.measure || tools.edge_discovery || tools.markup.placing
-        || (tools.section && tools.section_pick)
+    tools.measure || tools.edge_discovery || placing_point(tools)
+}
+
+/// A click places a markup note or picks the face for a section cut.
+fn placing_point(tools: &ui::Tools) -> bool {
+    tools.markup.placing || (tools.section && tools.section_pick)
+}
+
+/// Point measurement picks surfaces, so it shows no edge hover.
+fn hover_allowed(tools: &ui::Tools) -> bool {
+    !tools.measure || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    Measure,
+    Section,
+    Explode,
+    Open,
+    Edges,
+    Background,
+    Details,
+    Frame,
+    Fit,
+}
+
+/// Letter shortcuts act only without Ctrl, Alt or the OS key (Shift is
+/// allowed), so Ctrl+S or Alt+E never toggle a tool. Ctrl+O opens a file.
+fn shortcut(key: &str, modifiers: ModifiersState) -> Option<Shortcut> {
+    let command = modifiers.control_key() || modifiers.super_key();
+    if command || modifiers.alt_key() {
+        return (command && key.eq_ignore_ascii_case("o")).then_some(Shortcut::Open);
+    }
+    Some(match key.to_ascii_lowercase().as_str() {
+        "m" => Shortcut::Measure,
+        "s" => Shortcut::Section,
+        "x" => Shortcut::Explode,
+        "e" => Shortcut::Edges,
+        "b" => Shortcut::Background,
+        "i" => Shortcut::Details,
+        "f" => Shortcut::Frame,
+        "r" => Shortcut::Fit,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn letter_shortcuts_ignore_command_and_alt_chords() {
+        let none = ModifiersState::empty();
+        assert_eq!(shortcut("s", none), Some(Shortcut::Section));
+        assert_eq!(shortcut("S", ModifiersState::SHIFT), Some(Shortcut::Section));
+        for chord in [ModifiersState::CONTROL, ModifiersState::SUPER, ModifiersState::ALT] {
+            for key in ["s", "m", "e", "b", "f", "i", "r", "x"] {
+                assert_eq!(shortcut(key, chord), None, "{key} with {chord:?}");
+            }
+        }
+        assert_eq!(shortcut("o", none), None);
+        assert_eq!(shortcut("o", ModifiersState::CONTROL), Some(Shortcut::Open));
+        assert_eq!(shortcut("O", ModifiersState::SUPER | ModifiersState::SHIFT), Some(Shortcut::Open));
+        assert_eq!(shortcut("o", ModifiersState::ALT), None);
+    }
+    #[test]
+    fn hover_search_over_empty_canvas_needs_no_frame() {
+        let mut interaction = Interaction::default();
+        let mut tools = ui::Tools::default();
+        assert!(!interaction.hover_found(None, &mut tools));
+        assert!(interaction.hover_queue.is_none());
+    }
     #[test]
     fn section_face_pick_never_uses_measurement_edge_snapping() {
         let mut tools = ui::Tools::default();
@@ -86,6 +149,12 @@ use self::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[cfg(windows)]
+use embedded::EmbeddedPreview as Preview;
+/// The embedded Explorer preview exists only on Windows.
+#[cfg(not(windows))]
+type Preview = std::convert::Infallible;
 
 /// Opt-in frame trace for diagnosing presentation: `VTX_FRAME_TRACE=1`.
 /// One line per presented frame or notable loop event, with milliseconds
@@ -193,6 +262,105 @@ fn spawn_import<T: Send + 'static>(
         })
 }
 
+/// What a GPU surface pick in flight is for.
+enum PickKind {
+    /// Whether a hover edge candidate is visible, not hidden behind a surface.
+    Hover(edges::Candidate),
+    /// A canvas click, with the edge it may select.
+    Click(ui::PickContext, Option<edges::Candidate>),
+}
+
+/// Pointer interaction with the canvas: the hover edge search, surface
+/// picks, and the edge analysis and screen cache they rely on.
+#[derive(Default)]
+struct Interaction {
+    /// Where the left button went down, until it is released.
+    press: Option<PhysicalPosition<f64>>,
+    /// A click to pick at the next frame, and whether it adds to the selection.
+    click: Option<([u32; 2], bool)>,
+    pick: Option<(picking::Pending, PickKind)>,
+    hover_due: Option<Instant>,
+    hover_at: Option<[u32; 2]>,
+    hover_queue: Option<edges::Candidate>,
+    /// Recheck the hover after the next frame, once egui knows the pointer.
+    hover_recheck: bool,
+    screen_edges: Option<edges::ScreenEdges>,
+    feature_job: Option<features::Job>,
+}
+
+impl Interaction {
+    /// Stop the hover search; with `tools`, also drop the shown highlight.
+    fn cancel_hover(&mut self, tools: Option<&mut ui::Tools>) {
+        self.hover_due = None;
+        self.hover_at = None;
+        self.hover_queue = None;
+        if let Some(tools) = tools {
+            tools.hovered = None;
+        }
+    }
+
+    fn cancel_pick(&mut self) {
+        self.pick = None;
+        self.click = None;
+    }
+
+    fn hover_pick(&self) -> bool {
+        matches!(self.pick, Some((_, PickKind::Hover(_))))
+    }
+
+    /// The view or the visible geometry changed: drop picks and analysis
+    /// made for the old one.
+    fn invalidate_view(&mut self) {
+        self.cancel_pick();
+        self.hover_queue = None;
+        self.screen_edges = None;
+        self.feature_job = None;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Queue a hover search result for its visibility pick. Returns whether
+    /// a frame is needed: to begin that pick, or to drop a highlight. A
+    /// pointer moving over empty canvas presents no extra frame.
+    fn hover_found(&mut self, found: Option<edges::Candidate>, tools: &mut ui::Tools) -> bool {
+        let redraw = found.is_some() || tools.hovered.is_some();
+        if found.is_none() {
+            tools.hovered = None;
+        }
+        self.hover_queue = found;
+        redraw
+    }
+
+    /// The edge nearest `at` within `radius`, rebuilding the screen-space
+    /// edge cache when the view changed.
+    fn nearest(
+        &mut self,
+        index: &features::Index,
+        camera: &Camera,
+        scene: &Scene,
+        size: [u32; 2],
+        at: [u32; 2],
+        radius: f64,
+        circular: bool,
+    ) -> Option<edges::Candidate> {
+        let cache = match self.screen_edges.take() {
+            Some(cache) if cache.matches(camera, size) => cache,
+            _ => {
+                let built = edges::ScreenEdges::new(index, camera, scene, size);
+                trace(format_args!(
+                    "screen edges {} features {:.2} ms",
+                    index.features.len(),
+                    built.build_ms
+                ));
+                built
+            }
+        };
+        self.screen_edges.insert(cache).nearest(index, at, radius, circular, scene, camera)
+    }
+}
+
 struct Viewer {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -212,25 +380,11 @@ struct Viewer {
     /// A hot-reloaded window that was maximized, maximized once revealed.
     maximize_on_reveal: bool,
     ui: Option<ui::Ui>,
-    ui_enabled: bool,
     ui_repaint: Option<Instant>,
     name: String,
-    model_identity: Option<(PathBuf, Option<file_review::Stamp>)>,
     scene_dirty: bool,
     picker: Option<picking::Picker>,
-    pending_pick: Option<picking::Pending>,
-    pick_context: Option<ui::PickContext>,
-    feature_job: Option<features::Job>,
-    screen_edges: Option<edges::ScreenEdges>,
-    hover_due: Option<Instant>,
-    hover_recheck: bool,
-    hover_at: Option<[u32; 2]>,
-    hover_queue: Option<edges::Candidate>,
-    pending_hover: Option<edges::Candidate>,
-    click_candidate: Option<edges::Candidate>,
-    pick_additive: bool,
-    pick_at: Option<[u32; 2]>,
-    measure_click: Option<PhysicalPosition<f64>>,
+    interaction: Interaction,
     #[cfg(windows)]
     embedded: Option<embedded::EmbeddedPreview>,
     #[cfg(windows)]
@@ -242,8 +396,7 @@ struct Viewer {
 impl Viewer {
     fn new(
         event_loop: &ActiveEventLoop,
-        preview_parent: Option<usize>,
-        cache: Option<PathBuf>,
+        embedded: Option<Preview>,
         opening: Option<String>,
         hot: Option<&hot::Hot>,
     ) -> Result<Self> {
@@ -259,7 +412,7 @@ impl Viewer {
             .with_title(title)
             .with_window_icon(Some(icon))
             .with_inner_size(LogicalSize::new(1100, 760))
-            .with_visible(preview_parent.is_some());
+            .with_visible(embedded.is_some());
         // A hot-reloaded window takes the place of the one it replaces.
         let rect = hot.and_then(|hot| hot.window);
         let attributes = match rect {
@@ -276,17 +429,11 @@ impl Viewer {
             (None, _) => Duration::ZERO,
         };
         #[cfg(windows)]
-        let embedded = preview_parent
-            .map(|parent| embedded::EmbeddedPreview::new(parent, cache))
-            .transpose()?;
-        #[cfg(windows)]
         let attributes = if let Some(preview) = &embedded {
             preview.attributes(attributes)?
         } else {
             attributes
         };
-        #[cfg(not(windows))]
-        let _ = (preview_parent, cache);
         let window = Arc::new(event_loop.create_window(attributes)?);
         trace(format_args!("window created {:?}", window.inner_size()));
         let size = window.inner_size();
@@ -318,8 +465,7 @@ impl Viewer {
         let depth = renderer.depth(config.width, config.height);
         // Build the interface before the first frame. Creating it lazily
         // showed a bare window, then the model, then the toolbar a frame later.
-        let ui_enabled = preview_parent.is_none();
-        let ui = ui_enabled.then(|| {
+        let ui = embedded.is_none().then(|| {
             let mut ui = ui::Ui::new(&window, &renderer.uploader.device, config.format);
             if let Some(name) = opening {
                 ui.activity = ui::Activity::opening(name);
@@ -327,7 +473,7 @@ impl Viewer {
             ui
         });
         // Measured from GPU readiness: the model import runs in parallel.
-        let reveal = (preview_parent.is_none()).then(|| Instant::now() + grace);
+        let reveal = embedded.is_none().then(|| Instant::now() + grace);
         window.request_redraw();
         Ok(Self {
             window,
@@ -346,25 +492,11 @@ impl Viewer {
             reveal,
             maximize_on_reveal: rect.is_some_and(|rect| rect.maximized),
             ui,
-            ui_enabled,
             ui_repaint: None,
             name: "Open a model".into(),
-            model_identity: None,
             scene_dirty: true,
             picker: None,
-            pending_pick: None,
-            pick_context: None,
-            feature_job: None,
-            screen_edges: None,
-            hover_due: None,
-            hover_recheck: false,
-            hover_at: None,
-            hover_queue: None,
-            pending_hover: None,
-            click_candidate: None,
-            pick_additive: false,
-            pick_at: None,
-            measure_click: None,
+            interaction: Interaction::default(),
             #[cfg(windows)]
             embedded,
             #[cfg(windows)]
@@ -387,8 +519,10 @@ impl Viewer {
     }
     /// Keep the hover highlight exactly while the pointer is on its edge.
     /// A highlight left behind a moving pointer, or dropped and restored
-    /// around a camera step, reads as a flash.
+    /// around a camera step, reads as a flash. Run at the start of each
+    /// frame: every pointer move and camera change is followed by one.
     fn revalidate_hover(&mut self) {
+        let size = self.size();
         let (Some(ui), Some(scene)) = (self.ui.as_mut(), self.scene.as_ref()) else {
             return;
         };
@@ -398,14 +532,12 @@ impl Viewer {
         // Slightly wider than the pick radius, so the highlight does not
         // toggle while the pointer sits on the boundary.
         let reach = HOVER_KEEP_RADIUS * self.window.scale_factor();
-        let size = [self.config.width, self.config.height];
         let camera = &self.camera;
         let keep = self.cursor.is_some_and(|p| {
             edges::screen_distance(feature, camera, scene, size, [p.x, p.y]) <= reach
         });
         if !keep {
             ui.tools.hovered = None;
-            self.window.request_redraw();
         }
     }
 
@@ -415,33 +547,62 @@ impl Viewer {
             return;
         }
         if let Some(p) = self.cursor {
+            let at = self.pixel(p);
             let ui = self.ui.as_mut().unwrap();
-            if ui.tools.markup.placing || (ui.tools.section && ui.tools.section_pick) {
-                self.hover_due = None;
-                self.hover_queue = None;
+            if placing_point(&ui.tools) {
+                self.interaction.cancel_hover(None);
                 return;
             }
             if ui.ctx.is_pointer_over_area() {
-                self.hover_due = None;
-                self.hover_at = None;
-                ui.tools.hovered = None;
+                self.interaction.cancel_hover(Some(&mut ui.tools));
                 return;
             }
-            if ui.tools.measure && !matches!(ui.tools.mode, ui::Mode::Edge | ui::Mode::Diameter) {
+            if !hover_allowed(&ui.tools) {
                 return;
             }
             ui.tools.edge_discovery = true;
-            self.hover_at = Some([
-                p.x.clamp(0., self.config.width.saturating_sub(1) as f64) as u32,
-                p.y.clamp(0., self.config.height.saturating_sub(1) as f64) as u32,
-            ]);
+            self.interaction.hover_at = Some(at);
             let due = Instant::now() + delay;
             if restart {
-                self.hover_due = Some(due);
+                self.interaction.hover_due = Some(due);
             } else {
-                self.hover_due.get_or_insert(due);
+                self.interaction.hover_due.get_or_insert(due);
             }
         }
+    }
+
+    fn aspect(&self) -> f32 {
+        self.config.width as f32 / self.config.height as f32
+    }
+
+    /// Frame the whole model in view.
+    fn frame_scene(&mut self) {
+        let aspect = self.aspect();
+        if let Some(scene) = &self.scene {
+            self.camera.frame(scene, aspect);
+            self.scene_dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
+    fn size(&self) -> [u32; 2] {
+        [self.config.width, self.config.height]
+    }
+
+    /// The surface pixel under a pointer position, clamped to the surface.
+    fn pixel(&self, p: PhysicalPosition<f64>) -> [u32; 2] {
+        [
+            p.x.clamp(0., self.config.width.saturating_sub(1) as f64) as u32,
+            p.y.clamp(0., self.config.height.saturating_sub(1) as f64) as u32,
+        ]
+    }
+
+    fn begin_pick(&mut self, at: [u32; 2]) -> Option<picking::Pending> {
+        let size = self.size();
+        let scene = self.scene.as_ref()?;
+        let renderer = &self.renderer;
+        let picker = self.picker.get_or_insert_with(|| picking::Picker::new(renderer));
+        Some(picker.begin(renderer, scene, size, at))
     }
 
     fn redraw(&mut self) -> std::result::Result<(), wgpu::SurfaceError> {
@@ -458,40 +619,23 @@ impl Viewer {
         let legacy_explode = self.camera.legacy_explode;
         let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
         let placing = self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick));
-        let ui_frame = if let Some(ui) = &mut self.ui {
-            Some(ui.begin(
-                Some(&self.window),
-                self.scene.as_ref(),
-                &mut self.camera,
-                [self.config.width, self.config.height],
-                &self.name,
-            ))
-        } else {
-            None
+        let (aspect, surface_size) = (self.aspect(), self.size());
+        let ui_frame = match &mut self.ui {
+            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, surface_size, &self.name)),
+            None => None,
         };
         if self.scene.as_ref().is_some_and(|scene| scene.parts_review.visibility_revision() != visibility) {
             self.parts_visibility_changed();
         }
         if explode != self.camera.explode || legacy_explode != self.camera.legacy_explode {
-            self.feature_job = None;
-            self.screen_edges = None;
-            self.hover_queue = None;
-            self.pending_hover = None;
-            self.pending_pick = None;
-            self.pick_at = None;
-            self.pick_context = None;
+            self.interaction.invalidate_view();
             if let Some(ui) = &mut self.ui {
                 ui.tools.indexing = false;
             }
         }
         if placing != self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick)) {
-            self.pending_pick = None;
-            self.pending_hover = None;
-            self.pick_at = None;
-            self.pick_context = None;
-            self.hover_due = None;
-            self.hover_at = None;
-            self.hover_queue = None;
+            self.interaction.cancel_pick();
+            self.interaction.cancel_hover(None);
         }
         if ui_frame.as_ref().is_some_and(|frame| frame.changed) {
             self.scene_dirty = true;
@@ -508,8 +652,8 @@ impl Viewer {
                 &self.depth,
                 self.scene.as_ref(),
                 &self.camera,
-                self.config.width as f32 / self.config.height as f32,
-                [self.config.width, self.config.height],
+                aspect,
+                surface_size,
             );
             self.scene_dirty = false;
         }
@@ -519,7 +663,7 @@ impl Viewer {
                 &self.renderer.uploader.queue,
                 &mut encoder,
                 &view,
-                [self.config.width, self.config.height],
+                surface_size,
                 ui_frame,
             );
         }
@@ -547,72 +691,35 @@ impl Viewer {
         }
         // egui's hit regions reflect the current pointer only after this
         // frame. Recheck a move once, without scheduling an idle hover loop.
-        if std::mem::take(&mut self.hover_recheck) {
+        if std::mem::take(&mut self.interaction.hover_recheck) {
             self.queue_hover(std::time::Duration::ZERO, false);
         }
-        if let (Some(at), Some(scene)) = (self.pick_at.take(), &self.scene) {
-            trace(format_args!("begin canvas pick {at:?} section={:?}", self.ui.as_ref().map(|ui| (ui.tools.section_pick, ui.tools.serial))));
-            self.pick_context = Some(ui::PickContext {
+        if let Some((at, additive)) = self.interaction.click.take().filter(|_| self.scene.is_some()) {
+            let context = ui::PickContext {
                 camera: self.camera.clone(),
-                size: [self.config.width, self.config.height],
+                size: self.size(),
                 at,
                 serial: self.ui.as_ref().map_or(0, |ui| ui.tools.serial),
-                additive: self.pick_additive,
-            });
-            self.click_candidate = None;
-            if let Some(index) = self
-                .ui
-                .as_ref()
-                .and_then(|ui| ui.tools.index.as_ref())
-                .filter(|_| {
-                    self.ui
-                        .as_ref()
-                        .is_some_and(|ui| edge_pick_enabled(&ui.tools))
-                })
-            {
-                let size = [self.config.width, self.config.height];
-                if self
-                    .screen_edges
-                    .as_ref()
-                    .is_none_or(|cache| !cache.matches(&self.camera, size))
-                {
-                    self.screen_edges =
-                        Some(edges::ScreenEdges::new(index, &self.camera, scene, size));
+                additive,
+            };
+            let radius = 10. * self.window.scale_factor();
+            let (interaction, camera) = (&mut self.interaction, &self.camera);
+            let candidate = match (&self.ui, &self.scene) {
+                (Some(ui), Some(scene)) if edge_pick_enabled(&ui.tools) => {
+                    ui.tools.index.as_ref().and_then(|index| {
+                        interaction.nearest(index, camera, scene, context.size, at, radius, false)
+                    })
                 }
-                self.click_candidate = self.screen_edges.as_ref().unwrap().nearest(
-                    index,
-                    at,
-                    10. * self.window.scale_factor(),
-                    false,
-                    scene,
-                    &self.camera,
-                );
-            }
-            if self.picker.is_none() {
-                self.picker = Some(picking::Picker::new(&self.renderer));
-            }
-            self.pending_pick = Some(self.picker.as_ref().unwrap().begin(
-                &self.renderer,
-                scene,
-                [self.config.width, self.config.height],
-                self.click_candidate.as_ref().map_or(at, |c| c.at),
-            ));
-            self.pending_hover = None;
-        } else if self.pending_pick.is_none() {
-            if let (Some(candidate), Some(scene)) = (self.hover_queue.take(), &self.scene) {
-                let size = [self.config.width, self.config.height];
+                _ => None,
+            };
+            let pending = self.begin_pick(candidate.as_ref().map_or(at, |c| c.at));
+            self.interaction.pick = pending.map(|pending| (pending, PickKind::Click(context, candidate)));
+        } else if self.interaction.pick.is_none() {
+            let size = self.size();
+            if let Some(candidate) = self.interaction.hover_queue.take() {
                 if candidate.view == edges::key(&self.camera, size) {
-                    if self.picker.is_none() {
-                        self.picker = Some(picking::Picker::new(&self.renderer));
-                    }
-                    self.pending_pick = Some(self.picker.as_ref().unwrap().begin(
-                        &self.renderer,
-                        scene,
-                        size,
-                        candidate.at,
-                    ));
-                    self.pending_hover = Some(candidate);
-                    self.pick_context = None;
+                    let pending = self.begin_pick(candidate.at);
+                    self.interaction.pick = pending.map(|pending| (pending, PickKind::Hover(candidate)));
                 }
             }
         }
@@ -621,12 +728,7 @@ impl Viewer {
             embedded::EmbeddedPreview::presented_zoom(&self.window, self.camera.zoom);
         }
         if let Some(started) = self.first_frame.take() {
-            if std::env::var_os("STEPFLASH_PROFILE").is_some() {
-                eprintln!(
-                    "vtx_first_present_ms={:.3}",
-                    started.elapsed().as_secs_f64() * 1000.0
-                );
-            }
+            trace(format_args!("first present {:.3} ms after open", started.elapsed().as_secs_f64() * 1000.));
             #[cfg(windows)]
             if let Some(preview) = &self.embedded {
                 self.preview_child = preview
@@ -709,14 +811,8 @@ impl Viewer {
     }
 
     fn parts_visibility_changed(&mut self) {
-        self.feature_job = None;
-        self.screen_edges = None;
-        self.hover_due = None;
-        self.hover_queue = None;
-        self.pending_hover = None;
-        self.pending_pick = None;
-        self.pick_at = None;
-        self.pick_context = None;
+        self.interaction.invalidate_view();
+        self.interaction.hover_due = None;
         if let Some(ui) = &mut self.ui {
             ui.tools.clear();
             ui.tools.index = None;
@@ -725,6 +821,200 @@ impl Viewer {
         }
         self.scene_dirty = true;
         self.window.request_redraw();
+    }
+
+    /// Start, finish or cancel the edge analysis the tools need.
+    fn poll_features(&mut self) {
+        let (Some(ui), Some(scene)) = (&mut self.ui, &self.scene) else {
+            return;
+        };
+        let interaction = &mut self.interaction;
+        if !ui.tools.needs_features() && interaction.feature_job.is_some() {
+            interaction.feature_job = None;
+            ui.tools.indexing = false;
+        }
+        if !canvas_pick_enabled(&ui.tools)
+            && (interaction.feature_job.is_some() || interaction.pick.is_some() || ui.tools.pending)
+        {
+            interaction.feature_job = None;
+            interaction.cancel_pick();
+            ui.tools.indexing = false;
+            ui.tools.cancel_pending();
+        }
+        if ui.tools.needs_features()
+            && !ui.tools.dragging_explode
+            && ui.tools.index.is_none()
+            && !ui.tools.index_failed
+            && interaction.feature_job.is_none()
+        {
+            let uploader = &self.renderer.uploader;
+            match features::Job::start(scene, &uploader.device, &uploader.queue) {
+                Ok(job) => {
+                    interaction.feature_job = Some(job);
+                    ui.tools.indexing = true;
+                }
+                Err(error) => {
+                    ui.tools.index_failed = true;
+                    ui.tools.message = error;
+                }
+            }
+            self.window.request_redraw();
+        }
+        if let Some(result) = interaction.feature_job.as_ref().and_then(features::Job::poll) {
+            interaction.feature_job = None;
+            match result {
+                Ok(index) => {
+                    ui.tools.set_index(index, scene);
+                    if interaction.hover_at.is_some() {
+                        interaction.hover_due = Some(Instant::now());
+                    }
+                }
+                Err(error) => {
+                    ui.tools.indexing = false;
+                    ui.tools.index_failed = true;
+                    ui.tools.cancel_pending();
+                    ui.tools.message = format!("Could not analyze these edges: {error}");
+                }
+            }
+            self.window.request_redraw();
+        }
+    }
+
+    /// Apply a finished surface pick: a hover candidate's visibility, or a
+    /// canvas click for the active tool.
+    fn poll_pick(&mut self) {
+        let Some((pending, _)) = &self.interaction.pick else {
+            return;
+        };
+        let point = match pending.poll(&self.renderer.uploader.device) {
+            Ok(None) => return,
+            Ok(Some(point)) => point,
+            Err(error) => {
+                self.interaction.pick = None;
+                if let Some(ui) = &mut self.ui {
+                    ui.tools.pending = false;
+                    ui.tools.message = format!("Could not read this surface: {error}");
+                }
+                self.window.request_redraw();
+                return;
+            }
+        };
+        let kind = self.interaction.pick.take().map(|(_, kind)| kind);
+        let size = self.size();
+        if let (Some(kind), Some(ui), Some(scene)) = (kind, &mut self.ui, &self.scene) {
+            match kind {
+                PickKind::Hover(candidate) => {
+                    let current = self.cursor.is_some_and(|p| {
+                        (p.x - candidate.pointer[0] as f64).abs() < 4.
+                            && (p.y - candidate.pointer[1] as f64).abs() < 4.
+                    });
+                    if current
+                        && hover_allowed(&ui.tools)
+                        && candidate.view == edges::key(&self.camera, size)
+                        && self.dragging.is_none()
+                        && !ui.ctx.is_pointer_over_area()
+                    {
+                        let visible = edges::visible(&candidate, point, &self.camera, scene);
+                        let hovered = ui.tools.index.as_ref().and_then(|index| {
+                            visible.then(|| index.features[candidate.id].clone())
+                        });
+                        if ui.tools.hovered != hovered {
+                            ui.tools.hovered = hovered;
+                            self.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                PickKind::Click(context, candidate) => {
+                    if ui.tools.section && ui.tools.section_pick {
+                        let uploader = &self.renderer.uploader;
+                        ui.tools.section_picked(point, &context, scene, &uploader.device, &uploader.queue);
+                    } else if ui.tools.markup.placing {
+                        if ui.tools.serial == context.serial {
+                            ui.tools.markup.picked(point, &context.camera, scene);
+                        }
+                        ui.tools.pending = false;
+                    } else if ui.tools.mode == ui::Mode::Edge
+                        && ui.tools.index.is_some()
+                        && ui.tools.serial == context.serial
+                    {
+                        let selected = candidate
+                            .filter(|c| edges::visible(c, point, &context.camera, scene))
+                            .and_then(|c| {
+                                ui.tools.index.as_ref().map(|index| index.features[c.id].clone())
+                            });
+                        ui.tools.select_edge(selected, context.additive);
+                        ui.tools.pending = false;
+                        ui.tools.message.clear();
+                    } else {
+                        ui.tools.picked_at(point, &context, scene);
+                    }
+                }
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    /// Once the pointer has settled, look for the edge under it.
+    fn search_hover(&mut self) {
+        if !self.interaction.hover_due.is_some_and(|due| due <= Instant::now())
+            || self.interaction.pick.is_some()
+        {
+            return;
+        }
+        let radius = 10. * self.window.scale_factor();
+        let size = self.size();
+        let (Some(at), Some(scene), Some(ui)) = (self.interaction.hover_at, &self.scene, &mut self.ui) else {
+            return;
+        };
+        if placing_point(&ui.tools) {
+            return;
+        }
+        if let Some(index) = &ui.tools.index {
+            self.interaction.hover_due = None;
+            let circular = ui.tools.measure && ui.tools.mode == ui::Mode::Diameter;
+            let found = self.interaction.nearest(index, &self.camera, scene, size, at, radius, circular);
+            if self.interaction.hover_found(found, &mut ui.tools) {
+                self.window.request_redraw();
+            }
+        } else if ui.tools.index_failed {
+            self.interaction.hover_due = None;
+        }
+    }
+
+    /// Write the first frame's snapshot to the Explorer preview cache once
+    /// its readback completes.
+    #[cfg(windows)]
+    fn save_snapshot(&mut self) {
+        let (Some(preview), Some(snapshot)) = (&self.embedded, &self.snapshot) else {
+            return;
+        };
+        match snapshot.pixels(&self.renderer.uploader.device) {
+            Ok(Some(mut pixels)) => {
+                let snapshot = self.snapshot.take().unwrap();
+                let parent = preview.parent;
+                let child = self.preview_child.unwrap_or(0);
+                let _ = thread::Builder::new()
+                    .name("vtx preview cache".into())
+                    .spawn(move || {
+                        if snapshot.bgra {
+                            for p in pixels.chunks_exact_mut(4) {
+                                p.swap(0, 2);
+                            }
+                        }
+                        if image::save_buffer(&snapshot.path, &pixels, 1920, 1440, image::ColorType::Rgba8)
+                            .is_ok()
+                        {
+                            embedded::EmbeddedPreview::cached(parent, child);
+                        }
+                    });
+            }
+            Err(error) => {
+                eprintln!("VTX: snapshot readback failed: {error}");
+                self.snapshot = None;
+            }
+            Ok(None) => (),
+        }
     }
 
     fn confirm_discard_markup(&self) -> bool {
@@ -795,8 +1085,7 @@ struct App {
     startup: Option<PathBuf>,
     loading: bool,
     fatal: Option<Box<dyn Error>>,
-    preview_parent: Option<usize>,
-    preview_cache: Option<PathBuf>,
+    preview: Option<Preview>,
     updater: updates::Controller,
     current_file: Option<PathBuf>,
     current_stamp: Option<file_review::Stamp>,
@@ -861,6 +1150,28 @@ impl App {
         match self.start_load(path, uploader) {
             Ok(()) => self.reload_in_progress = Some(automatic),
             Err(error) => self.viewer.as_mut().unwrap().open_failed(&name, &error.to_string()),
+        }
+    }
+
+    fn show_update_state(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            if let Some(ui) = &mut viewer.ui {
+                ui.update_state = self.updater.state.clone();
+            }
+            viewer.window.request_redraw();
+        }
+    }
+
+    fn choose_and_open(&mut self) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let path = rfd::FileDialog::new()
+            .add_filter("Models and drawings", model::FORMATS)
+            .set_parent(&*viewer.window)
+            .pick_file();
+        if let Some(path) = path {
+            self.open(path);
         }
     }
 
@@ -942,8 +1253,7 @@ impl ApplicationHandler<Event> for App {
                 .map(|(name, _)| name.clone());
             let mut viewer = match Viewer::new(
                 event_loop,
-                self.preview_parent,
-                self.preview_cache.clone(),
+                self.preview.clone(),
                 opening,
                 self.hot.as_ref(),
             ) {
@@ -968,6 +1278,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        if let Some(hot) = &mut self.hot {
+            hot.changed();
+        }
         let loaded = match event {
             Event::Loaded(loaded) => {
                 trace(format_args!("loaded {}", loaded.name));
@@ -996,12 +1309,7 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Update(notice) => {
                 self.updater.receive(notice);
-                if let Some(viewer) = &mut self.viewer {
-                    if let Some(ui) = &mut viewer.ui {
-                        ui.update_state = self.updater.state.clone();
-                    }
-                    viewer.window.request_redraw();
-                }
+                self.show_update_state();
                 return;
             }
         };
@@ -1019,30 +1327,7 @@ impl ApplicationHandler<Event> for App {
         match loaded.result {
             Ok(scene) => {
                 viewer.set_activity(ui::Activity::Idle);
-                let mut title = format!("VTX  ·  {}", loaded.name);
-                if scene.triangles > 0 {
-                    title.push_str(&format!("  ·  {} triangles", scene.triangles));
-                }
-                if scene.points > 0 {
-                    title.push_str(&format!("  ·  {} points", scene.points));
-                }
-                if scene.lines > 0 {
-                    title.push_str(&format!("  ·  {} segments", scene.lines));
-                }
-                if let Some(notice) = scene.notice {
-                    title.push_str("  ·  ");
-                    title.push_str(notice);
-                }
-                if scene.issues > 0 {
-                    title.push_str(&format!("  ·  {} import warnings", scene.issues));
-                }
-                if !scene.diagnostics.is_empty() {
-                    title.push_str("  ·  I: details");
-                }
-                if viewer.ui_enabled {
-                    title = format!("VTX  ·  {}", loaded.name);
-                }
-                viewer.window.set_title(&title);
+                viewer.window.set_title(&format!("VTX  ·  {}", loaded.name));
                 viewer.name = loaded.name.clone();
                 let old_scene = viewer.scene.as_ref().filter(|_| reload.is_some());
                 let restore_camera = old_scene.is_some_and(|old| old.plan_view == scene.plan_view);
@@ -1058,24 +1343,12 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.current_file = Some(loaded.path.clone());
                 self.current_stamp = loaded.model_stamp;
-                if viewer.ui_enabled {
-                    viewer.model_identity = Some((loaded.path, loaded.model_stamp));
-                }
                 viewer.camera.clip = [0.; 4];
                 if !restore_camera || scene.explosion.is_none() {
                     viewer.camera.explode = 0.;
                     viewer.camera.legacy_explode = false;
                 }
-                viewer.pending_pick = None;
-                viewer.pick_context = None;
-                viewer.feature_job = None;
-                viewer.screen_edges = None;
-                viewer.hover_due = None;
-                viewer.hover_at = None;
-                viewer.hover_queue = None;
-                viewer.pending_hover = None;
-                viewer.click_candidate = None;
-                viewer.pick_at = None;
+                viewer.interaction.reset();
                 if let Some(ui) = &mut viewer.ui {
                     let parts_open = ui.tools.parts_open;
                     let markup = same_revision.then(|| std::mem::take(&mut ui.tools.markup));
@@ -1090,8 +1363,8 @@ impl ApplicationHandler<Event> for App {
                     if let Some(markup) = markup {
                         ui.tools.markup = markup;
                         ui.tools.markup.placing = false;
-                    } else if let Some((path, stamp)) = &viewer.model_identity {
-                        ui.tools.markup.set_model(path.clone(), *stamp);
+                    } else {
+                        ui.tools.markup.set_model(loaded.path, loaded.model_stamp);
                     }
                 }
                 if let Some(old) = old_scene.filter(|_| restore_camera) {
@@ -1101,10 +1374,7 @@ impl ApplicationHandler<Event> for App {
                         viewer.camera.pan[axis] += old.center[axis] - scene.center[axis];
                     }
                 } else {
-                    viewer.camera.fit(
-                        &scene,
-                        viewer.config.width as f32 / viewer.config.height as f32,
-                    );
+                    viewer.camera.fit(&scene, viewer.aspect());
                 }
                 viewer.scene = Some(scene);
                 viewer.first_frame = Some(loaded.started);
@@ -1129,7 +1399,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Err(error) => {
-                if self.preview_parent.is_some() {
+                if self.preview.is_some() {
                     self.fatal = Some(Box::new(error));
                     event_loop.exit();
                 } else {
@@ -1155,7 +1425,7 @@ impl ApplicationHandler<Event> for App {
             self.reload(true);
         }
         let first_view = self.viewer.as_ref().is_some_and(|v| {
-            v.ui_enabled && v.ui.is_some() && v.reveal.is_none() && v.first_frame.is_none()
+            v.ui.is_some() && v.reveal.is_none() && v.first_frame.is_none()
         }) && !self.loading;
         let manual = self
             .viewer
@@ -1167,12 +1437,7 @@ impl ApplicationHandler<Event> for App {
             self.updater.check(manual, move |notice| {
                 let _ = proxy.send_event(Event::Update(notice));
             });
-            if let Some(viewer) = &mut self.viewer {
-                if let Some(ui) = &mut viewer.ui {
-                    ui.update_state = self.updater.state.clone();
-                }
-                viewer.window.request_redraw();
-            }
+            self.show_update_state();
         }
         let restart = self
             .viewer
@@ -1195,295 +1460,61 @@ impl ApplicationHandler<Event> for App {
                 }
                 Err(error) => {
                     self.updater.state.message = error;
-                    if let Some(viewer) = &mut self.viewer {
-                        if let Some(ui) = &mut viewer.ui {
-                            ui.update_state = self.updater.state.clone();
-                        }
-                        viewer.window.request_redraw();
-                    }
+                    self.show_update_state();
                 }
             }
         }
+        let mut deadline = None;
         if let Some(viewer) = &mut self.viewer {
-            if viewer.ui_enabled {
-                if let (Some(ui), Some(scene)) = (&mut viewer.ui, &viewer.scene) {
-                    if !ui.tools.needs_features() && viewer.feature_job.is_some() {
-                        viewer.feature_job = None;
-                        ui.tools.indexing = false;
-                    }
-                    if !canvas_pick_enabled(&ui.tools)
-                        && (viewer.feature_job.is_some()
-                            || viewer.pending_pick.is_some()
-                            || ui.tools.pending)
-                    {
-                        viewer.feature_job = None;
-                        viewer.pending_pick = None;
-                        viewer.pick_context = None;
-                        ui.tools.indexing = false;
-                        ui.tools.cancel_pending();
-                    }
-                    if ui.tools.needs_features()
-                        && !ui.tools.dragging_explode
-                        && ui.tools.index.is_none()
-                        && !ui.tools.index_failed
-                        && viewer.feature_job.is_none()
-                    {
-                        match features::Job::start(
-                            scene,
-                            &viewer.renderer.uploader.device,
-                            &viewer.renderer.uploader.queue,
-                        ) {
-                            Ok(job) => {
-                                viewer.feature_job = Some(job);
-                                ui.tools.indexing = true;
-                            }
-                            Err(error) => {
-                                ui.tools.index_failed = true;
-                                ui.tools.message = error;
-                            }
-                        }
-                        viewer.window.request_redraw();
-                    }
-                    if let Some(result) = viewer.feature_job.as_ref().and_then(features::Job::poll)
-                    {
-                        viewer.feature_job = None;
-                        match result {
-                            Ok(index) => {
-                                ui.tools.set_index(index, scene);
-                                if viewer.hover_at.is_some() {
-                                    viewer.hover_due = Some(Instant::now());
-                                }
-                            }
-                            Err(error) => {
-                                ui.tools.indexing = false;
-                                ui.tools.index_failed = true;
-                                ui.tools.cancel_pending();
-                                ui.tools.message =
-                                    format!("Could not analyze these edges: {error}");
-                            }
-                        }
-                        viewer.window.request_redraw();
-                    }
+            if viewer.ui.is_some() {
+                viewer.poll_features();
+                viewer.poll_pick();
+                if viewer.ui.as_ref().is_some_and(|ui| !hover_allowed(&ui.tools)) {
+                    viewer.interaction.cancel_hover(None);
                 }
-                if let Some(pending) = &viewer.pending_pick {
-                    match pending.poll(&viewer.renderer.uploader.device) {
-                        Ok(Some(point)) => {
-                            viewer.pending_pick = None;
-                            if let Some(candidate) = viewer.pending_hover.take() {
-                                if let (Some(ui), Some(scene)) = (&mut viewer.ui, &viewer.scene) {
-                                    let current = viewer.cursor.is_some_and(|p| {
-                                        (p.x - candidate.pointer[0] as f64).abs() < 4.
-                                            && (p.y - candidate.pointer[1] as f64).abs() < 4.
-                                    });
-                                    if current
-                                        && (!ui.tools.measure
-                                            || matches!(
-                                                ui.tools.mode,
-                                                ui::Mode::Edge | ui::Mode::Diameter
-                                            ))
-                                        && candidate.view
-                                            == edges::key(
-                                                &viewer.camera,
-                                                [viewer.config.width, viewer.config.height],
-                                            )
-                                        && viewer.dragging.is_none()
-                                        && !ui.ctx.is_pointer_over_area()
-                                    {
-                                        let visible = edges::visible(
-                                            &candidate,
-                                            point,
-                                            &viewer.camera,
-                                            scene,
-                                        );
-                                        ui.tools.hovered =
-                                            ui.tools.index.as_ref().and_then(|index| {
-                                                visible
-                                                    .then(|| index.features[candidate.id].clone())
-                                            });
-                                    }
-                                }
-                            } else if let (Some(ui), Some(scene), Some(context)) =
-                                (&mut viewer.ui, &viewer.scene, viewer.pick_context.take())
-                            {
-                                trace(format_args!("canvas pick result {point:?} section={} serial={}/{}", ui.tools.section_pick, context.serial, ui.tools.serial));
-                                if ui.tools.section && ui.tools.section_pick {
-                                    ui.tools.section_picked(point, &context, scene,
-                                        &viewer.renderer.uploader.device, &viewer.renderer.uploader.queue);
-                                } else if ui.tools.markup.placing {
-                                    if ui.tools.serial == context.serial {
-                                        ui.tools.markup.picked(point, &context.camera, scene);
-                                    }
-                                    ui.tools.pending = false;
-                                } else if ui.tools.mode == ui::Mode::Edge
-                                    && ui.tools.index.is_some()
-                                    && ui.tools.serial == context.serial
-                                {
-                                    let selected = viewer
-                                        .click_candidate
-                                        .take()
-                                        .filter(|c| {
-                                            edges::visible(c, point, &context.camera, scene)
-                                        })
-                                        .and_then(|c| {
-                                            ui.tools
-                                                .index
-                                                .as_ref()
-                                                .map(|index| index.features[c.id].clone())
-                                        });
-                                    ui.tools.select_edge(selected, context.additive);
-                                    ui.tools.pending = false;
-                                    ui.tools.message.clear();
-                                } else {
-                                    ui.tools.picked_at(point, &context, scene);
-                                }
-                            }
-                            viewer.window.request_redraw();
-                        }
-                        Err(error) => {
-                            viewer.pending_pick = None;
-                            if let Some(ui) = &mut viewer.ui {
-                                ui.tools.pending = false;
-                                ui.tools.message = format!("Could not read this surface: {error}");
-                            }
-                            viewer.window.request_redraw();
-                        }
-                        Ok(None) => (),
-                    }
-                }
-                if viewer.ui.as_ref().is_some_and(|ui| {
-                    ui.tools.measure
-                        && !matches!(ui.tools.mode, ui::Mode::Edge | ui::Mode::Diameter)
-                }) {
-                    viewer.hover_due = None;
-                    viewer.hover_queue = None;
-                }
-                if viewer.hover_due.is_some_and(|due| due <= Instant::now())
-                    && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing && !(ui.tools.section && ui.tools.section_pick))
-                    && viewer.pending_pick.is_none()
-                {
-                    let camera = &viewer.camera;
-                    if let (Some(at), Some(scene), Some(ui)) =
-                        (viewer.hover_at, &viewer.scene, &mut viewer.ui)
-                    {
-                        if let Some(index) = &ui.tools.index {
-                            viewer.hover_due = None;
-                            let size = [viewer.config.width, viewer.config.height];
-                            if viewer
-                                .screen_edges
-                                .as_ref()
-                                .is_none_or(|cache| !cache.matches(camera, size))
-                            {
-                                let built = edges::ScreenEdges::new(index, camera, scene, size);
-                                trace(format_args!(
-                                    "screen edges {} features {:.2} ms",
-                                    index.features.len(),
-                                    built.build_ms
-                                ));
-                                viewer.screen_edges = Some(built);
-                            }
-                            viewer.hover_queue = viewer.screen_edges.as_ref().unwrap().nearest(
-                                index,
-                                at,
-                                10. * viewer.window.scale_factor(),
-                                ui.tools.measure && ui.tools.mode == ui::Mode::Diameter,
-                                scene,
-                                camera,
-                            );
-                            if viewer.hover_queue.is_none() {
-                                ui.tools.hovered = None;
-                            }
-                            viewer.window.request_redraw();
-                        } else if ui.tools.index_failed {
-                            viewer.hover_due = None;
-                        }
-                    }
-                }
+                viewer.search_hover();
                 if viewer.ui_repaint.is_some_and(|at| at <= Instant::now()) {
                     viewer.ui_repaint = None;
                     viewer.window.request_redraw();
                 }
                 // A one-pixel pick completes in well under a millisecond, so a
                 // coarse poll would dominate hover latency.
-                let deadline = if viewer.pending_pick.is_some() {
-                    Some(Instant::now() + std::time::Duration::from_millis(2))
-                } else if viewer.feature_job.is_some() {
-                    Some(Instant::now() + std::time::Duration::from_millis(8))
+                deadline = if viewer.interaction.pick.is_some() {
+                    Some(Instant::now() + Duration::from_millis(2))
+                } else if viewer.interaction.feature_job.is_some() {
+                    Some(Instant::now() + Duration::from_millis(8))
                 } else {
-                    match (viewer.ui_repaint, viewer.hover_due) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    }
+                    [viewer.ui_repaint, viewer.interaction.hover_due].iter().flatten().min().copied()
                 };
-                event_loop.set_control_flow(deadline.map_or(
-                    winit::event_loop::ControlFlow::Wait,
-                    winit::event_loop::ControlFlow::WaitUntil,
-                ));
             }
-        }
-        #[cfg(windows)]
-        if let Some(viewer) = &mut self.viewer {
+            #[cfg(windows)]
             if let Some(preview) = &viewer.embedded {
                 if !preview.alive() {
                     event_loop.exit();
                     return;
                 }
-                if let Some(snapshot) = &viewer.snapshot {
-                    match snapshot.pixels(&viewer.renderer.uploader.device) {
-                        Ok(Some(mut pixels)) => {
-                            let snapshot = viewer.snapshot.take().unwrap();
-                            let parent = preview.parent;
-                            let child = viewer.preview_child.unwrap_or(0);
-                            let _ = thread::Builder::new()
-                                .name("vtx preview cache".into())
-                                .spawn(move || {
-                                    if snapshot.bgra {
-                                        for p in pixels.chunks_exact_mut(4) {
-                                            p.swap(0, 2);
-                                        }
-                                    }
-                                    if image::save_buffer(
-                                        &snapshot.path,
-                                        &pixels,
-                                        1920,
-                                        1440,
-                                        image::ColorType::Rgba8,
-                                    )
-                                    .is_ok()
-                                    {
-                                        embedded::EmbeddedPreview::cached(parent, child);
-                                    }
-                                });
-                        }
-                        Err(error) => {
-                            eprintln!("VTX: snapshot readback failed: {error}");
-                            viewer.snapshot = None;
-                        }
-                        Ok(None) => (),
-                    }
-                }
+                viewer.save_snapshot();
                 let delay = if viewer.snapshot.is_some() { 16 } else { 500 };
-                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                    Instant::now() + std::time::Duration::from_millis(delay),
-                ));
+                deadline = Some(Instant::now() + Duration::from_millis(delay));
             }
         }
         let reveal = self.viewer.as_ref().and_then(|v| v.reveal);
         let hot = self.hot.as_ref().and_then(hot::Hot::deadline);
-        for deadline in [self.updater.deadline(), reveal, hot].into_iter().flatten().copied() {
-            use winit::event_loop::ControlFlow;
-            match event_loop.control_flow() {
-                ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-                ControlFlow::WaitUntil(current) if deadline < current => {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline))
-                }
-                _ => (),
-            }
-        }
+        let deadline = [deadline, self.updater.deadline(), reveal, hot].iter().flatten().min().copied();
+        event_loop.set_control_flow(deadline.map_or(
+            winit::event_loop::ControlFlow::Wait,
+            winit::event_loop::ControlFlow::WaitUntil,
+        ));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Pointer motion alone changes nothing a hot session records; a
+        // drag it drives is followed by a frame.
         if !matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::AxisMotion { .. }) {
             trace(format_args!("event {event:?}"));
+            if let Some(hot) = &mut self.hot {
+                hot.changed();
+            }
         }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
@@ -1496,9 +1527,6 @@ impl ApplicationHandler<Event> for App {
         }
         if let Some(ui) = &mut viewer.ui {
             let response = ui.event(&viewer.window, &event);
-            if matches!(&event, WindowEvent::MouseInput { .. }) {
-                trace(format_args!("mouse UI consumed={} cursor={:?} section_pick={}", response.consumed, viewer.cursor, ui.tools.section_pick));
-            }
             if ui::schedule_repaint(&event, response.repaint) {
                 viewer.window.request_redraw();
             }
@@ -1513,7 +1541,7 @@ impl ApplicationHandler<Event> for App {
                     }
                 ) {
                     viewer.dragging = None;
-                    viewer.measure_click = None;
+                    viewer.interaction.press = None;
                 }
                 return;
             }
@@ -1524,7 +1552,7 @@ impl ApplicationHandler<Event> for App {
                     return;
                 }
                 cad_import::shutdown();
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     if let Err(error) = self.updater.apply_on_exit(false, Vec::new()) {
                         eprintln!("VTX: {error}");
                     }
@@ -1532,7 +1560,7 @@ impl ApplicationHandler<Event> for App {
                 event_loop.exit();
             }
             WindowEvent::DroppedFile(path) => {
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     self.open(path)
                 }
             }
@@ -1548,12 +1576,11 @@ impl ApplicationHandler<Event> for App {
                     event_loop.exit();
                 }
             },
-            WindowEvent::ModifiersChanged(modifiers) => viewer.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && !event.repeat =>
             {
                 use winit::keyboard::{Key, NamedKey};
-                if self.preview_parent.is_none() {
+                if self.preview.is_none() {
                     use file_review::Action;
                     let action = match event.logical_key.as_ref() {
                         Key::Character(key) if key.eq_ignore_ascii_case("r")
@@ -1581,66 +1608,56 @@ impl ApplicationHandler<Event> for App {
                         ui.tools.edge_discovery = false;
                         ui.tools.markup.placing = false;
                     }
-                    viewer.pending_pick = None;
-                    viewer.pick_at = None;
-                    viewer.hover_due = None;
-                    viewer.hover_at = None;
-                    viewer.hover_queue = None;
-                    viewer.pending_hover = None;
+                    viewer.interaction.cancel_pick();
+                    viewer.interaction.cancel_hover(None);
                     viewer.camera.clip = [0.; 4];
                     viewer.scene_dirty = true;
                     viewer.window.request_redraw();
                     return;
                 }
-                if let Some(key) = event.logical_key.to_text() {
-                    if key.eq_ignore_ascii_case("m") && viewer.ui.is_some() {
+                let shortcut = event.logical_key.to_text().and_then(|key| shortcut(key, viewer.modifiers));
+                if let Some(shortcut) = shortcut {
+                    if shortcut == Shortcut::Measure && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
                         ui.tools.markup.placing = false;
                         ui.tools.measure = !ui.tools.measure;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("s") && viewer.ui.is_some() {
+                    } else if shortcut == Shortcut::Section && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
                         ui.tools.section = !ui.tools.section;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if self.preview_parent.is_some()
-                        && (key.eq_ignore_ascii_case("s") || key.eq_ignore_ascii_case("x"))
+                    } else if self.preview.is_some()
+                        && matches!(shortcut, Shortcut::Section | Shortcut::Explode)
                     {
                         if let Some(scene) = &viewer.scene {
-                            if key.eq_ignore_ascii_case("s") && !scene.plan_view && scene.raster_size.is_none() {
+                            if shortcut == Shortcut::Section && !scene.plan_view && scene.raster_size.is_none() {
                                 viewer.camera.clip = if viewer.camera.clip[0] == 0. {
                                     [1., 0., 0., scene.center[0]]
                                 } else {
                                     [0.; 4]
                                 };
-                            } else if key.eq_ignore_ascii_case("x") && scene.explosion.is_some() {
+                            } else if shortcut == Shortcut::Explode && scene.explosion.is_some() {
                                 viewer.camera.explode = if viewer.camera.explode == 0. { 1. } else { 0. };
-                                viewer.camera.frame(scene, viewer.config.width as f32 / viewer.config.height as f32);
+                                viewer.camera.frame(scene, viewer.aspect());
                             }
                             viewer.scene_dirty = true;
                             viewer.window.request_redraw();
                         }
-                    } else if key.eq_ignore_ascii_case("o")
-                        && self.preview_parent.is_none()
+                    } else if shortcut == Shortcut::Open
+                        && self.preview.is_none()
                         && !self.loading
-                        && (viewer.modifiers.control_key() || viewer.modifiers.super_key())
                     {
-                        let path = rfd::FileDialog::new()
-                            .add_filter("Models and drawings", model::FORMATS)
-                            .set_parent(&*viewer.window)
-                            .pick_file();
-                        if let Some(path) = path {
-                            self.open(path);
-                        }
-                    } else if key.eq_ignore_ascii_case("e") {
+                        self.choose_and_open();
+                    } else if shortcut == Shortcut::Edges {
                         viewer.camera.edges = !viewer.camera.edges;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("b") {
+                    } else if shortcut == Shortcut::Background {
                         viewer.camera.light_background = !viewer.camera.light_background;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
-                    } else if key.eq_ignore_ascii_case("i") {
+                    } else if shortcut == Shortcut::Details {
                         if let Some(scene) = &viewer.scene {
                             let mut details = format!(
                                 "{} triangles\n{} import warnings\nE: edge outlines | B: light/dark background | R: fit view\n\n",
@@ -1668,21 +1685,11 @@ impl ApplicationHandler<Event> for App {
                                 .set_description(&details)
                                 .show();
                         }
-                    } else if key.eq_ignore_ascii_case("f") {
+                    } else if shortcut == Shortcut::Frame {
+                        viewer.frame_scene();
+                    } else if shortcut == Shortcut::Fit {
                         if let Some(scene) = &viewer.scene {
-                            viewer.camera.frame(
-                                scene,
-                                viewer.config.width as f32 / viewer.config.height as f32,
-                            );
-                            viewer.scene_dirty = true;
-                            viewer.window.request_redraw();
-                        }
-                    } else if key.eq_ignore_ascii_case("r") {
-                        if let Some(scene) = &viewer.scene {
-                            viewer.camera.fit(
-                                scene,
-                                viewer.config.width as f32 / viewer.config.height as f32,
-                            );
+                            viewer.camera.fit(scene, viewer.aspect());
                         }
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
@@ -1690,24 +1697,14 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::Focused(false) => {
-                viewer.hover_due = None;
-                viewer.hover_at = None;
-                viewer.hover_queue = None;
-                if let Some(ui) = &mut viewer.ui {
-                    ui.tools.hovered = None;
-                }
+                viewer.interaction.cancel_hover(viewer.ui.as_mut().map(|ui| &mut ui.tools));
                 viewer.dragging = None;
                 viewer.modifiers = ModifiersState::empty();
                 viewer.middle_clicks.clear();
             }
             WindowEvent::CursorLeft { .. } => {
                 viewer.cursor = None;
-                viewer.hover_due = None;
-                viewer.hover_at = None;
-                viewer.hover_queue = None;
-                if let Some(ui) = &mut viewer.ui {
-                    ui.tools.hovered = None;
-                }
+                viewer.interaction.cancel_hover(viewer.ui.as_mut().map(|ui| &mut ui.tools));
                 viewer.window.request_redraw();
             }
             WindowEvent::CursorEntered { .. } =>
@@ -1720,41 +1717,34 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left && viewer.ui.is_some() {
                     if state == ElementState::Pressed {
-                        viewer.measure_click = viewer.cursor;
+                        viewer.interaction.press = viewer.cursor;
                         if viewer.scene.as_ref().is_some_and(|s| s.plan_view)
                             && viewer.ui.as_ref().is_some_and(|ui| !ui.tools.measure && !ui.tools.markup.placing)
                         {
                             viewer.dragging = Some(MouseButton::Left);
                         }
-                    } else if let (Some(start), Some(end)) =
-                        (viewer.measure_click.take(), viewer.cursor)
-                    {
-                        trace(format_args!("canvas release {start:?}->{end:?} pending={}", viewer.pending_pick.is_some()));
+                    } else {
+                        // A drawing pan ends here even when the pointer left
+                        // the window before the release.
                         viewer.dragging = None;
+                        let (Some(start), Some(end)) = (viewer.interaction.press.take(), viewer.cursor) else {
+                            return;
+                        };
                         if viewer.scene.as_ref().is_some_and(|s| s.raster_size.is_some())
                             && viewer.ui.as_ref().is_none_or(|ui| !ui.tools.markup.placing) {
                             return;
                         }
-                        if viewer.pending_hover.take().is_some() {
-                            viewer.pending_pick = None;
+                        if viewer.interaction.hover_pick() {
+                            viewer.interaction.pick = None;
                         }
                         if (start.x - end.x).abs() < 5.
                             && (start.y - end.y).abs() < 5.
-                            && viewer.pending_pick.is_none()
+                            && viewer.interaction.pick.is_none()
                             && viewer.scene.is_some()
                         {
-                            viewer.pick_at = Some([
-                                end.x
-                                    .max(0.)
-                                    .min(viewer.config.width.saturating_sub(1) as f64)
-                                    as u32,
-                                end.y
-                                    .max(0.)
-                                    .min(viewer.config.height.saturating_sub(1) as f64)
-                                    as u32,
-                            ]);
+                            viewer.interaction.click = Some((viewer.pixel(end), viewer.modifiers.control_key()));
                             if let Some(ui) = &mut viewer.ui {
-                                if !ui.tools.measure && !ui.tools.markup.placing && !(ui.tools.section && ui.tools.section_pick) {
+                                if !ui.tools.measure && !placing_point(&ui.tools) {
                                     if ui.tools.mode != ui::Mode::Edge {
                                         ui.tools.clear();
                                     }
@@ -1764,8 +1754,7 @@ impl ApplicationHandler<Event> for App {
                                 ui.tools.pending = true;
                                 ui.tools.message.clear();
                             }
-                            viewer.pick_additive = viewer.modifiers.control_key();
-                            viewer.hover_queue = None;
+                            viewer.interaction.hover_queue = None;
                             viewer.window.request_redraw();
                         }
                     }
@@ -1802,32 +1791,20 @@ impl ApplicationHandler<Event> for App {
                                 viewer.navigation.double_click_ms,
                             )
                         {
-                            if let Some(scene) = &viewer.scene {
-                                viewer.camera.frame(
-                                    scene,
-                                    viewer.config.width as f32 / viewer.config.height as f32,
-                                );
-                                viewer.scene_dirty = true;
-                                viewer.window.request_redraw();
-                            }
+                            viewer.frame_scene();
                         }
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                viewer.hover_recheck = true;
+                viewer.interaction.hover_recheck = true;
                 #[cfg(windows)]
                 if viewer.embedded.is_some() {
                     embedded::EmbeddedPreview::focus_on_hover(&viewer.window);
                 }
                 viewer.middle_clicks.motion([position.x, position.y]);
                 if viewer.dragging.is_some() {
-                    viewer.hover_due = None;
-                    viewer.hover_at = None;
-                    viewer.hover_queue = None;
-                    if let Some(ui) = &mut viewer.ui {
-                        ui.tools.hovered = None;
-                    }
+                    viewer.interaction.cancel_hover(viewer.ui.as_mut().map(|ui| &mut ui.tools));
                 }
                 if let Some(previous) = viewer
                     .cursor
@@ -1863,8 +1840,6 @@ impl ApplicationHandler<Event> for App {
                     }
                     viewer.scene_dirty = true;
                     viewer.window.request_redraw();
-                } else {
-                    viewer.revalidate_hover();
                 }
                 viewer.queue_hover(std::time::Duration::ZERO, false);
             }
@@ -1889,9 +1864,8 @@ impl ApplicationHandler<Event> for App {
                 }
                 viewer.scene_dirty = true;
                 // Zoom is anchored at the pointer, so the edge under it usually
-                // stays under it. Recheck rather than drop the highlight, and
-                // search again once the wheel settles instead of every notch.
-                viewer.revalidate_hover();
+                // stays under it. The frame rechecks rather than drops the
+                // highlight; search again once the wheel settles, not every notch.
                 viewer.queue_hover(WHEEL_SETTLE, true);
                 viewer.window.request_redraw();
             }
@@ -1908,13 +1882,7 @@ impl ApplicationHandler<Event> for App {
                 .as_mut()
                 .is_some_and(|ui| std::mem::take(&mut ui.tools.open))
             {
-                let path = rfd::FileDialog::new()
-                    .add_filter("Models and drawings", model::FORMATS)
-                    .set_parent(&*viewer.window)
-                    .pick_file();
-                if let Some(path) = path {
-                    self.open(path);
-                }
+                self.choose_and_open();
             }
         }
     }
@@ -1923,93 +1891,70 @@ impl ApplicationHandler<Event> for App {
 pub fn run() -> Result<()> {
     updates::startup();
     let mut args = std::env::args_os().skip(1);
-    let startup = args.next();
-    if startup.as_deref().is_some_and(|s| s == "--version") {
-        println!("VTX {}", updates::VERSION);
-        return Ok(());
-    }
-    if startup.as_deref().is_some_and(|s| s == "--update-smoke") {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --update-smoke LOCAL_FEED [--apply]")?;
-        let apply = args.next().is_some_and(|s| s == "--apply");
-        return updates::smoke(Path::new(&path), apply).map_err(Into::into);
-    }
-    if startup
-        .as_deref()
-        .is_some_and(|arg| arg == "--saved-preview")
-    {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --saved-preview MODEL OUTPUT.png")?;
-        let output = args.next().ok_or("Missing preview output path")?;
-        return crate::solidworks::saved_preview(Path::new(&path), Path::new(&output));
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--preview") {
-        let path = args.next().ok_or("Usage: vtx --preview MODEL OUTPUT.png")?;
-        let output = args.next().ok_or("Missing preview output path")?;
-        let allow_incomplete = args
-            .next()
-            .is_some_and(|s| s == "--allow-incomplete-decals");
-        return render::preview(Path::new(&path), Path::new(&output), allow_incomplete);
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--check") {
-        let path = args
-            .next()
-            .ok_or("Usage: vtx --check MODEL [SCREENSHOT.png]")?;
-        let screenshot = args.next();
-        return render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--bench-open") {
-        return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--bench-stability") {
-        return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
-    }
-    if startup.as_deref().is_some_and(|arg| arg == "--ui-check") {
-        let model = args
-            .next()
-            .ok_or("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
-        let output = args.next().ok_or("Missing UI screenshot output")?;
-        let mode = args.next().unwrap_or_else(|| "clean".into());
-        return render::inspect_check(
-            Path::new(&model),
-            Path::new(&output),
-            &mode.to_string_lossy(),
-        );
-    }
-    let (hot, startup) = match startup {
-        Some(first) if first == "--hot-in" || first == "--hot-out" => {
-            let (hot, model) = hot::Hot::from_args(first, &mut args)?;
-            (Some(hot), model.map(PathBuf::into_os_string))
+    let first = args.next();
+    let mut arg = |usage: &'static str| args.next().ok_or(usage);
+    let (startup, hot, preview) = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--version") => {
+            println!("VTX {}", updates::VERSION);
+            return Ok(());
         }
-        startup => (None, startup),
-    };
-    let mut preview_parent = None;
-    let mut preview_cache = None;
-    let startup = if startup
-        .as_deref()
-        .is_some_and(|s| s == "--explorer-preview")
-    {
-        #[cfg(not(windows))]
-        return Err("Embedded Explorer preview requires Windows".into());
-        let parent = args
-            .next()
-            .ok_or("Missing Explorer preview owner")?
-            .to_string_lossy()
-            .parse::<usize>()?;
-        let model = args.next().ok_or("Missing Explorer model path")?;
-        preview_parent = Some(parent);
-        preview_cache = args.next().map(PathBuf::from);
-        #[cfg(windows)]
-        let _ = embedded::EmbeddedPreview::new(parent, preview_cache.clone())?;
-        Some(model)
-    } else {
-        startup
+        Some("--open-with-types") => {
+            updates::open_with_types().for_each(|ext| println!("{ext}"));
+            return Ok(());
+        }
+        Some("--update-smoke") => {
+            let path = arg("Usage: vtx --update-smoke LOCAL_FEED [--apply]")?;
+            let apply = args.next().is_some_and(|s| s == "--apply");
+            return updates::smoke(Path::new(&path), apply).map_err(Into::into);
+        }
+        Some("--saved-preview") => {
+            let path = arg("Usage: vtx --saved-preview MODEL OUTPUT.png")?;
+            let output = arg("Missing preview output path")?;
+            return crate::solidworks::saved_preview(Path::new(&path), Path::new(&output));
+        }
+        Some("--preview") => {
+            let path = arg("Usage: vtx --preview MODEL OUTPUT.png")?;
+            let output = arg("Missing preview output path")?;
+            let allow_incomplete = args.next().is_some_and(|s| s == "--allow-incomplete-decals");
+            return render::preview(Path::new(&path), Path::new(&output), allow_incomplete);
+        }
+        Some("--check") => {
+            let path = arg("Usage: vtx --check MODEL [SCREENSHOT.png]")?;
+            let screenshot = args.next();
+            return render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
+        }
+        Some("--bench-open") => {
+            return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
+        }
+        Some("--bench-stability") => {
+            return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
+        }
+        Some("--ui-check") => {
+            let model = arg("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
+            let output = arg("Missing UI screenshot output")?;
+            let mode = args.next().unwrap_or_else(|| "clean".into());
+            return render::inspect_check(Path::new(&model), Path::new(&output), &mode.to_string_lossy());
+        }
+        Some("--hot-in" | "--hot-out") => {
+            let (hot, model) = hot::Hot::from_args(first.unwrap(), &mut args)?;
+            (model, Some(hot), None)
+        }
+        Some("--explorer-preview") => {
+            #[cfg(not(windows))]
+            return Err("Embedded Explorer preview requires Windows".into());
+            #[cfg(windows)]
+            {
+                let parent = arg("Missing Explorer preview owner")?.to_string_lossy().parse::<usize>()?;
+                let model = arg("Missing Explorer model path")?;
+                let preview = embedded::EmbeddedPreview::new(parent, args.next().map(PathBuf::from))?;
+                (Some(PathBuf::from(model)), None, Some(preview))
+            }
+        }
+        _ => (first.map(PathBuf::from), None, None),
     };
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(windows)]
-    if preview_parent.is_some() {
+    if preview.is_some() {
         use winit::platform::windows::EventLoopBuilderExtWindows;
         builder.with_dpi_aware(false);
     }
@@ -2017,11 +1962,10 @@ pub fn run() -> Result<()> {
     let mut app = App {
         proxy: event_loop.create_proxy(),
         viewer: None,
-        startup: startup.map(PathBuf::from),
+        startup,
         loading: false,
         fatal: None,
-        preview_parent,
-        preview_cache,
+        preview,
         updater: updates::Controller::default(),
         current_file: None,
         current_stamp: None,

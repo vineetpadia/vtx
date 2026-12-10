@@ -2,6 +2,20 @@
 pub const VERSION: &str = env!("VTX_VERSION");
 pub const REPOSITORY: &str = env!("VTX_UPDATE_REPO");
 const INTERVAL: u64 = 6 * 60 * 60;
+/// Formats model.rs converts with the standalone CAD importer, which an
+/// installation may not include.
+const NEEDS_CAD_IMPORTER: &[&str] =
+    &["igs", "iges", "x_t", "x_b", "xt", "xb", "xmt_txt", "xmt_bin", "brep"];
+
+/// Extensions VTX offers in Explorer's Open with: every format it opens
+/// without the optional CAD importer. The installers read this list from
+/// `vtx --open-with-types`.
+pub fn open_with_types() -> impl Iterator<Item = String> {
+    super::model::FORMATS
+        .iter()
+        .filter(|format| !NEEDS_CAD_IMPORTER.contains(format))
+        .map(|format| format!(".{format}"))
+}
 
 #[derive(Clone)]
 pub struct State {
@@ -484,11 +498,8 @@ mod windows {
                 capabilities.into(),
             ),
         ];
-        for ext in [
-            ".sldprt", ".sldasm", ".step", ".stp", ".p21", ".stl", ".obj", ".ply", ".glb", ".gltf",
-            ".fbx", ".3mf", ".ifc", ".ifczip", ".dxf",
-        ] {
-            values.push((format!("{app}\\SupportedTypes"), ext.into(), "".into()));
+        for ext in super::open_with_types() {
+            values.push((format!("{app}\\SupportedTypes"), ext.clone(), "".into()));
             values.push((
                 format!("Software\\Classes\\{ext}\\OpenWithProgids"),
                 "VTX.Model".into(),
@@ -496,7 +507,7 @@ mod windows {
             ));
             values.push((
                 format!("{capabilities}\\FileAssociations"),
-                ext.into(),
+                ext,
                 "VTX.Model".into(),
             ));
         }
@@ -696,6 +707,20 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_with_offers_every_format_except_those_needing_the_cad_importer() {
+        let types: Vec<String> = open_with_types().collect();
+        for format in super::super::model::FORMATS {
+            let offered = types.contains(&format!(".{format}"));
+            assert_eq!(offered, !NEEDS_CAD_IMPORTER.contains(format), "{format}");
+        }
+        for format in NEEDS_CAD_IMPORTER {
+            assert!(super::super::model::FORMATS.contains(format), "{}", format);
+        }
+        for format in [".sldprt", ".step", ".stp", ".dxf", ".3mf", ".ifczip", ".f3d", ".slddrw"] {
+            assert!(types.iter().any(|t| t == format), "{}", format);
+        }
+    }
     #[test]
     fn check_throttles_without_blocking_manual_requests() {
         assert!(due(None, 100));
