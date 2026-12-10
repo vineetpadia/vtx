@@ -1898,6 +1898,10 @@ pub fn run() -> Result<()> {
             println!("VTX {}", updates::VERSION);
             return Ok(());
         }
+        Some("--open-with-types") => {
+            updates::open_with_types().for_each(|ext| println!("{ext}"));
+            return Ok(());
+        }
         Some("--update-smoke") => {
             let path = arg("Usage: vtx --update-smoke LOCAL_FEED [--apply]")?;
             let apply = args.next().is_some_and(|s| s == "--apply");

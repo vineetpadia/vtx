@@ -38,7 +38,10 @@ if($Uninstall){
         @{Path=$capabilities;Name='ApplicationIcon';Installed=$icon},
         @{Path='Software\RegisteredApplications';Name='VTX';Installed=$capabilities}
     )
-    foreach($ext in @('.sldprt','.sldasm','.step','.stp','.p21','.stl','.obj','.ply','.glb','.gltf','.fbx','.3mf','.ifc','.ifczip','.dxf')){
+    # The viewer lists the types it opens (model::FORMATS without the optional CAD importer's).
+    $extensions=@(& $viewer --open-with-types | Write-Output)
+    if($extensions.Count -eq 0 -or @($extensions|Where-Object{$_ -cnotmatch '^\.[a-z0-9_]+$'}).Count){throw 'VTX.exe did not list its file types. Build the current VTX desktop example.'}
+    foreach($ext in $extensions){
         $values+=@{Path="$application\SupportedTypes";Name=$ext;Installed=''}
         $values+=@{Path="Software\Classes\$ext\OpenWithProgids";Name=$progId;Installed=''}
         $values+=@{Path="$capabilities\FileAssociations";Name=$ext;Installed=$progId}
