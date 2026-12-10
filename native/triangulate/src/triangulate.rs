@@ -145,8 +145,10 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
         } else {
             // Bind this transform to the RepresentationItem, which is
             // either a ManifoldSolidBrep or a ShellBasedSurfaceModel
-            let items = representation_items(&s[id])
-                .unwrap_or_else(|| panic!("Could not get shape from {:?}", &s[id]));
+            let Some(items) = representation_items(&s[id]) else {
+                warn!("Skipping {:?} (not a shape representation)", &s[id]);
+                continue;
+            };
 
             for m in items.iter() {
                 match &s[*m] {
@@ -369,13 +371,27 @@ fn direction(s: &StepFile, a: Direction) -> DVec3 {
 fn axis2_placement_3d(s: &StepFile, t: Id<Axis2Placement3d_>) -> (DVec3, DVec3, DVec3) {
     let a = s.entity(t).expect("Could not get Axis2Placement3d");
     let location = cartesian_point(s, a.location);
-    // TODO: this doesn't necessarily match the behavior of `build_axes`
-    let axis = direction(s, a.axis.expect("Missing axis"));
-    let ref_direction = match a.ref_direction {
-        None => DVec3::new(1.0, 0.0, 0.0),
-        Some(r) => direction(s, r),
-    };
+    let (axis, ref_direction) = placement_axes(
+        a.axis.map(|d| direction(s, d)),
+        a.ref_direction.map(|d| direction(s, d)));
     (location, axis, ref_direction)
+}
+
+/// Unit Z axis and perpendicular unit X axis of a placement, following
+/// `build_axes` in ISO 10303-42: a missing axis is +Z, and a missing ref
+/// direction (or one parallel to the axis) is replaced by a perpendicular.
+fn placement_axes(axis: Option<DVec3>, ref_direction: Option<DVec3>) -> (DVec3, DVec3) {
+    let unit = |v: DVec3| (v.norm() > 0.0 && v.iter().all(|c| c.is_finite())).then(|| v.normalize());
+    let axis = axis.and_then(unit).unwrap_or_else(|| DVec3::new(0.0, 0.0, 1.0));
+    let perpendicular = |v: DVec3| {
+        let p = v - axis * v.dot(&axis);
+        (p.norm() > 1e-9).then(|| p.normalize())
+    };
+    let ref_direction = ref_direction.and_then(unit).and_then(perpendicular)
+        .or_else(|| perpendicular(DVec3::new(1.0, 0.0, 0.0)))
+        .or_else(|| perpendicular(DVec3::new(0.0, 1.0, 0.0)))
+        .unwrap();
+    (axis, ref_direction)
 }
 
 #[derive(Clone, Copy)]
@@ -435,10 +451,22 @@ fn mesh_shell_faces(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut S
 fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut Stats, style: FaceStyle) {
     for face in faces {
         let start = mesh.verts.len();
-        if let Err(err) = advanced_face(s, face.cast(), mesh, stats) {
-            stats.num_errors += 1;
+        let triangles = mesh.triangles.len();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || advanced_face(s, face.cast(), mesh, stats)));
+        if !matches!(result, Ok(Ok(()))) {
+            match result {
+                Ok(Err(err)) => {
+                    stats.num_errors += 1;
+                    error!("Failed to triangulate face #{}: {}", face.0, err);
+                }
+                _ => {
+                    stats.num_panics += 1;
+                    error!("Got panic while triangulating face #{}", face.0);
+                }
+            }
             mesh.verts.truncate(start);
-            error!("Failed to triangulate face #{}: {}", face.0, err);
+            mesh.triangles.truncate(triangles);
             continue;
         }
         let color = style.with_item(face.0).inherited;
@@ -893,4 +921,56 @@ fn vertex_point(s: &StepFile, v: Vertex) -> DVec3 {
             .expect("Could not get VertexPoint")
             .vertex_geometry
             .cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: DVec3, b: DVec3) -> bool {
+        (a - b).norm() < 1e-12
+    }
+
+    #[test]
+    fn placement_defaults_follow_build_axes() {
+        let (x, y, z) = (DVec3::x(), DVec3::y(), DVec3::z());
+        let (axis, r) = placement_axes(None, None);
+        assert!(close(axis, z) && close(r, x));
+        // A missing or parallel ref direction must still give a frame.
+        let (axis, r) = placement_axes(Some(-x), None);
+        assert!(close(axis, -x) && close(r, y));
+        let (axis, r) = placement_axes(Some(x * 2.0), Some(-x));
+        assert!(close(axis, x) && close(r, y));
+        // The ref direction is projected onto the plane normal to the axis.
+        let (axis, r) = placement_axes(Some(z), Some(DVec3::new(1.0, 0.0, 1.0)));
+        assert!(close(axis, z) && close(r, x));
+    }
+
+    #[test]
+    fn axis_along_x_without_ref_direction_meshes_circle() {
+        let (axis, r) = placement_axes(Some(DVec3::x()), None);
+        let circle = Curve::new_circle(DVec3::zeros(), axis, r, 1.0, true, true);
+        let points = circle.build(DVec3::y(), DVec3::y());
+        assert!(points.len() > 4 && points.iter().all(|p| (p.norm() - 1.0).abs() < 1e-9 && p.x.abs() < 1e-9));
+    }
+
+    #[test]
+    fn non_solid_representation_in_assembly_is_skipped() {
+        let flat = StepFile::strip_flatten(b"DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SHAPE_REPRESENTATION('',(#4),#99);
+#6=SHAPE_REPRESENTATION('',(#4),#99);
+#7=ITEM_DEFINED_TRANSFORMATION('','',#4,#4);
+#8=(REPRESENTATION_RELATIONSHIP('','',#6,#5)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#7)SHAPE_REPRESENTATION_RELATIONSHIP());
+#9=GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION('',(#4),#99);
+#10=SHAPE_REPRESENTATION_RELATIONSHIP('','',#6,#9);
+ENDSEC;");
+        let step = StepFile::parse(&flat);
+        assert!(matches!(step.0[9], Entity::GeometricallyBoundedSurfaceShapeRepresentation(_)));
+        let (mesh, _) = triangulate(&step);
+        assert!(mesh.triangles.is_empty());
+    }
 }
