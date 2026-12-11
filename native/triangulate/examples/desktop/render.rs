@@ -7,7 +7,32 @@ use super::{
     spawn_import, Result,
 };
 
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+pub(super) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+/// Positions per vertex and a 3x4 placement per instance.
+pub(super) const MESH: [wgpu::VertexBufferLayout<'static>; 2] = [
+    wgpu::VertexBufferLayout {
+        array_stride: 12,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: 48,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
+    },
+];
+/// OBJ corners: vertex and texture coordinate indices.
+pub(super) const OBJ: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+    array_stride: 8,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Uint32x2],
+}];
+/// One instance per segment: both ends and an RGBA ink.
+pub(super) const LINE: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+    array_stride: 28,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 4 => Float32x3, 5 => Unorm8x4],
+}];
 pub use super::camera::Camera;
 
 pub struct Renderer {
@@ -92,13 +117,8 @@ impl SectionPipelines {
         let test = face(Compare::NotEqual, Op::Keep);
         let clear = face(Compare::Always, Op::Zero);
         Self {
-            mask: pipeline("vertex", "section_mask", &[
-                wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] },
-                wgpu::VertexBufferLayout { array_stride: 48, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4] },
-            ], front, back, false),
-            mask_obj: pipeline("obj_vertex", "section_mask", &[
-                wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Uint32x2] },
-            ], front, back, false),
+            mask: pipeline("vertex", "section_mask", &MESH, front, back, false),
+            mask_obj: pipeline("obj_vertex", "section_mask", &OBJ, front, back, false),
             cap: pipeline("section_quad", "section_cap", &[], test, test, true),
             clear: pipeline("section_quad", "section_clear", &[], clear, clear, false),
         }
@@ -217,23 +237,11 @@ fn geometry_pipelines(
             cache: None,
         })
     };
-    let mesh_layout = [
-        wgpu::VertexBufferLayout {
-            array_stride: 12,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-        },
-        wgpu::VertexBufferLayout {
-            array_stride: 48,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
-        },
-    ];
     let triangles = pipeline(
         wgpu::PrimitiveTopology::TriangleList,
         "surface",
         "vertex",
-        &mesh_layout,
+        &MESH,
         false,
         false,
     );
@@ -241,7 +249,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::PointList,
         "point",
         "vertex",
-        &mesh_layout,
+        &MESH,
         false,
         false,
     );
@@ -249,11 +257,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::TriangleList,
         "line_surface",
         "line_vertex",
-        &[wgpu::VertexBufferLayout {
-            array_stride: 28,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0=>Float32x3,4=>Float32x3,5=>Unorm8x4],
-        }],
+        &LINE,
         false,
         false,
     );
@@ -261,11 +265,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::TriangleList,
         "surface",
         "obj_vertex",
-        &[wgpu::VertexBufferLayout {
-            array_stride: 8,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Uint32x2],
-        }],
+        &OBJ,
         false,
         false,
     );
@@ -273,7 +273,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::TriangleList,
         "transparent_surface",
         "vertex",
-        &mesh_layout,
+        &MESH,
         true,
         false,
     );
@@ -281,7 +281,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::TriangleList,
         "geometry_normal",
         "vertex",
-        &mesh_layout,
+        &MESH,
         false,
         true,
     );
@@ -289,11 +289,7 @@ fn geometry_pipelines(
         wgpu::PrimitiveTopology::TriangleList,
         "geometry_normal",
         "obj_vertex",
-        &[wgpu::VertexBufferLayout {
-            array_stride: 8,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Uint32x2],
-        }],
+        &OBJ,
         false,
         true,
     );

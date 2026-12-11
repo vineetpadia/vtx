@@ -3,6 +3,7 @@
 use super::{
     camera::Camera,
     model::Scene,
+    readback::{read_buffer, read_mesh},
     vec3::{add, cross, dot, length, mul, sub, unit, P},
 };
 use nalgebra_glm as glm;
@@ -692,43 +693,6 @@ impl Job {
         }
     }
 }
-fn read(
-    buffer: &wgpu::Buffer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> std::result::Result<Vec<u8>, String> {
-    if buffer.size() > 384 * 1024 * 1024 {
-        return Err("This geometry buffer exceeds the feature-analysis memory limit.".into());
-    }
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("VTX on-demand geometry readback"),
-        size: buffer.size(),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::sync_channel(1);
-    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device
-        .poll(wgpu::PollType::Wait)
-        .map_err(|e| e.to_string())?;
-    rx.recv()
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let bytes = staging.slice(..).get_mapped_range().to_vec();
-    staging.unmap();
-    Ok(bytes)
-}
-fn floats(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
-}
 fn build(
     sources: Vec<Source>,
     curves: Vec<crate::dxf_drawing::Curve>,
@@ -784,8 +748,8 @@ fn build(
         if source.points {
             continue;
         }
-        let bytes = read(&source.positions, device, queue)?;
-        let mut local = if source.lines {
+        let (mut local, instances) = if source.lines {
+            let bytes = read_buffer(&source.positions, device, queue)?;
             let mut points = Vec::new();
             let mut edges = Vec::new();
             let mut weld = HashMap::new();
@@ -797,63 +761,45 @@ fn build(
                 if range < curve_ranges.len() && curve_ranges[range].contains(&i) {
                     continue;
                 }
-                let values = floats(&line[..24]);
-                let mut ids = [0; 2];
-                for j in 0..2 {
-                    let p: [f32; 3] = values[j * 3..j * 3 + 3].try_into().unwrap();
-                    let key = p.map(f32::to_bits);
-                    ids[j] = *weld.entry(key).or_insert_with(|| {
-                        let id = points.len();
-                        points.push(f64p(p));
-                        id
+                let [a, b] = [0, 12].map(|base| {
+                    let key = [0, 4, 8].map(|offset| {
+                        let at = base + offset;
+                        u32::from_le_bytes(line[at..at + 4].try_into().unwrap())
                     });
-                }
-                edges.push((ids[0], ids[1]));
+                    *weld.entry(key).or_insert_with(|| {
+                        let id = points.len();
+                        points.push(f64p(key.map(f32::from_bits)));
+                        id
+                    })
+                });
+                edges.push((a, b));
             }
-            edge_paths(&points, &edges, 1e-6)
+            let features = edge_paths(&points, &edges, 1e-6)
                 .into_iter()
                 .filter(|f| !matches!(f, Feature::Circle(_)))
-                .collect()
-        } else {
-            let data = source
-                .obj
-                .as_ref()
-                .map(|obj| read(obj, device, queue))
-                .transpose()?;
-            let values = floats(data.as_deref().unwrap_or(&bytes));
-            let points: Vec<_> = values
-                .chunks_exact(3)
-                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
-            let indices: Vec<u32> = if source.obj.is_some() {
-                bytes
-                    .chunks_exact(8)
-                    .map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()))
-                    .collect()
-            } else if let Some(index) = &source.indices {
-                read(index, device, queue)?
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                    .collect()
-            } else {
-                (0..points.len() as u32).collect()
-            };
-            let triangles: Vec<_> = indices
-                .chunks_exact(3)
+            (features, Vec::new())
+        } else {
+            let mesh = read_mesh(
+                &source.positions,
+                source.obj.as_ref(),
+                source.indices.as_ref(),
+                source.instances.as_ref(),
+                device,
+                queue,
+            )?;
+            let points: Vec<_> = mesh.positions.into_iter().map(f64p).collect();
+            let triangles: Vec<_> = mesh.indices.chunks_exact(3)
                 .map(|t| [t[0], t[1], t[2]])
                 .collect();
-            analyze_mesh(&points, &triangles, cancel)?
+            (analyze_mesh(&points, &triangles, cancel)?, mesh.instances)
         };
         local.extend(cylinders(&local));
-        if let Some(instances) = &source.instances {
-            let values = floats(&read(instances, device, queue)?);
-            let count = values.len() as u32 / 12;
+        if source.instances.is_some() {
             let ranges = source.visible.iter().flatten().cloned()
-                .chain(source.visible.is_none().then_some(0..count));
+                .chain(source.visible.is_none().then_some(0..instances.len() as u32));
             for instance in ranges.flatten() {
-                let m = &values[instance as usize * 12..][..12];
-                let matrix =
-                    [0, 1, 2].map(|r| [m[r * 4], m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 3]]);
+                let Some(&matrix) = instances.get(instance as usize) else { continue };
                 for f in &local {
                     if let Some(f) = transform_feature(f, matrix) {
                         features.push(f);

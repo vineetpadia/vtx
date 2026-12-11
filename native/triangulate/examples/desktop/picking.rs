@@ -1,5 +1,9 @@
 //! On-demand, asynchronous surface picking. No CPU mesh copy or startup index.
-use super::{model::Scene, render::Renderer, Result};
+use super::{
+    model::Scene,
+    render::{Renderer, DEPTH, LINE, MESH, OBJ},
+    Result,
+};
 use std::convert::TryInto;
 pub struct Pending(super::readback::Readback);
 impl Pending {
@@ -78,7 +82,7 @@ impl Picker {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24PlusStencil8,
+                    format: DEPTH,
                     depth_write_enabled: true,
                     depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: Default::default(),
@@ -102,49 +106,29 @@ impl Picker {
                 cache: None,
             })
         };
-        let mesh = [
-            wgpu::VertexBufferLayout {
-                array_stride: 12,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3],
-            },
-            wgpu::VertexBufferLayout {
-                array_stride: 48,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![1=>Float32x4,2=>Float32x4,3=>Float32x4],
-            },
-        ];
         let triangles = pipeline(
             "pick_vertex",
             "pick_surface",
             wgpu::PrimitiveTopology::TriangleList,
-            &mesh,
+            &MESH,
         );
         let points = pipeline(
             "pick_vertex",
             "pick_point",
             wgpu::PrimitiveTopology::PointList,
-            &mesh,
+            &MESH,
         );
         let obj = pipeline(
             "pick_obj",
             "pick_surface",
             wgpu::PrimitiveTopology::TriangleList,
-            &[wgpu::VertexBufferLayout {
-                array_stride: 8,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0=>Uint32x2],
-            }],
+            &OBJ,
         );
         let lines = pipeline(
             "pick_line",
             "pick_stroke",
             wgpu::PrimitiveTopology::TriangleList,
-            &[wgpu::VertexBufferLayout {
-                array_stride: 28,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3,4=>Float32x3,5=>Unorm8x4],
-            }],
+            &LINE,
         );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

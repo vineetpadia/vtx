@@ -118,15 +118,6 @@ impl Camera {
         self.rotation = glm::quat_normalize(&(delta * self.rotation));
         self.pan = self.to_world(screen_pan).into();
     }
-    pub fn look_at_cut(&mut self, axis: usize, flipped: bool) {
-        let sign = if flipped { -1. } else { 1. };
-        self.rotation = match axis {
-            0 => glm::quat_angle_axis(-sign * std::f32::consts::FRAC_PI_2, &glm::vec3(0., 1., 0.)),
-            1 => glm::quat_angle_axis(sign * std::f32::consts::FRAC_PI_2, &glm::vec3(1., 0., 0.)),
-            _ if flipped => glm::quat_angle_axis(std::f32::consts::PI, &glm::vec3(0., 1., 0.)),
-            _ => glm::quat_identity(),
-        };
-    }
     pub fn look_at_plane(&mut self, normal: [f32; 3], flipped: bool) {
         let sign = if flipped { -1. } else { 1. };
         let n = glm::vec3(normal[0] * sign, normal[1] * sign, normal[2] * sign);
