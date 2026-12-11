@@ -1465,11 +1465,11 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
 fn read_stl(bytes: &[u8]) -> Result<Vec<Point>> {
     if let Some(header) = bytes.get(..84) {
         let count = u32::from_le_bytes(header[80..84].try_into()?) as usize;
-        if count != 0
-            && count.checked_mul(50).and_then(|size| size.checked_add(84)) == Some(bytes.len())
-        {
+        let records = count.checked_mul(50)
+            .and_then(|size| bytes.get(84..84usize.checked_add(size)?));
+        if let Some(records) = records.filter(|records| !records.is_empty()) {
             let mut points = Vec::with_capacity(count * 3);
-            for record in bytes[84..].chunks_exact(50) {
+            for record in records.chunks_exact(50) {
                 for vertex in record[12..48].chunks_exact(12) {
                     let coordinate = |i| f32::from_le_bytes(vertex[i..i + 4].try_into().unwrap());
                     points.push([coordinate(0), coordinate(4), coordinate(8)]);
@@ -1479,6 +1479,21 @@ fn read_stl(bytes: &[u8]) -> Result<Vec<Point>> {
         }
     }
     read_ascii_stl(std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'))
+}
+
+#[cfg(test)]
+#[test]
+fn binary_stl_uses_the_declared_records_and_ignores_trailing_bytes() {
+    let mut bytes = vec![0; 84 + 50];
+    bytes[..5].copy_from_slice(b"solid");
+    bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
+    bytes[108..112].copy_from_slice(&1f32.to_le_bytes());
+    bytes[124..128].copy_from_slice(&1f32.to_le_bytes());
+    let expected = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    assert!(read_stl(&bytes[..bytes.len() - 1]).is_err());
+    assert_eq!(read_stl(&bytes).unwrap(), expected);
+    bytes.extend([0xff; 50]);
+    assert_eq!(read_stl(&bytes).unwrap(), expected);
 }
 
 fn read_ascii_stl(mut input: &str) -> Result<Vec<Point>> {
