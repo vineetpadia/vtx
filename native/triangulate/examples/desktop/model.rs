@@ -15,6 +15,7 @@ use crate::{dxf_drawing, fbx_mesh, gltf_mesh, ifc_mesh, obj, ply, solidworks, th
 
 type Point = [f32; 3];
 type Triangle = [u32; 3];
+const MATERIAL_COLOR_SAMPLES: usize = 128;
 
 pub const FORMATS: &[&str] = &[
     "stl", "obj", "ply", "glb", "gltf", "fbx", "step", "stp", "p21", "3mf", "sldprt", "sldasm",
@@ -83,6 +84,7 @@ pub struct Texture {
 }
 
 pub struct Part {
+    pub step: Option<std::sync::Arc<triangulate::analytic::Placement>>,
     pub source_positions: Option<wgpu::Buffer>,
     pub transparent: bool,
     pub positions: wgpu::Buffer,
@@ -135,6 +137,7 @@ impl Scene {
 
 #[derive(Default)]
 struct Style<'a> {
+    step: Option<std::sync::Arc<triangulate::analytic::Placement>>,
     unlit: bool,
     transparent: bool,
     material: Option<&'a gltf_mesh::Appearance>,
@@ -158,7 +161,18 @@ struct Builder<'a> {
     placements: Vec<super::explode::PlacementBatch>,
 }
 
+struct UploadedVertices {
+    positions: wgpu::Buffer,
+    colors: Option<wgpu::Buffer>,
+    count: usize,
+    bounds: (Point, Point),
+}
+
 fn point_bounds(points: &[Point]) -> Result<(Point, Point)> {
+    point_bounds_iter(points.iter().copied())
+}
+
+fn point_bounds_iter(points: impl Iterator<Item = Point>) -> Result<(Point, Point)> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for point in points {
@@ -216,7 +230,7 @@ impl Uploader {
         if let Some(colors) = style.colors.filter(|colors| !colors.is_empty()) {
             let mut sum = [0.; 3];
             let mut count = 0.;
-            for color in colors.iter().step_by(colors.len().div_ceil(128)) {
+            for color in colors.iter().step_by(colors.len().div_ceil(MATERIAL_COLOR_SAMPLES)) {
                 for axis in 0..3 { sum[axis] += f32::from(color[axis]); }
                 count += 1.;
             }
@@ -611,6 +625,7 @@ impl Builder<'_> {
         self.scene.parts.push(Part {
             source_positions: None,
             transparent: false,
+            step: None,
             positions: gpu.buffer(&bytes, wgpu::BufferUsages::VERTEX)?,
             indices: None,
             material,
@@ -806,9 +821,40 @@ impl Builder<'_> {
         }
         let bounds = Instant::now();
         let (min, max) = point_bounds(points)?;
-        let bounds_ms = bounds.elapsed().as_secs_f64() * 1000.0;
+        self.scene.upload_ms += bounds.elapsed().as_secs_f64() * 1000.0;
         let gpu = self.uploader.get()?;
         let start = Instant::now();
+        let positions = gpu.buffer(bytemuck::cast_slice(points), wgpu::BufferUsages::VERTEX)?;
+        let colors = style
+            .colors
+            .map(|rgba| {
+                if rgba.len() != points.len() {
+                    return Err("Invalid vertex colors".into());
+                }
+                gpu.buffer(bytemuck::cast_slice(rgba), wgpu::BufferUsages::STORAGE)
+            })
+            .transpose()?;
+        self.scene.upload_ms += start.elapsed().as_secs_f64() * 1000.0;
+        self.finish_mesh(
+            UploadedVertices { positions, colors, count: points.len(), bounds: (min, max) },
+            triangle_count,
+            move |mirrored| gpu.index_buffer(triangle_count, batches, mirrored),
+            cloud,
+            style,
+        )
+    }
+
+    fn finish_mesh(
+        &mut self,
+        vertices: UploadedVertices,
+        triangle_count: usize,
+        index_buffer: impl FnOnce(bool) -> Result<wgpu::Buffer> + Clone,
+        cloud: bool,
+        style: Style,
+    ) -> Result<()> {
+        let gpu = self.uploader.get()?;
+        let start = Instant::now();
+        let UploadedVertices { positions, colors, count: point_count, bounds: (min, max) } = vertices;
         let instances = if style.instances.is_empty() {
             self.include_bounds(min, max)?;
             None
@@ -843,7 +889,7 @@ impl Builder<'_> {
                 .filter(|(_, mirrored)| !mirrored)
                 .count() as u32;
             let mirrored_indices = if positive_count != 0 && positive_count < count {
-                Some(gpu.index_buffer(triangle_count, batches.clone(), true)?)
+                Some(index_buffer.clone()(true)?)
             } else {
                 None
             };
@@ -868,29 +914,19 @@ impl Builder<'_> {
                 bounds,
             })
         };
-        let positions = gpu.buffer(bytemuck::cast_slice(points), wgpu::BufferUsages::VERTEX)?;
         let indices = if triangle_count == 0 {
             None
         } else {
             let mirrored = instances
                 .as_ref()
                 .is_some_and(|batch| batch.positive_count == 0);
-            Some(gpu.index_buffer(triangle_count, batches, mirrored)?)
+            Some(index_buffer(mirrored)?)
         };
-        let colors = style
-            .colors
-            .map(|rgba| {
-                if rgba.len() != points.len() {
-                    return Err("Invalid vertex colors".into());
-                }
-                gpu.buffer(bytemuck::cast_slice(rgba), wgpu::BufferUsages::STORAGE)
-            })
-            .transpose()?;
         let coordinates = style
             .texture_uv
             .or_else(|| style.material.map(|material| material.uv.as_slice()));
         let uv = match (coordinates, style.texture) {
-            (Some(coordinates), Some(_)) if coordinates.len() == points.len() => Some(gpu.buffer(
+            (Some(coordinates), Some(_)) if coordinates.len() == point_count => Some(gpu.buffer(
                 bytemuck::cast_slice(coordinates),
                 wgpu::BufferUsages::STORAGE,
             )?),
@@ -909,12 +945,13 @@ impl Builder<'_> {
         let count = if indices.is_some() {
             triangle_count * 3
         } else {
-            points.len()
+            point_count
         };
         let copies = instances.as_ref().map_or(1, |batch| batch.count as usize);
         self.scene.parts.push(Part {
             source_positions: None,
             transparent: style.transparent,
+            step: style.step,
             positions,
             indices,
             material,
@@ -930,7 +967,7 @@ impl Builder<'_> {
         } else {
             self.scene.triangles += (count / 3) * copies;
         }
-        self.scene.upload_ms += bounds_ms + start.elapsed().as_secs_f64() * 1000.0;
+        self.scene.upload_ms += start.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
@@ -983,6 +1020,7 @@ impl Builder<'_> {
             source_positions: None,
             transparent: false,
             positions,
+            step: None,
             indices: Some(indices),
             material,
             count,
@@ -1159,6 +1197,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                         )?;
                         builder.scene.parts.push(Part {
                             source_positions: Some(positions.clone()),
+                            step: None,
                             transparent: false,
                             positions: corners,
                             indices: None,
@@ -1359,35 +1398,94 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         }
         "stp" | "step" | "p21" => {
             let triangulate::triangulate::Triangulated { mesh, stats, meters_per_unit, .. } =
-                triangulate::triangulate::triangulate_step(fs::read(path)?);
+                triangulate::triangulate::triangulate_step_with_geometry(fs::read(path)?);
             builder.scene.meters_per_unit = meters_per_unit;
-            let points: Vec<Point> = mesh
-                .verts
-                .iter()
-                .map(|vertex| {
-                    [
-                        vertex.pos.x as f32,
-                        vertex.pos.y as f32,
-                        vertex.pos.z as f32,
-                    ]
-                })
-                .collect();
-            let triangles: Vec<Triangle> = mesh
-                .triangles
-                .iter()
-                .map(|face| [face.verts.x, face.verts.y, face.verts.z])
-                .collect();
-            let colors: Option<Vec<[u8; 4]>> = mesh.has_colors.then(|| {
-                mesh.verts
-                    .iter()
-                    .map(|vertex| {
-                        let [r, g, b] = [vertex.color.x, vertex.color.y, vertex.color.z]
-                            .map(|v| (v * 255.0).round() as u8);
-                        [r, g, b, 255]
-                    })
-                    .collect()
-            });
             builder.scene.issues = stats.num_errors + stats.num_panics;
+            // Stream each original range straight into staging, including single-body files.
+            let (verts, faces, has_colors) = (&mesh.verts, &mesh.triangles, mesh.has_colors);
+            let upload = |builder: &mut Builder<'_>,
+                          vertices: std::ops::Range<usize>,
+                          triangles: std::ops::Range<usize>,
+                          style: Style<'_>| -> Result<()> {
+                let faces = &faces[triangles];
+                if faces.is_empty() {
+                    return Ok(());
+                }
+                let base = u32::try_from(vertices.start)?;
+                let verts = &verts[vertices];
+                if verts.is_empty() {
+                    return Err("Invalid mesh vertex count".into());
+                }
+                let gpu = builder.uploader.get()?;
+                let start = Instant::now();
+                let mut bounds = Ok(([0.; 3], [0.; 3]));
+                let positions = gpu.buffer_with(
+                    verts.len() * std::mem::size_of::<Point>(),
+                    wgpu::BufferUsages::VERTEX,
+                    |mapped| {
+                        let out: &mut [Point] = bytemuck::cast_slice_mut(mapped);
+                        bounds = point_bounds_iter(out.iter_mut().zip(verts).map(|(dst, vertex)| {
+                            let p = &vertex.pos;
+                            let point = [p.x as f32, p.y as f32, p.z as f32];
+                            *dst = point;
+                            point
+                        }));
+                    },
+                )?;
+                let bounds = bounds?;
+                // bind_material only needs its usual evenly spaced samples; the storage
+                // buffer still receives every source color, in original vertex order.
+                let mut samples = [[0u8; 4]; MATERIAL_COLOR_SAMPLES];
+                let mut sample_count = 0;
+                let colors = if has_colors {
+                    let stride = verts.len().div_ceil(samples.len());
+                    Some(gpu.buffer_with(
+                        verts.len() * 4,
+                        wgpu::BufferUsages::STORAGE,
+                        |mapped| {
+                            let out: &mut [[u8; 4]] = bytemuck::cast_slice_mut(mapped);
+                            let rgba = |i: usize| {
+                                let c = &verts[i].color;
+                                let [r, g, b] = [c.x, c.y, c.z].map(|v| (v * 255.0).round() as u8);
+                                [r, g, b, 255]
+                            };
+                            for i in (0..verts.len()).step_by(stride) {
+                                samples[sample_count] = rgba(i);
+                                sample_count += 1;
+                            }
+                            for (i, dst) in out.iter_mut().enumerate() {
+                                *dst = rgba(i);
+                            }
+                        },
+                    )?)
+                } else {
+                    None
+                };
+                builder.scene.upload_ms += start.elapsed().as_secs_f64() * 1000.0;
+                builder.finish_mesh(
+                    UploadedVertices { positions, colors, count: verts.len(), bounds },
+                    faces.len(),
+                    |mirrored| {
+                        debug_assert!(!mirrored); // STEP placements are already baked into the mesh.
+                        gpu.buffer_with(
+                            faces.len() * std::mem::size_of::<Triangle>(),
+                            wgpu::BufferUsages::INDEX,
+                            |mapped| {
+                                let out: &mut [Triangle] = bytemuck::cast_slice_mut(mapped);
+                                for (dst, face) in out.iter_mut().zip(faces) {
+                                    let v = &face.verts;
+                                    *dst = [v.x - base, v.y - base, v.z - base];
+                                }
+                            },
+                        )
+                    },
+                    false,
+                    Style {
+                        colors: has_colors.then_some(&samples[..sample_count]),
+                        ..style
+                    },
+                )
+            };
             if mesh.bodies.len() > 1 {
                 let mut bodies = mesh.bodies;
                 bodies.sort_unstable_by_key(|body| (body.entity, body.placement));
@@ -1396,17 +1494,12 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                     if !body.name.trim().is_empty() {
                         builder.scene.parts_review.labels.insert(id, body.name.replace('/', "∕"));
                     }
-                    let vertices = body.vertices;
-                    let base = u32::try_from(vertices.start)?;
-                    let local: Vec<_> = triangles[body.triangles].iter()
-                        .map(|triangle| triangle.map(|index| index - base))
-                        .collect();
-                    builder.triangle_part(
-                        &points[vertices.clone()],
-                        &local,
-                        false,
+                    upload(
+                        &mut builder,
+                        body.vertices,
+                        body.triangles,
                         Style {
-                            colors: colors.as_ref().map(|colors| &colors[vertices]),
+                            step: body.analytic,
                             instances: &super::explode::IDENTITY,
                             components: Some(&[id]),
                             ..Default::default()
@@ -1414,12 +1507,12 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                     )?;
                 }
             } else {
-                builder.triangle_part(
-                    &points,
-                    &triangles,
-                    false,
+                upload(
+                    &mut builder,
+                    0..verts.len(),
+                    0..faces.len(),
                     Style {
-                        colors: colors.as_deref(),
+                        step: mesh.bodies.into_iter().next().and_then(|b| b.analytic),
                         ..Default::default()
                     },
                 )?;

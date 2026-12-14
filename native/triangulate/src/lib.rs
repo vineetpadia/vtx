@@ -1,3 +1,4 @@
+pub mod analytic;
 pub mod mesh;
 pub mod stats;
 pub mod surface;

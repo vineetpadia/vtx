@@ -1,4 +1,33 @@
+mod analysis;
+mod analysis_csv;
+mod analysis_view;
+mod clearance;
+mod geometry;
+mod health;
+mod heatmap;
+mod sampling;
+mod spatial;
+mod step_geometry;
 mod camera;
+mod comparison;
+mod report;
+mod undo;
+mod tabs;
+#[cfg(all(test, windows))]
+mod workspace_test;
+mod bom;
+mod dimensions;
+mod symbols;
+mod pin_cache;
+mod properties;
+mod gizmo;
+mod capture;
+mod orientation;
+mod recent;
+mod selection;
+mod settings;
+mod preferences;
+mod theme;
 mod cad_import;
 mod edges;
 mod explode;
@@ -24,11 +53,11 @@ mod vec3;
 // A surface pick must use the literal pointer pixel, never an edge-snapped
 // candidate left over from measurement or automatic edge discovery.
 fn edge_pick_enabled(tools: &ui::Tools) -> bool {
-    tools.mode == ui::Mode::Edge && !placing_point(tools)
+    (tools.mode == ui::Mode::Edge || tools.smart_edges()) && !placing_point(tools) && !tools.inspect_surface()
 }
 
 fn canvas_pick_enabled(tools: &ui::Tools) -> bool {
-    tools.measure || tools.edge_discovery || placing_point(tools)
+    tools.measure || tools.edge_discovery || placing_point(tools) || tools.inspect_surface()
 }
 
 /// A click places a markup note or picks the face for a section cut.
@@ -38,7 +67,8 @@ fn placing_point(tools: &ui::Tools) -> bool {
 
 /// Point measurement picks surfaces, so it shows no edge hover.
 fn hover_allowed(tools: &ui::Tools) -> bool {
-    !tools.measure || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter)
+    tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
+        && (!tools.measure || tools.smart_edges() || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +300,7 @@ enum PickKind {
     Hover(edges::Candidate),
     /// A canvas click, with the edge it may select.
     Click(ui::PickContext, Option<edges::Candidate>),
+    Menu([u32; 2]),
 }
 
 /// Pointer interaction with the canvas: the hover edge search, surface
@@ -278,6 +309,8 @@ enum PickKind {
 struct Interaction {
     /// Where the left button went down, until it is released.
     press: Option<PhysicalPosition<f64>>,
+    right_press: Option<PhysicalPosition<f64>>,
+    menu_at: Option<[u32; 2]>,
     /// A click to pick at the next frame, and whether it adds to the selection.
     click: Option<([u32; 2], bool)>,
     pick: Option<(picking::Pending, PickKind)>,
@@ -304,6 +337,8 @@ impl Interaction {
     fn cancel_pick(&mut self) {
         self.pick = None;
         self.click = None;
+        self.menu_at = None;
+        self.right_press = None;
     }
 
     fn hover_pick(&self) -> bool {
@@ -375,6 +410,8 @@ struct Viewer {
     dragging: Option<MouseButton>,
     modifiers: ModifiersState,
     navigation: navigation::Settings,
+    applied: Option<settings::Preferences>,
+    settings_due: Instant,
     middle_clicks: navigation::Clicks,
     first_frame: Option<Instant>,
     /// While the window is still hidden: when to reveal it at the latest.
@@ -383,6 +420,9 @@ struct Viewer {
     maximize_on_reveal: bool,
     ui: Option<ui::Ui>,
     ui_repaint: Option<Instant>,
+    capture: capture::Capture,
+    workspace: tabs::Workspace,
+    journal: undo::Journal,
     name: String,
     scene_dirty: bool,
     picker: Option<picking::Picker>,
@@ -489,12 +529,17 @@ impl Viewer {
             dragging: None,
             modifiers: ModifiersState::empty(),
             navigation: navigation::Settings::load(),
+            applied: None,
+            settings_due: Instant::now() + Duration::from_secs(1),
             middle_clicks: navigation::Clicks::default(),
             first_frame: None,
             reveal,
             maximize_on_reveal: rect.is_some_and(|rect| rect.maximized),
             ui,
             ui_repaint: None,
+            capture: Default::default(),
+            workspace: Default::default(),
+            journal: Default::default(),
             name: "Open a model".into(),
             scene_dirty: true,
             picker: None,
@@ -506,6 +551,44 @@ impl Viewer {
             #[cfg(windows)]
             snapshot: None,
         })
+    }
+
+    fn sync_settings(&mut self) -> Option<bool> {
+        let ui = self.ui.as_mut()?;
+        let now = Instant::now();
+        let store = &mut ui.tools.preferences.store;
+        if now >= self.settings_due {
+            self.settings_due = now + Duration::from_secs(1);
+            let error = store.error().map(str::to_owned);
+            store.poll();
+            if error.as_deref() != store.error() { self.window.request_redraw(); }
+        }
+        let old = self.applied.as_ref();
+        if old == Some(store.prefs()) { return None; }
+        let prefs = store.prefs().clone();
+        if old.is_none_or(|p| p.dark != prefs.dark) {
+            let theme = if prefs.dark { winit::window::Theme::Dark } else { winit::window::Theme::Light };
+            self.window.set_theme(Some(theme));
+            theme::apply(&ui.ctx, prefs.dark);
+        }
+        if old.is_none_or(|p| (p.background, p.dark) != (prefs.background, prefs.dark)) {
+            self.camera.light_background = prefs.light_background();
+        }
+        if old.is_none_or(|p| p.orthographic != prefs.orthographic) { self.camera.orthographic = prefs.orthographic; }
+        if old.is_none_or(|p| p.edges != prefs.edges) { self.camera.edges = prefs.edges; }
+        if old.is_none_or(|p| p.display_style != prefs.display_style) { self.camera.style = prefs.display_style; }
+        if old.is_none_or(|p| (p.rotate_speed,p.reverse_wheel,p.zoom_center) != (prefs.rotate_speed,prefs.reverse_wheel,prefs.zoom_center)) {
+            if old.is_some() { self.navigation = navigation::Settings::load(); }
+            if let Some(value) = prefs.rotate_speed { self.navigation.rotate_speed = value; }
+            if let Some(value) = prefs.reverse_wheel { self.navigation.reverse_wheel = value; }
+            if let Some(value) = prefs.zoom_center { self.navigation.zoom_about_center = value; }
+        }
+        ui.tools.apply_units(&prefs);
+        let watch = old.is_none_or(|p| p.auto_reload != prefs.auto_reload).then_some(prefs.auto_reload);
+        self.applied = Some(prefs);
+        self.scene_dirty = true;
+        self.window.request_redraw();
+        watch
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -574,7 +657,7 @@ impl Viewer {
     }
 
     fn aspect(&self) -> f32 {
-        self.config.width as f32 / self.config.height as f32
+        camera::aspect(self.navigation_size())
     }
 
     /// Frame the whole model in view.
@@ -622,10 +705,20 @@ impl Viewer {
         let visibility = self.scene.as_ref().map_or(0, |scene| scene.parts_review.visibility_revision());
         let placing = self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick));
         let (aspect, surface_size) = (self.aspect(), self.size());
+        self.observe();
         let ui_frame = match &mut self.ui {
             Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, surface_size, &self.name)),
             None => None,
         };
+        if let (Some(ui),Some(scene)) = (&mut self.ui,&self.scene) {
+            let tools=&mut ui.tools;
+            let active = tools.analyzing() && self.camera.explode == 0.;
+            let workspace=&self.workspace;
+            let other = tools.analysis.reference().and_then(|tab| workspace.reference(tab));
+            let busy = tools.analysis.busy();
+            self.scene_dirty |= tools.analysis.tick(active,scene,other,scene.meters_per_unit.or(tools.source_units),&self.renderer,&ui.ctx);
+            if busy && !tools.analysis.busy() { self.window.request_redraw(); }
+        }
         if self.scene.as_ref().is_some_and(|scene| scene.parts_review.visibility_revision() != visibility) {
             self.parts_visibility_changed();
         }
@@ -647,7 +740,16 @@ impl Viewer {
             .uploader
             .device
             .create_command_encoder(&Default::default());
-        if self.scene_dirty || !self.renderer.present_cached(&mut encoder, &view) {
+        self.observe();
+        let comparison_tab = self.ui.as_ref().and_then(|ui| ui.tools.bar.compare);
+        let workspace = &mut self.workspace;
+        if let (Some((compare, other)), Some(scene), Some(ui)) = (comparison_tab.and_then(|i| workspace.comparison_pair(i)), &self.scene, &self.ui) {
+            let bar = &ui.tools.bar;
+            if self.scene_dirty || !compare.present_cached(&self.renderer.uploader.queue, &mut encoder, &view, surface_size, &bar.options) {
+                compare.draw(&self.renderer, &view, surface_size, scene, other, &self.camera, &bar.options);
+                self.scene_dirty = false;
+            }
+        } else if self.scene_dirty || !self.renderer.present_cached(&mut encoder, &view) {
             self.renderer.draw(
                 &mut encoder,
                 &view,
@@ -687,16 +789,22 @@ impl Viewer {
                 .get(&egui::ViewportId::ROOT)
                 .map(|v| v.repaint_delay)
                 .unwrap_or(std::time::Duration::MAX);
+            let uploader = &self.renderer.uploader;
+            let calculating = self.scene.as_ref().is_some_and(|scene| ui.tools.properties.tick(scene, &uploader.device, &uploader.queue));
+            let delay = if calculating || ui.tools.analysis.busy() { delay.min(Duration::from_millis(50)) } else { delay };
             self.ui_repaint =
                 (delay < std::time::Duration::from_secs(2)).then(|| Instant::now() + delay);
             ui.finish(&self.window, frame);
         }
+        if self.comparing() { return Ok(()); }
         // egui's hit regions reflect the current pointer only after this
         // frame. Recheck a move once, without scheduling an idle hover loop.
         if std::mem::take(&mut self.interaction.hover_recheck) {
             self.queue_hover(std::time::Duration::ZERO, false);
         }
-        if let Some((at, additive)) = self.interaction.click.take().filter(|_| self.scene.is_some()) {
+        if let Some(at) = self.interaction.menu_at.take() {
+            self.interaction.pick = self.begin_pick(at).map(|p| (p, PickKind::Menu(at)));
+        } else if let Some((at, additive)) = self.interaction.click.take().filter(|_| self.scene.is_some()) {
             let context = ui::PickContext {
                 camera: self.camera.clone(),
                 size: self.size(),
@@ -813,6 +921,7 @@ impl Viewer {
     }
 
     fn parts_visibility_changed(&mut self) {
+        if let Some(ui) = &mut self.ui { ui.tools.selection.invalidate(); }
         self.interaction.invalidate_view();
         self.interaction.hover_due = None;
         if let Some(ui) = &mut self.ui {
@@ -836,6 +945,7 @@ impl Viewer {
             ui.tools.indexing = false;
         }
         if !canvas_pick_enabled(&ui.tools)
+            && !matches!(interaction.pick, Some((_, PickKind::Menu(_))))
             && (interaction.feature_job.is_some() || interaction.pick.is_some() || ui.tools.pending)
         {
             interaction.feature_job = None;
@@ -866,7 +976,9 @@ impl Viewer {
             interaction.feature_job = None;
             match result {
                 Ok(index) => {
+                    let selected = scene.parts_review.state().selected();
                     ui.tools.set_index(index, scene);
+                    self.scene_dirty |= selected != scene.parts_review.state().selected();
                     if interaction.hover_at.is_some() {
                         interaction.hover_due = Some(Instant::now());
                     }
@@ -888,9 +1000,10 @@ impl Viewer {
         let Some((pending, _)) = &self.interaction.pick else {
             return;
         };
-        let point = match pending.poll(&self.renderer.uploader.device) {
+        let Some(scene) = self.scene.as_ref() else { self.interaction.cancel_pick(); return };
+        let hit = match pending.poll_hit(&self.renderer.uploader.device, scene) {
             Ok(None) => return,
-            Ok(Some(point)) => point,
+            Ok(Some(hit)) => hit,
             Err(error) => {
                 self.interaction.pick = None;
                 if let Some(ui) = &mut self.ui {
@@ -901,6 +1014,7 @@ impl Viewer {
                 return;
             }
         };
+        let point = hit.map(|h| h.point);
         let kind = self.interaction.pick.take().map(|(_, kind)| kind);
         let size = self.size();
         if let (Some(kind), Some(ui), Some(scene)) = (kind, &mut self.ui, &self.scene) {
@@ -927,6 +1041,10 @@ impl Viewer {
                     }
                     return;
                 }
+                PickKind::Menu(at) => {
+                    let pos = egui::pos2(at[0] as f32, at[1] as f32) / ui.ctx.pixels_per_point();
+                    self.scene_dirty |= ui.tools.selection.pick(scene, hit, Some(pos));
+                }
                 PickKind::Click(context, candidate) => {
                     if ui.tools.section && ui.tools.section_pick {
                         let uploader = &self.renderer.uploader;
@@ -936,19 +1054,43 @@ impl Viewer {
                             ui.tools.markup.picked(point, &context.camera, scene);
                         }
                         ui.tools.pending = false;
-                    } else if ui.tools.mode == ui::Mode::Edge
+                    } else if ui.tools.analyzing() && ui.tools.analysis.picking {
+                        if ui.tools.serial == context.serial { ui.tools.analysis.pick(hit); }
+                        ui.tools.pending=false;
+                    } else if ui.tools.inspect_surface() {
+                        if ui.tools.serial == context.serial {
+                            self.scene_dirty |= ui.tools.selection.pick(scene, hit, None);
+                        }
+                        ui.tools.pending = false;
+                    } else if ui.tools.serial != context.serial {
+                        ui.tools.pending = false;
+                    } else if matches!(ui.tools.mode, ui::Mode::Faces | ui::Mode::PointFace)
+                        || (ui.tools.mode == ui::Mode::Smart && candidate.is_none())
+                    {
+                        ui.tools.face_pick(hit, scene);
+                    } else if (ui.tools.mode == ui::Mode::Edge || ui.tools.smart_edges())
                         && ui.tools.index.is_some()
-                        && ui.tools.serial == context.serial
                     {
                         let selected = candidate
                             .filter(|c| edges::visible(c, point, &context.camera, scene))
                             .and_then(|c| {
                                 ui.tools.index.as_ref().map(|index| index.features[c.id].clone())
                             });
-                        ui.tools.select_edge(selected, context.additive);
-                        ui.tools.pending = false;
-                        ui.tools.message.clear();
+                        if !context.additive {
+                            let surface = if selected.is_none() { hit } else { None };
+                            self.scene_dirty |= ui.tools.selection.pick(scene, surface, None);
+                        }
+                        if selected.is_none() && ui.tools.mode == ui::Mode::Smart {
+                            ui.tools.face_pick(hit, scene);
+                        } else {
+                            ui.tools.select_edge(selected, context.additive);
+                            ui.tools.pending = false;
+                            ui.tools.message.clear();
+                        }
                     } else {
+                        if ui.tools.mode == ui::Mode::Edge && !context.additive && ui.tools.serial == context.serial {
+                            self.scene_dirty |= ui.tools.selection.pick(scene, hit, None);
+                        }
                         ui.tools.picked_at(point, &context, scene);
                     }
                 }
@@ -1025,8 +1167,8 @@ impl Viewer {
         }
         rfd::MessageDialog::new()
             .set_parent(&*self.window)
-            .set_title("Unsaved annotations")
-            .set_description("Discard unsaved annotations?")
+            .set_title("Unsaved review")
+            .set_description("Discard unsaved review changes, including notes or saved views?")
             .set_buttons(rfd::MessageButtons::YesNo)
             .show() == rfd::MessageDialogResult::Yes
     }
@@ -1052,7 +1194,8 @@ impl Viewer {
             markup::Action::Save => {
                 let default = format!("{}.vtx-markup.json", model_name(&model));
                 dialog.set_file_name(default).save_file().map(|path| {
-                    tools.markup.save(&model, &path, &markup::Review::capture(camera, scene))
+                    let review = markup::Review::capture_tools(camera, scene, tools);
+                    tools.markup.save(&model, &path, &review)
                         .map(|()| "Review saved.")
                 })
             }
@@ -1060,11 +1203,12 @@ impl Viewer {
                 tools.markup.load(&model, &path, scene).map(|review| {
                     if let Some(review) = review {
                         review.view.restore(camera);
-                        tools.restore_section(review.view.section());
+                        review.restore_tools(tools);
                         scene.parts_review.restore_hidden(scene, &review.hidden_parts);
                         restored = true;
                         "Review loaded."
                     } else {
+                        tools.history.restore(Vec::new());
                         "Annotations loaded."
                     }
                 })
@@ -1074,6 +1218,7 @@ impl Viewer {
             tools.markup.message = result.map_or_else(|error| error.to_string(), str::to_owned);
         }
         if restored {
+            self.journal = Default::default();
             self.parts_visibility_changed();
             self.scene_dirty = true;
         }
@@ -1085,6 +1230,7 @@ struct App {
     proxy: EventLoopProxy<Event>,
     viewer: Option<Viewer>,
     startup: Option<PathBuf>,
+    queued: std::collections::VecDeque<PathBuf>,
     loading: bool,
     fatal: Option<Box<dyn Error>>,
     preview: Option<Preview>,
@@ -1113,14 +1259,11 @@ impl App {
 
     fn open(&mut self, path: PathBuf) {
         if self.loading {
+            if !self.queued.contains(&path) { self.queued.push_back(path); }
             return;
         }
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        if !viewer.confirm_discard_markup() {
-            return;
-        }
+        if self.reuse_tab(&path) { return; }
+        let Some(viewer) = self.viewer.as_mut() else { return; };
         let name = model_name(&path);
         viewer.opening(&name, "Opening");
         let uploader = UploadTarget::ready(viewer.renderer.uploader.clone());
@@ -1132,7 +1275,7 @@ impl App {
     }
 
     fn reload(&mut self, automatic: bool) {
-        if self.loading {
+        if self.loading || self.viewer.as_ref().is_some_and(Viewer::comparing) {
             return;
         }
         let (Some(viewer), Some(path)) = (self.viewer.as_mut(), self.current_file.clone()) else {
@@ -1168,13 +1311,11 @@ impl App {
         let Some(viewer) = &self.viewer else {
             return;
         };
-        let path = rfd::FileDialog::new()
+        let paths = rfd::FileDialog::new()
             .add_filter("Models and drawings", model::FORMATS)
             .set_parent(&*viewer.window)
-            .pick_file();
-        if let Some(path) = path {
-            self.open(path);
-        }
+            .pick_files();
+        if let Some(paths) = paths { self.queued.extend(paths); }
     }
 
     fn reset_watch(&mut self) {
@@ -1205,13 +1346,8 @@ impl App {
         use file_review::Action;
         match action {
             Action::ToggleWatch => {
-                self.watch_enabled = !self.watch_enabled;
-                self.reset_watch();
-                if let Some(viewer) = &mut self.viewer {
-                    if let Some(ui) = &mut viewer.ui {
-                        ui.tools.watch_file = self.watch_enabled;
-                    }
-                    viewer.window.request_redraw();
+                if let Some(ui) = self.viewer.as_mut().and_then(|v| v.ui.as_mut()) {
+                    ui.tools.preferences.store.update(|p| p.auto_reload = !p.auto_reload);
                 }
             }
             Action::Reload => self.reload(false),
@@ -1275,6 +1411,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             trace(format_args!("viewer ready"));
+            self.watch_enabled = viewer.sync_settings().unwrap_or(false);
             self.viewer = Some(viewer);
         }
     }
@@ -1317,9 +1454,8 @@ impl ApplicationHandler<Event> for App {
         };
         self.loading = false;
         let reload = self.reload_in_progress.take();
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
+        let Some(viewer) = self.viewer.as_mut() else { return; };
+        if let Some(ui) = &mut viewer.ui { ui.tools.bar.loading = false; }
         if reload == Some(true) && viewer.ui.as_ref().is_some_and(|ui| ui.tools.markup.unsaved()) {
             self.pending_change = loaded.model_stamp;
             viewer.window.set_title(&format!("VTX  ·  {}", viewer.name));
@@ -1328,6 +1464,11 @@ impl ApplicationHandler<Event> for App {
         }
         match loaded.result {
             Ok(scene) => {
+                if reload.is_none() && viewer.scene.is_some() && viewer.ui.is_some() {
+                    if let Some(path) = self.current_file.take() { viewer.park_for_open(path,self.current_stamp.take()); }
+                }
+                viewer.renderer.set_markers(&[]);
+                viewer.journal = Default::default();
                 viewer.set_activity(ui::Activity::Idle);
                 viewer.window.set_title(&format!("VTX  ·  {}", loaded.name));
                 viewer.name = loaded.name.clone();
@@ -1354,8 +1495,25 @@ impl ApplicationHandler<Event> for App {
                 if let Some(ui) = &mut viewer.ui {
                     let parts_open = ui.tools.parts_open;
                     let markup = same_revision.then(|| std::mem::take(&mut ui.tools.markup));
+                    let history = same_revision.then(|| (std::mem::take(&mut ui.tools.history), ui.tools.source_units, ui.tools.inches));
+                    let mut recent = std::mem::take(&mut ui.tools.recent);
+                    let preferences = std::mem::take(&mut ui.tools.preferences);
+                    let prefs = preferences.store.prefs();
+                    if reload.is_none() {
+                        viewer.camera.style = prefs.display_style;
+                        viewer.camera.section_volume = Default::default();
+                        if prefs.remember_files { recent.remember(&loaded.path); }
+                    }
                     ui.tools = ui::Tools::default();
-                    ui.tools.watch_file = self.watch_enabled;
+                    ui.tools.apply_units(prefs);
+                    if let Some((mut measurements, source, inches)) = history {
+                        measurements.clear_current();
+                        ui.tools.history = measurements;
+                        ui.tools.source_units = source;
+                        ui.tools.inches = inches;
+                    }
+                    ui.tools.preferences = preferences;
+                    ui.tools.recent = recent;
                     ui.tools.parts_open = parts_open;
                     if review_section {
                         if let Some(plane) = review_plane {
@@ -1367,6 +1525,10 @@ impl ApplicationHandler<Event> for App {
                         ui.tools.markup.placing = false;
                     } else {
                         ui.tools.markup.set_model(loaded.path, loaded.model_stamp);
+                        if let Some((pins, units, _)) = pin_cache::load(&ui.tools.markup) {
+                            ui.tools.history.restore(pins);
+                            ui.tools.source_units = units;
+                        }
                     }
                 }
                 if let Some(old) = old_scene.filter(|_| restore_camera) {
@@ -1395,6 +1557,8 @@ impl ApplicationHandler<Event> for App {
                 if let (Some(hot), Some(path)) = (&mut self.hot, &self.current_file) {
                     hot.loaded(path, viewer);
                 }
+                viewer.refresh_tabs();
+                viewer.observe();
                 viewer.reveal_now();
                 if self.watch_enabled {
                     self.reset_watch();
@@ -1413,6 +1577,12 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() { return; }
+        if let Some(watch) = self.viewer.as_mut().and_then(Viewer::sync_settings) {
+            self.watch_enabled = watch;
+            self.reset_watch();
+        }
+        let automatic = self.viewer.as_ref().and_then(|v| v.applied.as_ref()).is_some_and(|p| p.auto_check);
         if let Some(viewer) = &mut self.viewer {
             if viewer.reveal.is_some_and(|at| at <= Instant::now()) {
                 viewer.reveal_now();
@@ -1422,6 +1592,11 @@ impl ApplicationHandler<Event> for App {
             if viewer.reveal.is_none() {
                 hot.persist(viewer, self.current_file.as_deref());
             }
+        }
+        // Serialize imports so a group of dropped files cannot start competing GPU uploads.
+        while !self.loading {
+            let Some(path) = self.queued.pop_front() else { break };
+            self.open(path);
         }
         if self.pending_change.is_some() {
             self.reload(true);
@@ -1434,7 +1609,7 @@ impl ApplicationHandler<Event> for App {
             .as_mut()
             .and_then(|v| v.ui.as_mut())
             .is_some_and(|ui| std::mem::take(&mut ui.update_check));
-        if first_view && (self.updater.automatic_due() || manual) {
+        if first_view && (manual || (automatic && self.updater.automatic_due())) {
             let proxy = self.proxy.clone();
             self.updater.check(manual, move |notice| {
                 let _ = proxy.send_event(Event::Update(notice));
@@ -1447,7 +1622,7 @@ impl ApplicationHandler<Event> for App {
             .and_then(|v| v.ui.as_mut())
             .is_some_and(|ui| std::mem::take(&mut ui.update_restart));
         if restart {
-            if self.viewer.as_ref().is_some_and(|v| !v.confirm_discard_markup()) {
+            if self.viewer.as_ref().is_some_and(|v| !v.confirm_all()) {
                 return;
             }
             let args = self
@@ -1469,8 +1644,17 @@ impl ApplicationHandler<Event> for App {
         let mut deadline = None;
         if let Some(viewer) = &mut self.viewer {
             if viewer.ui.is_some() {
-                viewer.poll_features();
-                viewer.poll_pick();
+                if !viewer.comparing() {
+                    viewer.poll_features();
+                    viewer.poll_pick();
+                }
+                if viewer.capture.busy() {
+                    let ui = viewer.ui.as_mut().unwrap();
+                    if let Some(status) = viewer.capture.poll(&viewer.renderer.uploader.device, &ui.ctx) {
+                        ui.tools.notice = Some((status, Instant::now() + Duration::from_secs(3)));
+                        viewer.window.request_redraw();
+                    }
+                }
                 if viewer.ui.as_ref().is_some_and(|ui| !hover_allowed(&ui.tools)) {
                     viewer.interaction.cancel_hover(None);
                 }
@@ -1483,7 +1667,7 @@ impl ApplicationHandler<Event> for App {
                 // coarse poll would dominate hover latency.
                 deadline = if viewer.interaction.pick.is_some() {
                     Some(Instant::now() + Duration::from_millis(2))
-                } else if viewer.interaction.feature_job.is_some() {
+                } else if viewer.interaction.feature_job.is_some() || viewer.capture.busy() {
                     Some(Instant::now() + Duration::from_millis(8))
                 } else {
                     [viewer.ui_repaint, viewer.interaction.hover_due].iter().flatten().min().copied()
@@ -1502,7 +1686,9 @@ impl ApplicationHandler<Event> for App {
         }
         let reveal = self.viewer.as_ref().and_then(|v| v.reveal);
         let hot = self.hot.as_ref().and_then(hot::Hot::deadline);
-        let deadline = [deadline, self.updater.deadline(), reveal, hot].iter().flatten().min().copied();
+        let settings = self.viewer.as_ref().filter(|v| v.ui.is_some()).map(|v| v.settings_due);
+        let update = automatic.then(|| self.updater.deadline()).flatten();
+        let deadline = [deadline, update, reveal, hot, settings].iter().flatten().min().copied();
         event_loop.set_control_flow(deadline.map_or(
             winit::event_loop::ControlFlow::Wait,
             winit::event_loop::ControlFlow::WaitUntil,
@@ -1522,6 +1708,19 @@ impl ApplicationHandler<Event> for App {
             return;
         };
         if viewer.window.id() != id {
+            return;
+        }
+        if matches!(event, WindowEvent::CloseRequested) {
+            if !viewer.confirm_all() { return; }
+            event_loop.exit();
+            viewer.window.set_visible(false);
+            viewer.interaction.reset();
+            cad_import::shutdown();
+            if self.preview.is_none() {
+                if let Err(error) = self.updater.apply_on_exit(false, Vec::new()) {
+                    eprintln!("VTX: {error}");
+                }
+            }
             return;
         }
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
@@ -1544,30 +1743,22 @@ impl ApplicationHandler<Event> for App {
                 ) {
                     viewer.dragging = None;
                     viewer.interaction.press = None;
+                    viewer.interaction.right_press = None;
                 }
                 return;
             }
         }
         match event {
-            WindowEvent::CloseRequested => {
-                if !viewer.confirm_discard_markup() {
-                    return;
-                }
-                cad_import::shutdown();
-                if self.preview.is_none() {
-                    if let Err(error) = self.updater.apply_on_exit(false, Vec::new()) {
-                        eprintln!("VTX: {error}");
-                    }
-                }
-                event_loop.exit();
-            }
             WindowEvent::DroppedFile(path) => {
                 if self.preview.is_none() {
                     self.open(path)
                 }
             }
             WindowEvent::Resized(size) => viewer.resize(size),
-            WindowEvent::RedrawRequested => match viewer.redraw() {
+            WindowEvent::RedrawRequested => match {
+                if let Some(ui)=&mut viewer.ui { ui.tools.bar.loading=self.loading; }
+                viewer.redraw()
+            } {
                 Ok(()) => (),
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                     viewer.resize(viewer.window.inner_size());
@@ -1583,6 +1774,59 @@ impl ApplicationHandler<Event> for App {
             {
                 use winit::keyboard::{Key, NamedKey};
                 if self.preview.is_none() {
+                    let key = event.logical_key.as_ref();
+                    let command = viewer.modifiers.control_key() || viewer.modifiers.super_key();
+                    if viewer.comparing() {
+                        match key {
+                            Key::Named(NamedKey::Escape) => self.tab_action(tabs::Action::Finish),
+                            Key::Character(k) if !command && k.eq_ignore_ascii_case("f") => viewer.frame_scene(),
+                            _ => (),
+                        }
+                        return;
+                    }
+                    if command && !viewer.modifiers.alt_key() {
+                        if let Some(ui) = &viewer.ui {
+                            let bar = &ui.tools.bar;
+                            let n = bar.names.len();
+                            let shift = viewer.modifiers.shift_key();
+                            let action = match key {
+                                Key::Named(NamedKey::Tab) if n > 1 => Some(tabs::Action::Select((bar.active + if shift {n-1} else {1}) % n)),
+                                Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(tabs::Action::Close(bar.active)),
+                                Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(tabs::Action::Undo(shift)),
+                                Key::Character(k) if k.eq_ignore_ascii_case("y") => Some(tabs::Action::Undo(true)),
+                                _ => None,
+                            };
+                            if let Some(action) = action { self.tab_action(action); return; }
+                        }
+                    }
+                    if let (Some(ui), Some(scene), Key::Character(key)) = (&mut viewer.ui, &viewer.scene, event.logical_key.as_ref()) {
+                        use selection::Action::*;
+                        let modifiers = viewer.modifiers;
+                        let key = key.to_ascii_lowercase();
+                        if modifiers.shift_key() && !modifiers.alt_key() && (modifiers.control_key() || modifiers.super_key()) {
+                            ui.tools.capture = match key.as_str() {
+                                "c" => Some(capture::Request::Copy),
+                                "s" => Some(capture::Request::Save),
+                                _ => None,
+                            };
+                        } else if !modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER | ModifiersState::ALT) {
+                            let selected = scene.parts_review.state().selected().is_some();
+                            let action = match key.as_str() {
+                                "h" if modifiers.shift_key() => Some(Restore),
+                                "h" if selected => Some(Hide),
+                                "i" if selected => Some(Isolate),
+                                "t" if selected => Some(Transparent),
+                                "f" if selected => Some(Focus),
+                                "n" => Some(Normal),
+                                _ => None,
+                            };
+                            if action.is_some() {
+                                ui.tools.selection.action = action;
+                                viewer.window.request_redraw();
+                                return;
+                            }
+                        }
+                    }
                     use file_review::Action;
                     let action = match event.logical_key.as_ref() {
                         Key::Character(key) if key.eq_ignore_ascii_case("r")
@@ -1602,6 +1846,10 @@ impl ApplicationHandler<Event> for App {
                     == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
                 {
                     if let Some(ui) = &mut viewer.ui {
+                        if ui.tools.selection.dismiss() { viewer.window.request_redraw(); return; }
+                        ui.tools.selection.invalidate();
+                        if let Some(scene) = &viewer.scene { scene.parts_review.select(scene, None); }
+                        ui.tools.analysis.picking = false;
                         ui.tools.measure = false;
                         ui.tools.section = false;
                         ui.tools.section_pick = false;
@@ -1622,7 +1870,7 @@ impl ApplicationHandler<Event> for App {
                     if shortcut == Shortcut::Measure && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
                         ui.tools.markup.placing = false;
-                        ui.tools.measure = !ui.tools.measure;
+                        ui.tools.toggle_measure();
                         viewer.window.request_redraw();
                     } else if shortcut == Shortcut::Section && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
@@ -1653,10 +1901,18 @@ impl ApplicationHandler<Event> for App {
                         self.choose_and_open();
                     } else if shortcut == Shortcut::Edges {
                         viewer.camera.edges = !viewer.camera.edges;
+                        let edges = viewer.camera.edges;
+                        if let Some(ui) = &mut viewer.ui { ui.tools.preferences.store.update(|p| p.edges = edges); }
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
                     } else if shortcut == Shortcut::Background {
                         viewer.camera.light_background = !viewer.camera.light_background;
+                        let light = viewer.camera.light_background;
+                        if let Some(ui) = &mut viewer.ui {
+                            ui.tools.preferences.store.update(|p| p.background = if light == !p.dark {
+                                settings::Background::Theme
+                            } else if light { settings::Background::Light } else { settings::Background::Dark });
+                        }
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
                     } else if shortcut == Shortcut::Details {
@@ -1717,6 +1973,27 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if viewer.comparing() && button != MouseButton::Middle { return; }
+                if state.is_pressed() && viewer.ui.as_mut().is_some_and(|ui| ui.tools.selection.dismiss()) {
+                    viewer.window.request_redraw();
+                    if button == MouseButton::Left { return; }
+                }
+                if button == MouseButton::Right && viewer.ui.is_some() {
+                    if state.is_pressed() {
+                        viewer.interaction.right_press = viewer.cursor;
+                    } else if let (Some(start), Some(end)) = (viewer.interaction.right_press.take(), viewer.cursor) {
+                        if (start.x - end.x).hypot(start.y - end.y) < 5.
+                            && viewer.scene.as_ref().is_some_and(|s| !s.plan_view && s.raster_size.is_none())
+                        {
+                            let ui = viewer.ui.as_mut().unwrap();
+                            viewer.interaction.cancel_pick();
+                            viewer.interaction.cancel_hover(Some(&mut ui.tools));
+                            ui.tools.cancel_pending();
+                            viewer.interaction.menu_at = Some(viewer.pixel(end));
+                            viewer.window.request_redraw();
+                        }
+                    }
+                }
                 if button == MouseButton::Left && viewer.ui.is_some() {
                     if state == ElementState::Pressed {
                         viewer.interaction.press = viewer.cursor;
@@ -1746,7 +2023,7 @@ impl ApplicationHandler<Event> for App {
                         {
                             viewer.interaction.click = Some((viewer.pixel(end), viewer.modifiers.control_key()));
                             if let Some(ui) = &mut viewer.ui {
-                                if !ui.tools.measure && !placing_point(&ui.tools) {
+                                if !ui.tools.measure && !placing_point(&ui.tools) && !ui.tools.inspect_surface() {
                                     if ui.tools.mode != ui::Mode::Edge {
                                         ui.tools.clear();
                                     }
@@ -1814,7 +2091,7 @@ impl ApplicationHandler<Event> for App {
                     .filter(|_| viewer.dragging.is_some())
                 {
                     if let Some(scene) = viewer.scene.as_ref() {
-                        let size = viewer.window.inner_size();
+                        let size = viewer.navigation_size();
                         let delta = [
                             (position.x - previous.x) as f32,
                             (position.y - previous.y) as f32,
@@ -1823,16 +2100,12 @@ impl ApplicationHandler<Event> for App {
                             Some(navigation::Drag::Orbit) => {
                                 viewer.camera.orbit(delta, viewer.navigation.rotate_speed)
                             }
-                            Some(navigation::Drag::Pan) => viewer.camera.pan_by(
-                                delta,
-                                scene.diameter,
-                                [size.width, size.height],
-                            ),
+                            Some(navigation::Drag::Pan) => viewer.camera.pan_by(delta, scene.diameter, size),
                             Some(navigation::Drag::Zoom) => viewer.camera.zoom_at(
                                 -delta[1] * 0.01,
                                 None,
                                 scene.diameter,
-                                [size.width, size.height],
+                                size,
                             ),
                             Some(navigation::Drag::Roll) => {
                                 viewer.camera.roll(delta[0], viewer.navigation.rotate_speed)
@@ -1851,17 +2124,19 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
                 };
                 if let Some(scene) = &viewer.scene {
-                    let size = viewer.window.inner_size();
-                    let anchor = if viewer.navigation.zoom_about_center {
-                        None
-                    } else {
-                        viewer.cursor.map(|p| [p.x as f32, p.y as f32])
+                    let size = viewer.navigation_size();
+                    let anchor = if viewer.navigation.zoom_about_center { None } else {
+                        let offset = (viewer.config.width - size[0]) as f32;
+                        viewer.cursor.map(|p| {
+                            let x=p.x as f32;
+                            [if x>=offset {x-offset} else {x}, p.y as f32]
+                        })
                     };
                     viewer.camera.zoom_at(
                         viewer.navigation.wheel_exponent(lines),
                         anchor,
                         scene.diameter,
-                        [size.width, size.height],
+                        size,
                     );
                 }
                 viewer.scene_dirty = true;
@@ -1874,7 +2149,30 @@ impl ApplicationHandler<Event> for App {
             _ => (),
         }
         if let Some(viewer) = &mut self.viewer {
+            if let Some(action) = viewer.ui.as_mut().and_then(|ui| ui.tools.bar.action.take()) {
+                self.tab_action(action);
+                return;
+            }
             viewer.markup_action();
+            let size = viewer.size();
+            if let Some(ui) = &mut viewer.ui {
+                if let Some(path) = ui.tools.recent_open.take() {
+                    self.open(path);
+                    return;
+                }
+                if let (Some(pdf), Some(scene)) = (ui.tools.report.take(), &viewer.scene) {
+                    if let Err(error) = viewer.capture.report(pdf, &viewer.renderer, scene, &viewer.camera, size, &viewer.name, &ui.tools) {
+                        ui.tools.notice = Some((error.to_string(), Instant::now() + Duration::from_secs(4)));
+                        viewer.window.request_redraw();
+                    }
+                }
+                if let (Some(request), Some(scene)) = (ui.tools.capture.take(), &viewer.scene) {
+                    if let Err(error) = viewer.capture.start(request, &viewer.renderer, scene, &viewer.camera, size) {
+                        ui.tools.notice = Some((error.to_string(), Instant::now() + Duration::from_secs(3)));
+                        viewer.window.request_redraw();
+                    }
+                }
+            }
             if let Some(action) = viewer.ui.as_mut().and_then(|ui| ui.tools.file_action.take()) {
                 self.file_action(action);
                 return;
@@ -1961,24 +2259,34 @@ pub fn run() -> Result<()> {
         builder.with_dpi_aware(false);
     }
     let event_loop = builder.build()?;
-    let mut app = App {
-        proxy: event_loop.create_proxy(),
-        viewer: None,
-        startup,
-        loading: false,
-        fatal: None,
-        preview,
-        updater: updates::Controller::default(),
-        current_file: None,
-        current_stamp: None,
-        reload_in_progress: None,
-        watch_enabled: false,
-        watch: None,
-        watch_generation: 0,
-        pending_change: None,
-        folder_scan: false,
-        hot,
-    };
+    let mut app = App::new(event_loop.create_proxy(), startup, hot, preview);
+    if app.hot.is_none() && app.preview.is_none() {
+        app.queued.extend(args.map(PathBuf::from));
+    }
     event_loop.run_app(&mut app)?;
     app.fatal.map_or(Ok(()), Err)
+}
+
+impl App {
+    fn new(proxy: EventLoopProxy<Event>, startup: Option<PathBuf>, hot: Option<hot::Hot>, preview: Option<Preview>) -> Self {
+        Self {
+            proxy,
+            viewer: None,
+            startup,
+            queued: Default::default(),
+            loading: false,
+            fatal: None,
+            preview,
+            updater: updates::Controller::default(),
+            current_file: None,
+            current_stamp: None,
+            reload_in_progress: None,
+            watch_enabled: false,
+            watch: None,
+            watch_generation: 0,
+            pending_change: None,
+            folder_scan: false,
+            hot,
+        }
+    }
 }

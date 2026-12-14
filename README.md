@@ -12,13 +12,22 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 
 ## Features
 
-- **Measure:** select lines and curves; compare edge gaps, lengths, and angles. Measure point distances, XYZ offsets, diameters, and radii, with snapping and mm/inch display.
-- **Section:** slice along X, Y, or Z with hatched, body-colored cut faces. Flip the cut or look straight at it.
+- **Tabs and comparison:** open up to six models in one window. With two or more tabs, **Compare** offers synchronized side-by-side views, overlay and rendered-image differences. This is a visual check, not a CAD geometry diff.
+- **Review history:** undo or redo camera, section, visibility, annotation and pin edits per document. **Views → Saved views** stores named inspection states.
+- **Measure:** click two faces for plane separation or angle, or select points, edges, curves and holes. Pin on-model dimensions from History and save them with **Annotate → Save as**.
+- **Analyze:** inspect mesh health, sample wall thickness, check component clearance and compare surfaces against a second open revision. Export CSV results. See [analysis scope and accuracy](docs/INSTALL.md#analyze-geometry).
+- **STEP measurements:** recognized edges and planar faces use original analytic geometry when the match is unambiguous. Measure identifies the source or fallback used.
+- **Properties:** inspect bounding dimensions, draw a bounding box, and calculate mesh surface area, volume, centroid and density-based mass for the whole model or a selected component.
+- **Inspector:** Parts, Explode, Measure, Section, Properties, Analyze and Annotate share one left panel. Switch tools in the toolbar or close the panel for a full-width view.
+- **Section:** slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
 - **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. Use **Assemble** to return them to their original positions.
-- **Parts** highlights, hides, or isolates assembly components.
-- **Annotate** adds text callouts. Save the current camera, section, explosion, component visibility, and notes in a `.vtx-markup.json` review file.
+- **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
+- **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
+- **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
+- **Capture:** copy a clean viewport image or save a PNG from **Settings**. **Recent files** is in the same panel.
+- **Annotate:** add numbered pins, choose colors and callout shapes, and resolve or reopen notes. Save an editable `.vtx-markup.json` review, or export a PDF or annotated PNG.
 - **File review** reloads the current model while keeping your view. Enable auto-reload or browse neighboring files from the toolbar menu.
-- **Clear CAD views:** white background, edge outlines, supported colors, transparency, and labels. Standard views and orthographic projection.
+- **Display modes:** original colors, monochrome, component colors and X-ray. Use a single section with caps or an uncapped slab or box.
 - **Familiar navigation:** SolidWorks-style mouse controls and zoom toward the pointer.
 - **3D models and 2D drawings:** SolidWorks, STEP, STL, OBJ, PLY, glTF/GLB, FBX, 3MF, IFC, and DXF. IGES through an optional extension.
 - **Local viewing:** no model uploads or separate CAD application required.
@@ -42,7 +51,7 @@ Openly licensed examples: [model sources and credits](docs/media/SOURCES.md). Vi
 
 ## Controls
 
-Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits. Click an edge to measure; **Ctrl-click** a second to compare. **Esc** clears tools.
+Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click an edge to measure; **Ctrl-click** a second to compare. **Esc** clears tools.
 
 [Build from source](docs/DEVELOPMENT.md) · [Benchmarks](docs/BENCHMARKS.md) · [Release notes](docs/RELEASE_NOTES.md) · [Explorer preview setup](native/windows-preview/README.md)
 

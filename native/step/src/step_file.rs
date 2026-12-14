@@ -1,4 +1,4 @@
-use memchr::{memchr, memchr2, memchr_iter};
+use memchr::{memchr, memchr2, memmem};
 use log::warn;
 
 #[cfg(feature = "rayon")]
@@ -20,7 +20,7 @@ impl<'a> StepFile<'a> {
         let blocks = Self::into_blocks(&data);
         let data_start = blocks.iter()
             .position(|b| b == b"DATA;")
-            .unwrap_or(0) + 1;
+            .map_or(0, |i| i + 1);
         let data_end = blocks.iter()
             .skip(data_start)
             .position(|b| b == b"ENDSEC;")
@@ -75,46 +75,31 @@ impl<'a> StepFile<'a> {
         Self(out)
     }
 
-    /// Flattens a STEP file, removing comments and whitespace
+    /// Remove comments and whitespace outside STEP strings.
     pub fn strip_flatten(data: &[u8]) -> Vec<u8> {
-        // Files without slashes need no comment handling. Compact independent
-        // blocks concurrently and concatenate in file order.
         #[cfg(feature = "rayon")]
-        if data.len() >= 2 * 1024 * 1024 && memchr(b'/', data).is_none() {
-            let chunks: Vec<Vec<u8>> = data.par_chunks(1024 * 1024)
-                .map(|chunk| {
-                    let mut compact = vec![0; chunk.len()];
-                    let mut len = 0;
-                    for &byte in chunk {
-                        compact[len] = byte;
-                        len += usize::from(!byte.is_ascii_whitespace());
-                    }
-                    compact.truncate(len);
-                    compact
-                })
-                .collect();
-                return repair_legacy_text(chunks.concat());
-        }
-
-        let mut out = Vec::with_capacity(data.len());
-        let mut i = 0;
-        while i < data.len() {
-            match data[i] {
-                b'/' => if i + 1 < data.len() && data[i + 1] == b'*' {
-                    for j in memchr_iter(b'/', &data[i + 2..]) {
-                        if data[i + j + 1] == b'*' {
-                            i += j + 2;
-                            break;
-                        }
-                    }
-                }
-                // TODO: don't skip whitespace inside of strings
-                c if c.is_ascii_whitespace() => (),
-                c => out.push(c),
+        if data.len() >= 2 * 1024 * 1024 && memmem::find(data, b"/*").is_none() {
+            // Without comments, quote parity gives each chunk's initial state.
+            // Never split a run of apostrophes: a doubled quote is one escape.
+            const CHUNK: usize = 1024 * 1024;
+            let mut chunks = Vec::new();
+            let mut rest = data;
+            let mut quoted = false;
+            while rest.len() > CHUNK {
+                let mut end = CHUNK;
+                while rest.get(end) == Some(&b'\'') { end += 1; }
+                let (chunk, tail) = rest.split_at(end);
+                chunks.push((chunk, quoted));
+                quoted ^= memchr::memchr_iter(b'\'', chunk).count() % 2 != 0;
+                rest = tail;
             }
-            i += 1;
+            chunks.push((rest, quoted));
+            let compacted: Vec<_> = chunks.into_par_iter()
+                .map(|(chunk, quoted)| compact::<false>(chunk, quoted))
+                .collect();
+            return repair_legacy_text(compacted.concat());
         }
-        repair_legacy_text(out)
+        repair_legacy_text(compact::<true>(data, false))
     }
 
     /// Splits a STEP file into individual blocks.  The input must be pre-processed
@@ -154,7 +139,7 @@ impl<'a> StepFile<'a> {
     /// unit is declared or when declarations disagree; measurements then ask.
     pub fn length_unit(data: &[u8]) -> Option<f64> {
         let mut found: Option<f64> = None;
-        for at in memchr::memmem::find_iter(data, b"LENGTH_UNIT") {
+        for at in memmem::find_iter(data, b"LENGTH_UNIT") {
             let after = &data[at + b"LENGTH_UNIT".len()..];
             if after.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
                 continue;
@@ -205,6 +190,86 @@ impl<'a> StepFile<'a> {
     }
 }
 
+fn compact<const COMMENTS: bool>(data: &[u8], mut quoted: bool) -> Vec<u8> {
+    let mut out = vec![0; data.len()];
+    let mut len = 0;
+    let mut i = 0;
+    while i < data.len() {
+        let byte = data[i];
+        i += 1;
+        if byte == b'\'' {
+            if quoted && data.get(i) == Some(&b'\'') {
+                // The borrowed string parser stops at the first apostrophe.
+                // Keep escaped ones encoded until after entity tokenization.
+                const QUOTE: &[u8] = br"\X2\0027\X0\";
+                i += 1;
+                let needed = len + QUOTE.len() + (data.len() - i);
+                if needed > out.len() { out.resize(needed, 0); }
+                out[len..len + QUOTE.len()].copy_from_slice(QUOTE);
+                len += QUOTE.len();
+                continue;
+            }
+            quoted = !quoted;
+        } else if COMMENTS && byte == b'/' && !quoted && data.get(i) == Some(&b'*') {
+            i += 1;
+            let Some(end) = memmem::find(&data[i..], b"*/") else { break };
+            i += end + 2;
+            continue;
+        }
+        out[len] = byte;
+        len += usize::from(quoted | !byte.is_ascii_whitespace());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Decode a parsed STEP label for display, never before tokenizing the entity.
+/// Leave malformed Unicode runs intact, including invalid surrogate pairs.
+pub fn decode_label(mut input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    while let Some(start) = input.find('\\') {
+        out.push_str(&input[..start]);
+        input = &input[start..];
+        let width = if input.starts_with(r"\X2\") {
+            4
+        } else if input.starts_with(r"\X4\") {
+            8
+        } else {
+            out.push('\\');
+            input = input.strip_prefix(r"\\").unwrap_or(&input[1..]);
+            continue;
+        };
+        let payload = &input[4..];
+        let Some(end) = payload.find('\\') else { break };
+        let Some(rest) = payload[end..].strip_prefix(r"\X0\") else {
+            out.push_str(&input[..4 + end]);
+            input = &payload[end..];
+            continue;
+        };
+        if let Some(text) = decode_hex(&payload[..end], width) {
+            out.push_str(&text);
+        } else {
+            out.push_str(&input[..input.len() - rest.len()]);
+        }
+        input = rest;
+    }
+    out.push_str(input);
+    out
+}
+
+fn decode_hex(hex: &str, width: usize) -> Option<String> {
+    if hex.is_empty() || hex.len() % width != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let units = (0..hex.len()).step_by(width).map(|i| &hex[i..i + width]);
+    if width == 4 {
+        let utf16 = units.map(|s| u16::from_str_radix(s, 16).ok()).collect::<Option<Vec<_>>>()?;
+        String::from_utf16(&utf16).ok()
+    } else {
+        units.map(|s| char::from_u32(u32::from_str_radix(s, 16).ok()?)).collect()
+    }
+}
+
 fn repair_legacy_text(bytes: Vec<u8>) -> Vec<u8> {
     // Some exporters write Latin-1 bytes directly in labels. Keep valid
     // UTF-8 spans and promote only the invalid bytes to Unicode.
@@ -236,6 +301,46 @@ pub trait FromEntity<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_preserve_spaces_and_do_not_change_entity_boundaries() {
+        let flat = StepFile::strip_flatten(br"DATA; /* ' ; */
+            #1 = MANIFOLD_SOLID_BREP('  O''Brien / A  B /*;*/ \X2\0027003B\X0\ ', #2);
+            #2 = CLOSED_SHELL('', (#3));
+            #3 = ADVANCED_FACE('it''s (a); face', (#4), #5, .T.); ENDSEC;");
+        let step = StepFile::parse(&flat);
+        let Entity::ManifoldSolidBrep(body) = &step.0[1] else { panic!() };
+        assert_eq!(decode_label(body.name.0), "  O'Brien / A  B /*;*/ '; ");
+        assert_eq!(body.outer.0, 2);
+        assert!(matches!(step.0[2], Entity::ClosedShell(_)));
+        assert!(matches!(step.0[3], Entity::AdvancedFace(_)));
+    }
+
+    #[test]
+    fn unicode_labels_handle_surrogates_and_malformed_runs() {
+        assert_eq!(decode_label(r"Café \X2\4E2DD83DDE00\X0\\X4\0001F52700000041\X0\"), "Café 中😀🔧A");
+        for bad in [r"\X2\AB\X0\", r"\X2\123é567\X0\", r"\X2\D800\X0\",
+                    r"\X4\00110000\X0\", r"\X4\00000041", r"\X2\ZZZZ\X0\"] {
+            assert_eq!(decode_label(bad), bad);
+        }
+        let flat = StepFile::strip_flatten(b"'unterminated");
+        assert_eq!(StepFile::parse(&flat).0.len(), 1);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parallel_flatten_preserves_strings_and_doubled_quotes_across_chunks() {
+        let prefix = b"DATA; #1 = MANIFOLD_SOLID_BREP('A'";
+        let mut data = vec![b' '; 1024 * 1024 - prefix.len()];
+        data.extend_from_slice(prefix);
+        data.extend_from_slice(b"' B  C/D', #2); ENDSEC;");
+        data.resize(2 * 1024 * 1024, b' ');
+        let flat = StepFile::strip_flatten(&data);
+        assert_eq!(flat, compact::<true>(&data, false));
+        let step = StepFile::parse(&flat);
+        let Entity::ManifoldSolidBrep(body) = &step.0[1] else { panic!() };
+        assert_eq!(decode_label(body.name.0), "A' B  C/D");
+    }
 
     #[test]
     fn legacy_face_labels_and_quoted_semicolons_keep_face_entities() {

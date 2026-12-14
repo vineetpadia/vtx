@@ -13,6 +13,7 @@ use step::{
 };
 use crate::{
     Error,
+    analytic::{Geometry, Placement, Span, Trace},
     curve::Curve,
     mesh, mesh::{Mesh, Triangle},
     stats::Stats,
@@ -99,6 +100,10 @@ fn transform_stack_roots<'a>(transform_stack: &TransformStack<'a>) -> Vec<Repres
 }
 
 pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
+    triangulate_inner(s, false)
+}
+
+fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
     let colors = surface_colors(s);
 
     // Store a map of parent -> (child, transform)
@@ -204,7 +209,7 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
             |(mut mesh, mut stats), (id, placements)| {
                 let v_start = mesh.verts.len();
                 let t_start = mesh.triangles.len();
-                let style = FaceStyle { colors: &colors, inherited: surface_color(&colors, id.0) };
+                let style = FaceStyle { capture, colors: &colors, inherited: surface_color(&colors, id.0) };
                 let name = match &s[*id] {
                     Entity::ManifoldSolidBrep(b) => {
                         closed_shell(s, b.outer, &mut mesh, &mut stats, style);
@@ -227,6 +232,8 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
                     },
                 };
 
+                let source = capture.then(|| std::sync::Arc::new(
+                    Geometry::collect(s, std::mem::take(&mut mesh.traces))));
                 // Copy the untransformed body for each later placement, then
                 // transform the original in place for the first one.
                 let (v_end, t_end) = (mesh.verts.len(), mesh.triangles.len());
@@ -254,7 +261,10 @@ pub fn triangulate(s: &StepFile) -> (Mesh, Stats) {
                     }
                     if t_start != t_end {
                         mesh.bodies.push(mesh::PlacedBody {
-                            entity: id.0, name: name.to_owned(), placement, vertices, triangles,
+                            entity: id.0, name: step::step_file::decode_label(name), placement, vertices, triangles,
+                            analytic: source.as_ref().map(|g| std::sync::Arc::new(Placement {
+                                geometry: g.clone(), matrix: mat,
+                            })),
                         });
                     }
                 }
@@ -294,13 +304,22 @@ pub struct Triangulated {
 /// Flattens, parses and triangulates STEP file contents. The input is
 /// dropped once flattened, before the larger parse and mesh allocations.
 pub fn triangulate_step(input: impl AsRef<[u8]>) -> Triangulated {
+    triangulate_step_inner(input, false)
+}
+
+/// Same single parse as `triangulate_step`, with body-local measurement provenance.
+pub fn triangulate_step_with_geometry(input: impl AsRef<[u8]>) -> Triangulated {
+    triangulate_step_inner(input, true)
+}
+
+fn triangulate_step_inner(input: impl AsRef<[u8]>, capture: bool) -> Triangulated {
     let start = std::time::Instant::now();
     let flat = StepFile::strip_flatten(input.as_ref());
     drop(input);
     let flattened = start.elapsed();
     let step = StepFile::parse(&flat);
     let parsed = start.elapsed();
-    let (mesh, stats) = triangulate(&step);
+    let (mesh, stats) = triangulate_inner(&step, capture);
     Triangulated {
         mesh,
         stats,
@@ -374,7 +393,7 @@ fn direction(s: &StepFile, a: Direction) -> DVec3 {
                p.direction_ratios[2])
 }
 
-fn axis2_placement_3d(s: &StepFile, t: Id<Axis2Placement3d_>) -> (DVec3, DVec3, DVec3) {
+pub(crate) fn axis2_placement_3d(s: &StepFile, t: Id<Axis2Placement3d_>) -> (DVec3, DVec3, DVec3) {
     let a = s.entity(t).expect("Could not get Axis2Placement3d");
     let location = cartesian_point(s, a.location);
     let (axis, ref_direction) = placement_axes(
@@ -402,6 +421,7 @@ fn placement_axes(axis: Option<DVec3>, ref_direction: Option<DVec3>) -> (DVec3, 
 
 #[derive(Clone, Copy)]
 struct FaceStyle<'a> {
+    capture: bool,
     colors: &'a SurfaceColors,
     inherited: Option<DVec3>,
 }
@@ -458,8 +478,11 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
     for face in faces {
         let start = mesh.verts.len();
         let triangles = mesh.triangles.len();
+        let mut trace = style.capture.then(|| Trace {
+            face: face.0, vertices: 0, edges: Vec::new(), closed: true,
+        });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || advanced_face(s, face.cast(), mesh, stats)));
+            || advanced_face(s, face.cast(), mesh, stats, trace.as_mut())));
         if !matches!(result, Ok(Ok(()))) {
             match result {
                 Ok(Err(err)) => {
@@ -475,6 +498,11 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
             mesh.triangles.truncate(triangles);
             continue;
         }
+        if let Some(mut trace) = trace {
+            trace.vertices = mesh.verts.len() - start;
+            if triangles == mesh.triangles.len() || !trace.closed { trace.edges.clear(); }
+            if trace.vertices > 0 { mesh.traces.push(trace); }
+        }
         let color = style.with_item(face.0).inherited;
         mesh.has_colors |= color.is_some();
         for vertex in &mut mesh.verts[start..] {
@@ -484,7 +512,7 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
 }
 
 fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
-                 stats: &mut Stats) -> Result<(), Error>
+                 stats: &mut Stats, mut trace: Option<&mut Trace>) -> Result<(), Error>
 {
     stats.num_faces += 1;
     let Some(face) = s.entity(f) else {
@@ -514,7 +542,7 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     let v_start = mesh.verts.len();
     let mut num_pts = 0;
     for b in &face.bounds {
-        let bound_contours = face_bound(s, *b)?;
+        let bound_contours = face_bound(s, *b, num_pts as u32, trace.as_deref_mut())?;
 
         match bound_contours.len() {
             // We should always have non-zero items in the contour
@@ -725,7 +753,8 @@ fn control_points_2d(s: &StepFile, rows: &Vec<Vec<CartesianPoint>>) -> Vec<Vec<D
         .collect()
 }
 
-fn face_bound(s: &StepFile, b: FaceBound) -> Result<Vec<DVec3>, Error> {
+fn face_bound(s: &StepFile, b: FaceBound, first: u32,
+              mut trace: Option<&mut Trace>) -> Result<Vec<DVec3>, Error> {
     let (bound, orientation) = match &s[b] {
         Entity::FaceBound(b) => (b.bound, b.orientation),
         Entity::FaceOuterBound(b) => (b.bound, b.orientation),
@@ -733,9 +762,21 @@ fn face_bound(s: &StepFile, b: FaceBound) -> Result<Vec<DVec3>, Error> {
     };
     match &s[bound] {
         Entity::EdgeLoop(e) => {
-            let mut d = edge_loop(s, &e.edge_list)?;
-            if !orientation {
-                d.reverse()
+            let start = trace.as_ref().map_or(0, |v| v.edges.len());
+            let mut d = edge_loop(s, &e.edge_list, trace.as_deref_mut())?;
+            if !orientation { d.reverse(); }
+            if let Some(trace) = trace {
+                trace.closed &= d.first() == d.last();
+                let spans = &mut trace.edges[start..];
+                if !orientation { spans.reverse(); }
+                let mut next = first;
+                for (_, span) in spans.iter_mut() {
+                    span.first = next;
+                    next += span.segments;
+                    span.last = next;
+                }
+                // The duplicate final vertex of each loop is removed above.
+                if let Some((_, span)) = spans.last_mut() { span.last = first; }
             }
             Ok(d)
         },
@@ -748,18 +789,24 @@ fn face_bound(s: &StepFile, b: FaceBound) -> Result<Vec<DVec3>, Error> {
     }
 }
 
-fn edge_loop(s: &StepFile, edge_list: &[OrientedEdge])
+fn edge_loop(s: &StepFile, edge_list: &[OrientedEdge], mut trace: Option<&mut Trace>)
     -> Result<Vec<DVec3>, Error>
 {
     let mut out = Vec::new();
     for (i, e) in edge_list.iter().enumerate() {
         // Remove the last item from the list, since it's the beginning
         // of the following list (hopefully)
-        if i > 0 {
-            out.pop();
-        }
+        let previous = if i > 0 { out.pop() } else { None };
         let edge = s.entity(*e).expect("Could not get OrientedEdge");
         let o = edge_curve(s, edge.edge_element.cast(), edge.orientation)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            // The renderer tolerates broken loops. Their synthetic closing
+            // segments must never be interpreted as valid STEP geometry.
+            trace.closed &= i == 0 || previous.as_ref() == o.first();
+            trace.edges.push((edge.edge_element.0, Span {
+                first: 0, last: 0, segments: o.len().saturating_sub(1) as u32,
+            }));
+        }
         out.extend(o.into_iter());
     }
     Ok(out)
@@ -782,6 +829,7 @@ fn edge_curve(s: &StepFile, e: EdgeCurve, orientation: bool) -> Result<Vec<DVec3
 fn curve(s: &StepFile, edge_curve: &ap214::EdgeCurve_,
          curve_id: ap214::Curve, orientation: bool) -> Result<Curve, Error>
 {
+    let curve_id = crate::analytic::unwrap_curve(s, curve_id).ok_or(Error::UnknownCurveType)?;
     Ok(match &s[curve_id] {
         Entity::Circle(c) => {
             let (location, axis, ref_direction) = axis2_placement_3d(s, c.position.cast());
@@ -844,12 +892,6 @@ fn curve(s: &StepFile, edge_curve: &ap214::EdgeCurve_,
             );
             Curve::NURBSCurve(SampledCurve::new(curve))
         },
-        Entity::SurfaceCurve(v) => {
-            curve(s, edge_curve, v.curve_3d, orientation)?
-        },
-        Entity::SeamCurve(v) => {
-            curve(s, edge_curve, v.curve_3d, orientation)?
-        },
         // The Line type ignores pnt / dir and just uses u and v
         Entity::Line(_) => Curve::new_line(),
         e => {
@@ -859,7 +901,7 @@ fn curve(s: &StepFile, edge_curve: &ap214::EdgeCurve_,
     })
 }
 
-fn vertex_point(s: &StepFile, v: Vertex) -> DVec3 {
+pub(crate) fn vertex_point(s: &StepFile, v: Vertex) -> DVec3 {
     cartesian_point(s,
         s.entity(v.cast::<VertexPoint_>())
             .expect("Could not get VertexPoint")

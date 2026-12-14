@@ -1,5 +1,48 @@
 use super::model::Scene;
 use nalgebra_glm as glm;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayStyle {
+    #[default]
+    Original,
+    Monochrome,
+    Components,
+    XRay,
+}
+
+impl DisplayStyle {
+    pub const ALL: [Self;4] = [Self::Original, Self::Monochrome, Self::Components, Self::XRay];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original colors", Self::Monochrome => "Monochrome",
+            Self::Components => "Colors by component", Self::XRay => "X-ray",
+        }
+    }
+}
+
+/// Additional restrictions on the retained half-space, in world units.
+/// A zero camera.clip disables the whole volume, including during face picks.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum SectionVolume {
+    #[default]
+    Plane,
+    Slab { thickness: f32 },
+    Box { min: [f32; 3], max: [f32; 3] },
+}
+
+impl SectionVolume {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Plane => true,
+            Self::Slab { thickness } => thickness.is_finite() && thickness > 0.,
+            Self::Box { min, max } => (0..3).all(|i| {
+                min[i].is_finite() && max[i].is_finite() && min[i] <= max[i]
+            }),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Camera {
@@ -10,6 +53,8 @@ pub struct Camera {
     pub cad_lighting: bool,
     pub pan: [f32; 3],
     pub clip: [f32; 4],
+    pub style: DisplayStyle,
+    pub section_volume: SectionVolume,
     pub orthographic: bool,
     pub explode: f32,
     pub legacy_explode: bool,
@@ -33,6 +78,8 @@ impl Default for Camera {
             cad_lighting: !classic,
             pan: [0.; 3],
             clip: [0.; 4],
+            style: DisplayStyle::default(),
+            section_volume: SectionVolume::default(),
             orthographic: false,
             explode: 0.,
             legacy_explode: false,
@@ -40,6 +87,85 @@ impl Default for Camera {
     }
 }
 impl Camera {
+    pub fn style_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let before = self.style;
+        ui.separator();
+        for style in DisplayStyle::ALL {
+            if ui.selectable_value(&mut self.style, style, style.label()).clicked() {
+                ui.close();
+            }
+        }
+        before != self.style
+    }
+
+    pub fn section_controls(&mut self, ui: &mut egui::Ui, scene: &Scene) -> bool {
+        use SectionVolume::*;
+        let before = self.section_volume;
+        let [lo, hi] = scene.exploded_bounds(self.explode, self.legacy_explode);
+        let span = (0..3).map(|i| hi[i] - lo[i]).fold(0., f32::max).max(f32::EPSILON);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.section_volume, Plane, "Single cut");
+            let slab = matches!(before, Slab { .. });
+            let boxed = matches!(before, Box { .. });
+            if ui.selectable_label(slab, "Slab").clicked() && !slab {
+                let [x, y, z, _] = self.clip;
+                let [a, b] = super::section::projection_bounds(scene, self, [x, y, z]);
+                let depth = if b > a { b - a } else { span };
+                self.section_volume = Slab { thickness: depth * 0.2 };
+            }
+            if ui.selectable_label(boxed, "Box").clicked() && !boxed {
+                self.section_volume = Box {
+                    min: lo,
+                    max: [0, 1, 2].map(|i| hi[i] - (hi[i] - lo[i]) * 0.2),
+                };
+            }
+        });
+        let (scale, unit) = scene.meters_per_unit.map_or((1., "model units"), |m| (m * 1000., "mm"));
+        match &mut self.section_volume {
+            Plane => (),
+            Slab { thickness } => {
+                ui.label(format!("Thickness ({unit})"));
+                let mut value = f64::from(*thickness) * scale;
+                let extent = f64::from(span) * scale;
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 92.).max(64.);
+                    if ui.add(egui::Slider::new(&mut value, extent * 1e-5..=extent * 2.)
+                        .logarithmic(true).max_decimals(6)).changed() {
+                        *thickness = (value / scale) as f32;
+                    }
+                });
+                ui.small("Uncapped · thickness extends into the kept side. Flip to reverse.");
+            }
+            Box { min, max } => {
+                ui.label(format!("Box limits · min / max ({unit})"));
+                for (i, axis) in ["X", "Y", "Z"].iter().copied().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(axis);
+                        let edit = |ui: &mut egui::Ui, end: &mut f32, low: f32, high: f32| {
+                            let mut value = f64::from(*end) * scale;
+                            if ui.add(egui::DragValue::new(&mut value)
+                                .speed(f64::from((hi[i] - lo[i]).max(span * 1e-5)) * scale / 500.)
+                                .range(f64::from(low) * scale..=f64::from(high) * scale)
+                                .max_decimals(6)).changed() {
+                                *end = (value / scale) as f32;
+                            }
+                        };
+                        let (low, high) = (lo[i].min(min[i]), hi[i].max(max[i]));
+                        edit(ui, &mut min[i], low, max[i]);
+                        edit(ui, &mut max[i], min[i], high);
+                    });
+                }
+                if ui.button("Fit box to model").clicked() {
+                    *min = lo;
+                    *max = hi;
+                }
+                ui.small("Uncapped · keep the part of the cut inside this box. Drag limits or click to type.");
+            }
+        }
+        self.section_volume != before
+    }
+
     /// A model point in view space after the framing scale, and its
     /// perspective divisor (1 in orthographic views).
     pub fn view_point(&self, point: [f32; 3], scene: &Scene, aspect: f32) -> (glm::Vec3, f32) {
@@ -67,12 +193,45 @@ impl Camera {
         self.project(point.map(|v| v as f32), scene, size)
             .map(|p| p.map(f64::from))
     }
-    /// Signed distance past the section plane (positive is cut away), when
-    /// a section is on.
+    /// Extra GPU clip parameters, also part of the screen-edge cache key.
+    pub(super) fn volume_params(&self) -> [f32; 8] {
+        if self.clip[..3] == [0.; 3] {
+            return [0.; 8];
+        }
+        match self.section_volume {
+            SectionVolume::Plane => [0.; 8],
+            SectionVolume::Slab { thickness } => [0., 0., 0., thickness, 0., 0., 0., 1.],
+            SectionVolume::Box { min, max } => [min[0], min[1], min[2], 0., max[0], max[1], max[2], 2.],
+        }
+    }
+    /// Evaluate each half-space separately: an edge can enter through one
+    /// face and leave through another, even with both endpoints outside.
+    pub(super) fn cut_distances(&self, p: [f64; 3]) -> impl Iterator<Item = f64> {
+        let [x, y, z, offset] = self.clip.map(f64::from);
+        let mut d = [0.; 7];
+        let mut count = 0;
+        if [x, y, z] != [0.; 3] {
+            d[0] = x * p[0] + y * p[1] + z * p[2] - offset;
+            count = 1;
+            match self.section_volume {
+                SectionVolume::Plane => (),
+                SectionVolume::Slab { thickness } => {
+                    d[1] = -d[0] - f64::from(thickness);
+                    count = 2;
+                }
+                SectionVolume::Box { min, max } => {
+                    for i in 0..3 {
+                        d[1 + i] = f64::from(min[i]) - p[i];
+                        d[4 + i] = p[i] - f64::from(max[i]);
+                    }
+                    count = 7;
+                }
+            }
+        }
+        IntoIterator::into_iter(d).take(count)
+    }
     pub fn beyond_cut(&self, p: [f64; 3]) -> Option<f64> {
-        self.clip[..3].iter().any(|v| *v != 0.).then(|| {
-            (0..3).map(|i| f64::from(self.clip[i]) * p[i]).sum::<f64>() - f64::from(self.clip[3])
-        })
+        self.cut_distances(p).reduce(f64::max)
     }
     pub fn clipped(&self, p: [f64; 3]) -> bool {
         self.beyond_cut(p).is_some_and(|d| d > 0.)
@@ -170,8 +329,19 @@ impl Camera {
         if self.explode > 0. {
             self.pan = [0, 1, 2].map(|axis| bounds[0][axis] * 0.5 + bounds[1][axis] * 0.5 - scene.center[axis]);
         }
+        self.frame_zoom(scene, bounds, aspect, 8.);
+    }
+    /// Center a model-space region without changing orientation or projection.
+    pub fn fit_bounds(&mut self, scene: &Scene, bounds: [[f32; 3]; 2], aspect: f32) {
+        if !aspect.is_finite() || aspect <= 0. || !bounds.iter().flatten().all(|x| x.is_finite()) {
+            return;
+        }
+        self.pan = [0, 1, 2].map(|a| bounds[0][a] * 0.5 + bounds[1][a] * 0.5 - scene.center[a]);
+        // Small selections may need the full interactive zoom range.
+        self.frame_zoom(scene, bounds, aspect, 30.);
+    }
+    fn frame_zoom(&mut self, scene: &Scene, bounds: [[f32; 3]; 2], aspect: f32, mut high: f32) {
         let mut low = 0.;
-        let mut high = 8.;
         for _ in 0..24 {
             let zoom = (low + high) * 0.5;
             self.zoom = zoom;
@@ -196,6 +366,80 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_settings_round_trip_and_reject_invalid_limits() {
+        assert_eq!(Camera::default().style, DisplayStyle::Original);
+        assert_eq!(Camera::default().section_volume, SectionVolume::Plane);
+        let settings = (DisplayStyle::XRay, SectionVolume::Box { min: [-1.; 3], max: [1.; 3] });
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<(DisplayStyle, SectionVolume)>(&json).unwrap(), settings);
+        assert!(settings.1.valid());
+        assert!(!SectionVolume::Box { min: [0.; 3], max: [-1.; 3] }.valid());
+        for thickness in [0., -1., f32::INFINITY, f32::NAN] {
+            assert!(!SectionVolume::Slab { thickness }.valid());
+        }
+    }
+
+    #[test]
+    fn oblique_slab_is_measured_along_the_unit_normal() {
+        let n = std::f32::consts::FRAC_1_SQRT_2;
+        let camera = Camera {
+            clip: [n, n, 0., 1.],
+            section_volume: SectionVolume::Slab { thickness: 2. },
+            ..Default::default()
+        };
+        assert_eq!(camera.beyond_cut([0.; 3]), Some(-1.));
+        assert!(!camera.clipped([10., -10., 20.]));
+        assert!(camera.clipped([1., 1., 0.]));
+        assert!(camera.clipped([-1., -1., 0.]));
+    }
+
+    #[test]
+    fn fit_bounds_centers_and_frames_rotated_selections() {
+        let scene = Scene {
+            explosion: None,
+            parts_review: Default::default(),
+            raster_size: None,
+            curves: Vec::new(),
+            meters_per_unit: None,
+            bounds: [[0.; 3], [100.; 3]],
+            parts: Vec::new(),
+            center: [50.; 3],
+            diameter: 173.205,
+            triangles: 0,
+            points: 0,
+            lines: 0,
+            plan_view: false,
+            issues: 0,
+            notice: None,
+            retain_saved_preview: false,
+            diagnostics: Vec::new(),
+            upload_ms: 0.,
+            gpu_wait_ms: 0.,
+        };
+        let bounds = [[10., 20., 30.], [20., 28., 36.]];
+        for orthographic in [false, true] {
+            for size in [[640, 480], [320, 640]] {
+                let mut c = Camera { orthographic, ..Camera::default() };
+                let rotation = c.rotation;
+                c.fit_bounds(&scene, bounds, aspect(size));
+                assert_eq!(c.rotation, rotation);
+                assert!(c.zoom > 8. && c.zoom <= 30.);
+                let center = c.project([15., 24., 33.], &scene, size).unwrap();
+                assert_eq!(center, size.map(|v| v as f32 * 0.5));
+                let mut extent = 0_f32;
+                for i in 0..8 {
+                    let corner = [0, 1, 2].map(|a| bounds[(i >> a) & 1][a]);
+                    let p = c.project(corner, &scene, size).unwrap();
+                    for a in 0..2 {
+                        extent = extent.max((p[a] / center[a] - 1.).abs());
+                    }
+                }
+                assert!((extent - 0.84).abs() < 0.0001);
+            }
+        }
+    }
     #[test]
     fn pan_follows_screen_axes_after_free_rotation() {
         let mut c = Camera::default();

@@ -13,7 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use winit::window::Window;
 
-use super::{markup, trace, Viewer};
+use super::{camera::Camera, markup, model::Scene, tabs::Workspace, trace, ui::Tools, Viewer};
 
 const VERSION: u32 = 1;
 /// The longest a hot instance stays hidden waiting for its model. Until it
@@ -25,17 +25,35 @@ const USAGE: &str = "Usage: vtx --hot-in SESSION.json --hot-out SESSION.json [MO
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
-    pub version: u32,
+    version: u32,
+    // Keep the current document at the top level for v1 readers and writers.
+    #[serde(flatten)]
+    current: Tab,
+    window: Option<WindowRect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tabs: Option<Layout>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Layout {
+    pub active: usize,
+    pub parked: Vec<Tab>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Tab {
     pub model: Option<PathBuf>,
-    pub review: Option<markup::Review>,
-    pub edges: bool,
-    pub light_background: bool,
-    pub measure: bool,
-    pub parts_open: bool,
-    pub annotate_open: bool,
-    #[serde(default)]
-    pub(super) annotations: Option<markup::HotNotes>,
-    pub window: Option<WindowRect>,
+    review: Option<markup::Review>,
+    edges: bool,
+    light_background: bool,
+    measure: bool,
+    parts_open: bool,
+    annotate_open: bool,
+    annotations: Option<markup::HotNotes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_part: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transparent: Vec<usize>,
 }
 
 /// Physical pixels: the outer position and the inner size, as last seen
@@ -86,12 +104,21 @@ impl Hot {
             }
             arg = args.next();
         }
-        let session = input.as_deref().and_then(read);
-        let model = model.or_else(|| session.as_ref().and_then(|s| s.model.clone()));
+        let session = input.as_deref().map(read).transpose()?.flatten();
+        if session.as_ref().is_some_and(|s| s.tabs.is_some() && s.current.model.is_none()) {
+            return Err("hot workspace missing active model".into());
+        }
+        let window = session.as_ref().and_then(|s| s.window);
+        // An explicit MODEL may override a single-document session. Never
+        // silently discard a workspace when the incoming path doesn't match.
+        let pending = session.filter(|s| s.current.model.as_deref().is_some_and(|path| {
+            s.tabs.is_some() || model.as_deref().is_none_or(|arg| same_file(path, arg))
+        }));
+        let model = model.or_else(|| pending.as_ref().and_then(|s| s.current.model.clone()));
         let hot = Self {
             out: out.ok_or(USAGE)?,
-            window: session.as_ref().and_then(|s| s.window),
-            pending: session.filter(|_| model.is_some()),
+            window,
+            pending,
             written: None,
             last_write: None,
             due: None,
@@ -104,11 +131,15 @@ impl Hot {
     /// A model finished loading. Restore the incoming session if it
     /// describes this model and its review is valid for the loaded scene.
     pub fn loaded(&mut self, path: &Path, viewer: &mut Viewer) {
-        let Some(session) = self.pending.take() else {
-            return;
-        };
+        let Some(session) = &self.pending else { return; };
+        // Retain the complete input and withhold .ready on any failure. hot.py
+        // must not retire the previous process with a partially restored set.
         match session.apply(path, viewer) {
-            Ok(()) => trace(format_args!("hot session applied")),
+            Ok(()) => {
+                self.pending = None;
+                viewer.refresh_tabs();
+                trace(format_args!("hot session applied"));
+            }
             Err(reason) => trace(format_args!("hot session not applied: {reason}")),
         }
     }
@@ -208,74 +239,110 @@ impl Hot {
 
 impl Session {
     fn capture(viewer: &Viewer, model: Option<&Path>, window: Option<WindowRect>) -> Self {
-        let ui = viewer.ui.as_ref();
-        let review = viewer.scene.as_ref().map(|scene| {
-            let mut review = markup::Review::capture(&viewer.camera, scene);
-            if let Some(ui) = ui {
-                review.view.set_section(ui.tools.section_settings());
-            }
-            review
-        });
+        let (camera, tabs) = viewer.workspace.hot_snapshot(&viewer.camera);
         Self {
             version: VERSION,
-            model: model.map(Path::to_path_buf),
-            review,
-            edges: viewer.camera.edges,
-            light_background: viewer.camera.light_background,
-            measure: ui.is_some_and(|ui| ui.tools.measure),
-            parts_open: ui.is_some_and(|ui| ui.tools.parts_open),
-            annotate_open: ui.is_some_and(|ui| ui.tools.markup.open),
-            annotations: ui.map(|ui| ui.tools.markup.hot_notes()),
+            current: Tab::capture(model, camera, viewer.scene.as_ref(), viewer.ui.as_ref().map(|u| &u.tools)),
             window,
+            tabs,
         }
     }
 
-    fn apply(self, path: &Path, viewer: &mut Viewer) -> Result<(), &'static str> {
-        if !self.model.as_deref().is_some_and(|model| same_file(model, path)) {
-            return Err("a different model loaded");
+    fn apply(&self, path: &Path, viewer: &mut Viewer) -> super::Result<()> {
+        if !self.current.model.as_deref().is_some_and(|model| same_file(model, path)) {
+            return Err("a different model loaded".into());
         }
+        let workspace = match &self.tabs {
+            Some(layout) => Some(Workspace::from_hot(layout, viewer)?),
+            None => None,
+        };
         let scene = viewer.scene.as_ref().ok_or("no scene")?;
-        if self.review.as_ref().is_some_and(|review| !review.valid(scene)) {
-            return Err("the review does not fit this model");
-        }
-        viewer.camera.edges = self.edges;
-        viewer.camera.light_background = self.light_background;
-        if let Some(review) = &self.review {
-            review.view.restore(&mut viewer.camera);
-            scene.parts_review.restore_hidden(scene, &review.hidden_parts);
-        }
-        if let Some(ui) = &mut viewer.ui {
-            if let Some(review) = &self.review {
-                ui.tools.restore_section(review.view.section());
-            }
-            ui.tools.measure = self.measure;
-            ui.tools.parts_open = self.parts_open;
-            ui.tools.markup.open = self.annotate_open;
-            if let Some(notes) = self.annotations {
-                ui.tools.markup.restore_hot_notes(notes, scene);
-            }
+        let tools = &mut viewer.ui.as_mut().ok_or("no tools")?.tools;
+        self.current.apply(&mut viewer.camera, scene, tools)?;
+        if let Some(workspace) = workspace {
+            viewer.workspace = workspace;
         }
         viewer.parts_visibility_changed();
         Ok(())
     }
 }
 
-fn read(path: &Path) -> Option<Session> {
-    let bytes = fs::read(path).ok()?;
-    match serde_json::from_slice::<Session>(&bytes) {
-        Ok(session) if session.version == VERSION => {
-            trace(format_args!("hot session read {}", path.display()));
-            Some(session)
-        }
-        Ok(_) => {
-            trace(format_args!("hot session ignored: version"));
-            None
-        }
-        Err(error) => {
-            trace(format_args!("hot session ignored: {error}"));
-            None
+impl Tab {
+    pub(super) fn capture(model: Option<&Path>, camera: &Camera, scene: Option<&Scene>, tools: Option<&Tools>) -> Self {
+        let review = scene.map(|scene| match tools {
+            Some(tools) => markup::Review::capture_tools(camera, scene, tools),
+            None => markup::Review::capture(camera, scene),
+        });
+        let mut transparent = Vec::new();
+        let selected_part = scene.and_then(|scene| {
+            let state = scene.parts_review.state();
+            if state.has_transparency() {
+                if let Some(parts) = &scene.explosion {
+                    transparent.extend(parts.component_ids().filter(|&id| state.transparent(id)));
+                }
+            }
+            state.selected()
+        });
+        Self {
+            model: model.map(Path::to_path_buf),
+            review,
+            edges: camera.edges,
+            light_background: camera.light_background,
+            measure: tools.is_some_and(|t| t.measure),
+            parts_open: tools.is_some_and(|t| t.parts_open),
+            annotate_open: tools.is_some_and(|t| t.markup.open),
+            annotations: tools.map(|t| t.markup.hot_notes()),
+            selected_part,
+            transparent,
         }
     }
+
+    pub(super) fn apply(&self, camera: &mut Camera, scene: &Scene, tools: &mut Tools) -> super::Result<()> {
+        if self.review.as_ref().is_some_and(|review| !review.valid(scene))
+            || self.selected_part.is_some_and(|id| !scene.explosion.as_ref().is_some_and(|e| e.contains(id)))
+        {
+            return Err("the review does not fit this model".into());
+        }
+        camera.edges = self.edges;
+        camera.light_background = self.light_background;
+        if let Some(review) = &self.review {
+            review.view.restore(camera);
+            scene.parts_review.restore_hidden(scene, &review.hidden_parts);
+            review.restore_tools(tools);
+        }
+        scene.parts_review.select(scene, self.selected_part);
+        for &id in &self.transparent {
+            if !scene.parts_review.toggle_transparent(scene, id) {
+                return Err("invalid transparent part".into());
+            }
+        }
+        tools.measure = self.measure;
+        tools.parts_open = self.parts_open;
+        tools.markup.open = self.annotate_open;
+        if let Some(notes) = &self.annotations {
+            tools.markup.restore_hot_notes(notes.clone(), scene);
+            // Markup silently rejects invalid drafts or saved views.
+            if &tools.markup.hot_notes() != notes {
+                return Err("annotations could not be restored".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read(path: &Path) -> super::Result<Option<Session>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        // hot.py supplies a nonexistent session-0 on its first launch.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let session: Session = serde_json::from_slice(&bytes)?;
+    if session.version != VERSION {
+        return Err("unsupported hot session version".into());
+    }
+    trace(format_args!("hot session read {}", path.display()));
+    Ok(Some(session))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -300,6 +367,26 @@ fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v1_session_keeps_current_model_at_top_level_and_round_trips_parked_order() {
+        let legacy = serde_json::json!({
+            "version": 1, "model": "B.step", "review": null, "edges": true,
+            "light_background": false, "measure": false, "parts_open": true,
+            "annotate_open": false, "window": null
+        });
+        let mut session: Session = serde_json::from_value(legacy).unwrap();
+        assert!(serde_json::to_value(&session).unwrap().get("tabs").is_none());
+        let tab = |path: &str| Tab::capture(Some(Path::new(path)), &Camera::default(), None, None);
+        session.tabs = Some(Layout { active: 1, parked: vec![tab("A.step"), tab("C.step")] });
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(json["model"], "B.step");
+        let restored: Session = serde_json::from_value(json).unwrap();
+        let layout = restored.tabs.unwrap();
+        assert_eq!(layout.active, 1);
+        assert_eq!(layout.parked[0].model.as_deref(), Some(Path::new("A.step")));
+        assert_eq!(layout.parked[1].model.as_deref(), Some(Path::new("C.step")));
+    }
+
     #[test]
     fn session_is_captured_only_after_events_or_when_a_write_is_due() {
         let (mut hot, _) =

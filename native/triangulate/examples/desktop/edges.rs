@@ -185,13 +185,34 @@ pub fn key(camera: &Camera, size: [u32; 2]) -> Vec<u32> {
         .chain([camera.zoom, camera.explode, f32::from(u8::from(camera.legacy_explode))])
         .chain(camera.pan)
         .chain(camera.clip)
+        .chain(camera.volume_params())
         .map(f32::to_bits)
         .chain(size)
-        .chain([u32::from(camera.orthographic)])
+        .chain([u32::from(camera.orthographic), camera.style as u32])
         .collect()
 }
-/// The visible part of each polyline segment: trimmed where it crosses the
-/// section plane, then projected to physical pixels. Yields the world and
+fn trim(camera: &Camera, p: P, q: P) -> Option<[P; 2]> {
+    if camera.clip[..3] == [0.; 3] {
+        return Some([p, q]);
+    }
+    let (mut enter, mut leave) = (0_f64, 1_f64);
+    for (dp, dq) in camera.cut_distances(p).zip(camera.cut_distances(q)) {
+        if dp > 0. && dq > 0. {
+            return None;
+        } else if dp > 0. {
+            enter = enter.max(dp / (dp - dq));
+        } else if dq > 0. {
+            leave = leave.min(dp / (dp - dq));
+        }
+    }
+    if enter > leave {
+        return None;
+    }
+    let at = |t| add(p, mul(sub(q, p), t));
+    Some([if enter == 0. { p } else { at(enter) }, if leave == 1. { q } else { at(leave) }])
+}
+/// The visible part of each polyline segment: trimmed to the section
+/// volume, then projected to physical pixels. Yields the world and
 /// screen ends of every segment that is at least partly kept.
 pub fn visible_segments<'a>(
     paths: &'a [Vec<P>],
@@ -200,20 +221,7 @@ pub fn visible_segments<'a>(
     size: [u32; 2],
 ) -> impl Iterator<Item = ([P; 2], [[f64; 2]; 2])> + 'a {
     paths.iter().flat_map(|path| path.windows(2)).filter_map(move |pair| {
-        let (mut p, mut q) = (pair[0], pair[1]);
-        if let Some((dp, dq)) = camera.beyond_cut(p).zip(camera.beyond_cut(q)) {
-            if dp > 0. && dq > 0. {
-                return None;
-            }
-            if (dp > 0.) != (dq > 0.) {
-                let cut = add(p, mul(sub(q, p), dp / (dp - dq)));
-                if dp > 0. {
-                    p = cut;
-                } else {
-                    q = cut;
-                }
-            }
-        }
+        let [p, q] = trim(camera, pair[0], pair[1])?;
         let a = camera.project_f64(p, scene, size)?;
         let b = camera.project_f64(q, scene, size)?;
         Some(([p, q], [a, b]))
@@ -398,6 +406,58 @@ pub fn visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::camera::{DisplayStyle, SectionVolume};
+
+    #[test]
+    fn slab_trims_both_ends_and_flips_with_the_primary_plane() {
+        let mut camera = Camera {
+            clip: [1., 0., 0., 3.],
+            section_volume: SectionVolume::Slab { thickness: 2. },
+            ..Default::default()
+        };
+        let (p, q) = ([0.; 3], [8., 0., 0.]);
+        assert!(camera.clipped(p) && camera.clipped(q));
+        assert_eq!(trim(&camera, p, q), Some([[1., 0., 0.], [3., 0., 0.]]));
+        camera.clip = camera.clip.map(|v| -v);
+        assert_eq!(trim(&camera, q, p), Some([[5., 0., 0.], [3., 0., 0.]]));
+        camera.clip = [0.; 4];
+        assert_eq!(trim(&camera, p, q), Some([p, q]));
+        assert!(!camera.clipped(q));
+    }
+
+    #[test]
+    fn box_clips_crossings_and_rejects_disjoint_intervals() {
+        let mut camera = Camera {
+            clip: [0., 0., 1., 2.],
+            section_volume: SectionVolume::Box { min: [0.; 3], max: [4.; 3] },
+            ..Default::default()
+        };
+        assert_eq!(trim(&camera, [-2.; 3], [6.; 3]), Some([[0.; 3], [2.; 3]]));
+        assert_eq!(trim(&camera, [-3., 1., 1.], [1., 7., 1.]), None);
+        assert_eq!(trim(&camera, [5., 0., 1.], [5., 2., 1.]), None);
+        assert!(!camera.clipped([0., 4., 2.]));
+        camera.clip = [0.; 4];
+        assert!(!camera.clipped([10.; 3]));
+        assert_eq!(camera.volume_params(), [0.; 8]);
+    }
+
+    #[test]
+    fn cache_key_tracks_display_style_and_active_volume() {
+        let size = [640, 480];
+        let mut c = Camera { clip: [0., 1., 0., 1.], ..Default::default() };
+        let default = key(&c, size);
+        c.style = DisplayStyle::Components;
+        assert_ne!(default, key(&c, size));
+        let plane = key(&c, size);
+        c.section_volume = SectionVolume::Slab { thickness: 1. };
+        let slab = key(&c, size);
+        assert_ne!(plane, slab);
+        c.section_volume = SectionVolume::Slab { thickness: 2. };
+        assert_ne!(slab, key(&c, size));
+        c.section_volume = SectionVolume::Box { min: [0.; 3], max: [2.; 3] };
+        assert_ne!(slab, key(&c, size));
+    }
+
     #[test]
     fn finite_segments_handle_parallel_skew_crossing_and_degenerate_edges() {
         let (a, b) = closest_segments([0., 0., 0.], [10., 0., 0.], [3., 4., 0.], [8., 4., 0.]);

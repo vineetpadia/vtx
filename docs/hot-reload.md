@@ -14,9 +14,11 @@ only then terminates the previous development instance. Failed builds or failed
 replacement startup keep that instance alive. This is process replacement, not
 in-process code patching. Large models must load again on each replacement.
 
-The session captures the model, camera/review view, hidden parts, arbitrary face-aligned
-section settings, unsaved annotation notes and draft text, several panel toggles, and
-window geometry. It is not a general autosave of every UI state. Save important work
+The session captures the active tab and other open documents in order, including their
+camera views, sections, display styles, hidden and transparent parts, pinned dimensions,
+saved views, unsaved notes and drafts. Window geometry and several panel toggles also
+transfer. Comparison mode and undo stacks do not. If a parked document cannot be
+restored, the new process withholds readiness so the old one stays available. It is not a general autosave of every UI state. Save important work
 normally. There can be a small gap between the
 session snapshot read by a replacement and its activation, so avoid editing the
 old window while the replacement loads.

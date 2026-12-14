@@ -6,25 +6,66 @@ use std::{
 
 use super::model::{Instances, Scene};
 
+/// Union all material regions, then move the box with the requested camera
+/// (the GPU's applied explosion may still be one frame behind).
+pub fn component_bounds(scene: &Scene, id: usize, camera: &super::camera::Camera) -> Option<[[f32; 3]; 2]> {
+    let explosion = scene.explosion.as_ref().filter(|e| e.contains(id))?;
+    let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for instances in scene.parts.iter().filter_map(|part| part.instances.as_ref()) {
+        for (&component, [low, high]) in instances.components.iter().zip(&instances.bounds) {
+            if component == id {
+                for axis in 0..3 {
+                    bounds[0][axis] = bounds[0][axis].min(low[axis]);
+                    bounds[1][axis] = bounds[1][axis].max(high[axis]);
+                }
+            }
+        }
+    }
+    if !bounds[0][0].is_finite() {
+        return None;
+    }
+    for axis in 0..3 {
+        let mut direction = [0.; 3];
+        direction[axis] = 1.;
+        let shift = explosion.displacement(id, direction, camera.explode, camera.legacy_explode);
+        bounds[0][axis] += shift;
+        bounds[1][axis] += shift;
+    }
+    Some(bounds)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub start: u32,
     pub end: u32,
     pub highlighted: bool,
+    pub transparent: bool,
 }
 
 #[derive(Default)]
 pub struct Parts {
     // Paths are only available in formats that provide component names.
     pub labels: BTreeMap<usize, String>,
+    // Immutable placement colors, allocated only for the selected display styles.
+    pub(super) paint: [std::cell::OnceCell<wgpu::Buffer>; 2],
     state: RefCell<State>,
+}
+
+/// Document-local snapshot; excludes selection and derived draw batches.
+#[derive(PartialEq)]
+pub(super) struct Visibility {
+    hidden: Vec<usize>,
+    transparent: Vec<usize>,
 }
 
 #[derive(Default)]
 pub struct State {
     hidden: BTreeSet<usize>,
+    transparent: BTreeSet<usize>,
+    visible_transparency: bool,
     selected: Option<usize>,
     visibility_revision: u64,
+    transparency_revision: u64,
     batches: Vec<Option<Vec<Batch>>>,
 }
 
@@ -35,6 +76,18 @@ impl State {
 
     pub fn visible(&self, id: usize) -> bool {
         !self.hidden.contains(&id)
+    }
+
+    pub fn transparent(&self, id: usize) -> bool {
+        self.transparent.contains(&id)
+    }
+
+    pub fn has_transparency(&self) -> bool {
+        !self.transparent.is_empty()
+    }
+
+    pub fn visible_transparency(&self) -> bool {
+        self.visible_transparency
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -52,21 +105,21 @@ impl State {
         let batches = visible_batches(
             &instances.components,
             instances.positive_count,
-            |id| self.visible(id),
-            self.selected,
+            self,
         );
         // An unfiltered batch keeps the original one or two GPU draws.
         let full = batches.len() == usize::from(instances.mirrored_indices.is_some()) + 1
             && batches.first().is_some_and(|batch| batch.start == 0)
             && batches.last().is_some_and(|batch| batch.end == instances.count)
             && batches.iter().map(|batch| batch.end - batch.start).sum::<u32>() == instances.count
-            && batches.iter().all(|batch| !batch.highlighted);
+            && batches.iter().all(|batch| !batch.highlighted && !batch.transparent);
         (!full).then_some(batches)
     }
 
     fn update_batches(&mut self, scene: &Scene) {
         self.batches.clear();
-        if self.hidden.is_empty() && self.selected.is_none() {
+        self.visible_transparency = self.transparent.iter().any(|&id| self.visible(id));
+        if !self.has_hidden() && !self.has_transparency() && self.selected.is_none() {
             return;
         }
         self.batches = scene
@@ -86,12 +139,68 @@ impl Parts {
         self.state.borrow().visibility_revision
     }
 
+    pub(super) fn review_revision(&self) -> (u64, u64) {
+        let state = self.state.borrow();
+        (state.visibility_revision, state.transparency_revision)
+    }
+
+    pub(super) fn visibility(&self) -> Visibility {
+        let state = self.state.borrow();
+        Visibility {
+            hidden: state.hidden.iter().copied().collect(),
+            transparent: state.transparent.iter().copied().collect(),
+        }
+    }
+
+    pub(super) fn restore_visibility(&self, scene: &Scene, snapshot: &Visibility) {
+        let mut state = self.state.borrow_mut();
+        if !state.hidden.iter().eq(&snapshot.hidden) {
+            state.hidden = snapshot.hidden.iter().copied().collect();
+            state.visibility_revision = state.visibility_revision.wrapping_add(1);
+        }
+        if !state.transparent.iter().eq(&snapshot.transparent) {
+            state.transparent = snapshot.transparent.iter().copied().collect();
+            state.transparency_revision = state.transparency_revision.wrapping_add(1);
+        }
+        state.update_batches(scene);
+    }
+
     pub fn select(&self, scene: &Scene, selected: Option<usize>) -> bool {
         let mut state = self.state.borrow_mut();
         if selected == state.selected {
             return false;
         }
         state.selected = selected;
+        state.update_batches(scene);
+        true
+    }
+
+    pub fn toggle_transparent(&self, scene: &Scene, id: usize) -> bool {
+        if !scene.explosion.as_ref().is_some_and(|e| e.contains(id)) {
+            return false;
+        }
+        let mut state = self.state.borrow_mut();
+        if !state.transparent.remove(&id) {
+            state.transparent.insert(id);
+        }
+        state.transparency_revision = state.transparency_revision.wrapping_add(1);
+        state.update_batches(scene);
+        true
+    }
+
+    pub fn show_all(&self, scene: &Scene) -> bool {
+        let mut state = self.state.borrow_mut();
+        if !state.has_hidden() && !state.has_transparency() {
+            return false;
+        }
+        if state.has_hidden() {
+            state.hidden.clear();
+            state.visibility_revision = state.visibility_revision.wrapping_add(1);
+        }
+        if state.has_transparency() {
+            state.transparent.clear();
+            state.transparency_revision = state.transparency_revision.wrapping_add(1);
+        }
         state.update_batches(scene);
         true
     }
@@ -140,22 +249,23 @@ impl Parts {
 fn visible_batches(
     components: &[usize],
     positive_count: u32,
-    visible: impl Fn(usize) -> bool,
-    selected: Option<usize>,
+    state: &State,
 ) -> Vec<Batch> {
     let mut batches: Vec<Batch> = Vec::new();
     for (index, &id) in components.iter().enumerate() {
-        if !visible(id) {
+        if !state.visible(id) {
             continue;
         }
         let start = index as u32;
-        let highlighted = selected == Some(id);
+        let highlighted = state.selected == Some(id);
+        let transparent = state.transparent(id);
         if let Some(batch) = batches.last_mut().filter(|batch| {
-            batch.end == start && start != positive_count && batch.highlighted == highlighted
+            batch.end == start && start != positive_count
+                && batch.highlighted == highlighted && batch.transparent == transparent
         }) {
             batch.end += 1;
         } else {
-            batches.push(Batch { start, end: start + 1, highlighted });
+            batches.push(Batch { start, end: start + 1, highlighted, transparent });
         }
     }
     batches
@@ -177,6 +287,8 @@ pub struct Panel {
     visibility_revision: Option<u64>,
     hidden_prefix: Vec<usize>,
     needs_layout: bool,
+    search: String,
+    last_selected: Option<usize>,
 }
 
 struct Row {
@@ -191,6 +303,7 @@ enum PanelAction {
     Select(Option<usize>),
     Visibility(usize, bool),
     Isolate(usize),
+    Transparent(usize),
     Reset,
     Group(usize),
 }
@@ -259,6 +372,27 @@ impl Panel {
 
     fn layout(&mut self) {
         self.shown.clear();
+        let query = self.search.trim().to_lowercase();
+        if !query.is_empty() {
+            // Hold back unmatched groups until their first match. A matching
+            // group shows its entire subtree, without changing collapse state.
+            let mut pending: Vec<usize> = Vec::new();
+            let mut matched_end = 0;
+            for (index, row) in self.rows.iter().enumerate() {
+                while pending.last().is_some_and(|&i| self.rows[i].group_end <= index) {
+                    pending.pop();
+                }
+                if index < matched_end || row.label.to_lowercase().contains(&query) {
+                    self.shown.append(&mut pending);
+                    self.shown.push(index);
+                    matched_end = matched_end.max(row.group_end);
+                } else if row.component.is_none() {
+                    pending.push(index);
+                }
+            }
+            self.needs_layout = false;
+            return;
+        }
         let mut index = 0;
         while index < self.rows.len() {
             self.shown.push(index);
@@ -269,6 +403,23 @@ impl Panel {
             };
         }
         self.needs_layout = false;
+    }
+
+    fn reveal_selection(&mut self, selected: Option<usize>) -> Option<usize> {
+        if self.last_selected == selected {
+            return None;
+        }
+        self.last_selected = selected;
+        let id = selected?;
+        let index = self.rows.iter().position(|row| row.component == Some(id))?;
+        if let Ok(position) = self.shown.binary_search(&index) {
+            return Some(position);
+        }
+        self.search.clear();
+        let rows = &self.rows;
+        self.collapsed.retain(|&group| !(group < index && index < rows[group].group_end));
+        self.layout();
+        self.shown.binary_search(&index).ok()
     }
 
     fn update_visibility(&mut self, state: &State) {
@@ -287,52 +438,66 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, scene: &Scene, open: &mut bool, frame: egui::Frame, dock: &mut f32) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui, scene: &Scene) -> bool {
         if self.rows.is_empty() {
             self.load(scene);
-        }
-        if self.needs_layout {
-            self.layout();
         }
         let state = scene.parts_review.state();
         self.update_visibility(&state);
         let selected = state.selected();
+        if self.needs_layout {
+            self.layout();
+        }
+        let reveal = self.reveal_selection(selected);
         let mut action = None;
-        let top = *dock;
-        let panel = egui::Window::new("Parts")
-            .id(egui::Id::new("parts-panel"))
-            .title_bar(false)
-            .frame(frame)
-            .anchor(egui::Align2::LEFT_TOP, [super::ui::DOCK_MARGIN, top])
-            .min_width(super::ui::DOCK_WIDTH)
-            .max_width(super::ui::DOCK_WIDTH)
-            .fade_in(false)
-            .fade_out(false)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                if super::ui::panel_header(ui, "Parts", "Close parts") {
-                    *open = false;
+        ui.scope(|ui| {
+                let mut edited = false;
+                ui.horizontal(|ui| {
+                    edited = ui.add(egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search parts").desired_width(ui.available_width() - 36.)).changed();
+                    if !self.search.is_empty() && ui.button("×").on_hover_text("Clear search").clicked() {
+                        self.search.clear();
+                        edited = true;
+                    }
+                });
+                if edited {
+                    self.layout();
                 }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
                     if ui.add_enabled(selected.is_some(), egui::Button::new("Isolate")).clicked() {
                         action = selected.map(PanelAction::Isolate);
                     }
-                    if ui.add_enabled(state.has_hidden(), egui::Button::new("Show all")).clicked() {
+                    let transparent = selected.is_some_and(|id| state.transparent(id));
+                    if ui.add_enabled(selected.is_some(), egui::Button::selectable(transparent, "Transparent"))
+                        .on_hover_text("Toggle transparency for the selected part").clicked() {
+                        action = selected.map(PanelAction::Transparent);
+                    }
+                    if ui.add_enabled(state.has_hidden() || state.has_transparency(), egui::Button::new("Show all")).clicked() {
                         action = Some(PanelAction::Reset);
                     }
                 });
-                // The list takes what is left between this panel's top and the
-                // status bar, after its header, buttons, and frame.
-                let height = (ctx.screen_rect().height() - top - 160.).clamp(82., 390.);
-                egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true])
+                let height = ui.available_height().max(58.);
+                if self.shown.is_empty() {
+                    ui.weak("No matching parts");
+                    return;
+                }
+                let mut scroll = egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]);
+                if let Some(position) = reveal {
+                    let stride = 25. + ui.spacing().item_spacing.y;
+                    scroll = scroll.vertical_scroll_offset(((position as f32 + 0.5) * stride - height * 0.5).max(0.));
+                } else if edited {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                let searching = !self.search.trim().is_empty();
+                scroll
                     .show_rows(ui, 25., self.shown.len(), |ui, visible_rows| {
                         for &index in &self.shown[visible_rows] {
                             let row = &self.rows[index];
                             ui.push_id(index, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(row.depth.min(8) as f32 * 11.);
-                                    if row.component.is_none() {
+                                    if row.component.is_none() && !searching {
                                         let icon = if self.collapsed.contains(&index) { "▸" } else { "▾" };
                                         let toggle = egui::Button::new(icon).frame(false).min_size(egui::vec2(18., 18.));
                                         if ui.add(toggle).on_hover_text("Toggle subassembly").clicked() {
@@ -353,7 +518,8 @@ impl Panel {
                                     if ui.add(label).on_hover_text(&row.label).clicked() {
                                         action = match row.component {
                                             Some(id) => Some(PanelAction::Select((Some(id) != selected).then_some(id))),
-                                            None => Some(PanelAction::Group(index)),
+                                            None if !searching => Some(PanelAction::Group(index)),
+                                            None => None,
                                         };
                                     }
                                 });
@@ -361,25 +527,26 @@ impl Panel {
                         }
                     });
             });
-        super::ui::dock_below(dock, panel.map(|panel| panel.response.rect));
         drop(state);
         let review = &scene.parts_review;
-        if !*open {
-            return review.select(scene, None);
-        }
         match action {
-            Some(PanelAction::Select(id)) => review.select(scene, id),
+            Some(PanelAction::Select(id)) => {
+                // A row clicked here is already in view.
+                self.last_selected = id;
+                review.select(scene, id)
+            }
             Some(PanelAction::Visibility(row, visible)) => {
                 review.show(scene, &self.path_order[self.rows[row].descendants.clone()], visible)
             }
             Some(PanelAction::Isolate(id)) => review.isolate(scene, id),
-            Some(PanelAction::Reset) => review.restore_hidden(scene, &[]),
+            Some(PanelAction::Transparent(id)) => review.toggle_transparent(scene, id),
+            Some(PanelAction::Reset) => review.show_all(scene),
             Some(PanelAction::Group(row)) => {
                 if !self.collapsed.remove(&row) {
                     self.collapsed.insert(row);
                 }
                 self.needs_layout = true;
-                ctx.request_repaint();
+                ui.ctx().request_repaint();
                 false
             }
             None => false,
@@ -394,16 +561,40 @@ mod tests {
     #[test]
     fn visible_instances_keep_winding_boundaries_and_selected_runs() {
         assert_eq!(
-            visible_batches(&[2, 4, 7, 7, 7, 8], 3, |id| id != 4, Some(7)),
+            visible_batches(&[2, 4, 7, 7, 7, 8, 9], 3, &State {
+                hidden: BTreeSet::from([4]),
+                selected: Some(7),
+                transparent: BTreeSet::from([7, 9]),
+                ..Default::default()
+            }),
             vec![
-                Batch { start: 0, end: 1, highlighted: false },
-                Batch { start: 2, end: 3, highlighted: true },
-                Batch { start: 3, end: 5, highlighted: true },
-                Batch { start: 5, end: 6, highlighted: false },
+                Batch { start: 0, end: 1, highlighted: false, transparent: false },
+                Batch { start: 2, end: 3, highlighted: true, transparent: true },
+                Batch { start: 3, end: 5, highlighted: true, transparent: true },
+                Batch { start: 5, end: 6, highlighted: false, transparent: false },
+                Batch { start: 6, end: 7, highlighted: false, transparent: true },
             ],
         );
         assert_eq!(pick_ranges(Some(&[]), 4).count(), 0);
         assert_eq!(pick_ranges(None, 4).collect::<Vec<_>>(), vec![0..4]);
+    }
+
+    #[test]
+    fn search_keeps_ancestors_and_reveals_external_selection_once() {
+        let mut panel = Panel::default();
+        panel.load_rows(0..3, &BTreeMap::from([
+            (0, "A/B/Bolt".into()), (1, "A/B/Nut".into()), (2, "A/C/Cap".into()),
+        ]));
+        panel.collapsed.extend([0, 1, 4]);
+        panel.search = " bOLt ".into();
+        panel.layout();
+        assert_eq!(panel.shown, [0, 1, 2]);
+        assert_eq!(panel.reveal_selection(Some(0)), Some(2));
+        assert_eq!(panel.reveal_selection(Some(0)), None);
+        assert_eq!(panel.collapsed.len(), 3);
+        assert_eq!(panel.reveal_selection(Some(2)), Some(3));
+        assert!(panel.search.is_empty());
+        assert_eq!(panel.shown, [0, 1, 4, 5]);
     }
 
     #[test]

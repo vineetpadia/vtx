@@ -3,6 +3,7 @@ use std::{path::Path, time::Instant};
 use wgpu::util::DeviceExt;
 
 use super::{
+    camera::{DisplayStyle, SectionVolume},
     model::{Scene, Texture, UploadTarget, Uploader},
     spawn_import, Result,
 };
@@ -35,18 +36,42 @@ pub(super) const LINE: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBuf
 }];
 pub use super::camera::Camera;
 
+const CAMERA_FLOATS: usize = 28;
+const PAINT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 4,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &wgpu::vertex_attr_array![6 => Unorm8x4],
+};
+
+fn component_color(id: usize) -> [u8; 4] {
+    const PALETTE: [[u8; 3]; 12] = [
+        [63, 153, 218], [239, 151, 62], [74, 188, 142], [191, 115, 204],
+        [224, 95, 95], [84, 191, 201], [226, 197, 74], [126, 128, 226],
+        [167, 202, 88], [226, 128, 165], [92, 153, 111], [190, 139, 99],
+    ];
+    let [r, g, b] = PALETTE[id % PALETTE.len()];
+    [r, g, b, 255]
+}
+
+fn painted(style: DisplayStyle) -> bool {
+    matches!(style, DisplayStyle::Monochrome | DisplayStyle::Components)
+}
+
 pub struct Renderer {
     pipelines: GeometryPipelines,
-    tool_pipelines: [std::cell::OnceCell<GeometryPipelines>; 3],
+    tool_pipelines: [std::cell::OnceCell<GeometryPipelines>; 5],
     mesh_layout: wgpu::PipelineLayout,
     mesh_shader: wgpu::ShaderModule,
     section_pipelines: std::cell::OnceCell<SectionPipelines>,
     explode_guides: std::cell::RefCell<Option<(wgpu::Buffer, u32)>>,
+    guide_key: std::cell::RefCell<Option<(wgpu::Buffer, f32, u64)>>,
+    markers: std::cell::OnceCell<super::heatmap::Overlay>,
     pub uploader: Uploader,
     pub(super) camera: wgpu::Buffer,
     pub(super) camera_group: wgpu::BindGroup,
     pub(super) camera_layout: wgpu::BindGroupLayout,
-    highlighted_camera: std::cell::OnceCell<(wgpu::Buffer, wgpu::BindGroup)>,
+    // viewport.w bits: 1 = selected, 2 = transparency override. Zero uses camera_group.
+    review_cameras: [std::cell::OnceCell<(wgpu::Buffer, wgpu::BindGroup)>; 3],
     pub(super) identity: wgpu::Buffer,
     composite: wgpu::RenderPipeline,
     transparency_layout: wgpu::BindGroupLayout,
@@ -141,10 +166,18 @@ fn geometry_pipelines(
     shader: &wgpu::ShaderModule,
     clipping: bool,
     ortho: bool,
+    style: DisplayStyle,
 ) -> GeometryPipelines {
+    // Interactive styles share projection and clipping variants. Keep the
+    // default pipelines specialized, with no extra vertex inputs or passes.
+    let styled = style != DisplayStyle::Original;
+    let paint = painted(style);
+    let xray = style == DisplayStyle::XRay;
     let constants = [
-        ("CLIPPING", if clipping { 1. } else { 0. }),
-        ("PROJECTION", if ortho { 1. } else { 0. }),
+        ("CLIPPING", if styled || clipping { 1. } else { 0. }),
+        ("PROJECTION", if styled { 2. } else if ortho { 1. } else { 0. }),
+        ("PAINT", if paint { 1. } else { 0. }),
+        ("XRAY", if xray { 1. } else { 0. }),
     ];
     let pipeline = |topology,
                     fragment,
@@ -237,19 +270,23 @@ fn geometry_pipelines(
             cache: None,
         })
     };
+    let mesh = [MESH[0].clone(), MESH[1].clone(), PAINT];
+    let obj = [OBJ[0].clone(), PAINT];
+    let vertex = if paint { "painted_vertex" } else { "vertex" };
+    let layout = if paint { &mesh[..] } else { &MESH[..] };
     let triangles = pipeline(
         wgpu::PrimitiveTopology::TriangleList,
         "surface",
-        "vertex",
-        &MESH,
+        vertex,
+        layout,
         false,
         false,
     );
     let points = pipeline(
         wgpu::PrimitiveTopology::PointList,
         "point",
-        "vertex",
-        &MESH,
+        vertex,
+        layout,
         false,
         false,
     );
@@ -263,17 +300,17 @@ fn geometry_pipelines(
     );
     let obj_corners = pipeline(
         wgpu::PrimitiveTopology::TriangleList,
-        "surface",
-        "obj_vertex",
-        &OBJ,
-        false,
+        if xray { "transparent_surface" } else { "surface" },
+        if paint { "painted_obj" } else { "obj_vertex" },
+        if paint { &obj } else { &OBJ },
+        xray,
         false,
     );
     let transparent = pipeline(
         wgpu::PrimitiveTopology::TriangleList,
         "transparent_surface",
-        "vertex",
-        &MESH,
+        vertex,
+        layout,
         true,
         false,
     );
@@ -439,7 +476,7 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("mesh.wgsl").into()),
         });
         let pipelines =
-            geometry_pipelines(&device, format, &pipeline_layout, &shader, false, false);
+            geometry_pipelines(&device, format, &pipeline_layout, &shader, false, false, DisplayStyle::Original);
         let transparency_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("VTX transparency composite layout"),
@@ -499,7 +536,7 @@ impl Renderer {
         });
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VTX camera"),
-            size: 80,
+            size: (CAMERA_FLOATS * 4) as u64,
             mapped_at_creation: false,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -623,6 +660,8 @@ impl Renderer {
             mesh_shader: shader,
             section_pipelines: Default::default(),
             explode_guides: Default::default(),
+            guide_key: Default::default(),
+            markers: Default::default(),
             uploader: Uploader {
                 device,
                 queue,
@@ -633,7 +672,7 @@ impl Renderer {
             camera,
             camera_group,
             camera_layout,
-            highlighted_camera: Default::default(),
+            review_cameras: Default::default(),
             identity,
             composite,
             transparency_layout,
@@ -690,27 +729,40 @@ impl Renderer {
         true
     }
 
-    pub fn draw(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        scene: Option<&Scene>,
-        camera: &Camera,
-        aspect: f32,
-        size: [u32; 2],
-    ) {
-        if let Some(explosion) = scene.and_then(|scene| scene.explosion.as_ref()) {
-            explosion.apply(&self.uploader.queue, camera.explode, camera.legacy_explode);
+    /// Replace world-space samples (first 4096); an empty slice disables the overlay.
+    pub fn set_markers(&self, markers: &[super::heatmap::Marker]) {
+        if markers.is_empty() && self.markers.get().is_none() {
+            return;
         }
+        self.markers.get_or_init(|| {
+            super::heatmap::Overlay::new(&self.uploader.device, &self.camera_layout, self.format)
+        }).upload(&self.uploader.queue, markers);
+    }
+
+    fn update_guides(&self, scene: Option<&Scene>, camera: &Camera) {
+        // Each upload creates fresh GPU buffers. Keep a handle rather than a
+        // Scene address (tabs can move, and addresses can be reused).
+        let active = scene.filter(|_| camera.explode > 0. && !camera.legacy_explode)
+            .and_then(|s| Some((s, s.explosion.as_ref()?, s.parts.first()?)));
+        let mut key = self.guide_key.borrow_mut();
+        let Some((scene, explosion, first)) = active else {
+            if key.take().is_some() {
+                *self.explode_guides.borrow_mut() = None;
+            }
+            return;
+        };
+        let model = first.instances.as_ref().map_or(&first.positions, |i| &i.transforms);
+        let revision = scene.parts_review.visibility_revision();
+        if key.as_ref().is_some_and(|(id, amount, rev)| {
+            id == model && *amount == camera.explode && *rev == revision
+        }) {
+            return;
+        }
+        *key = Some((model.clone(), camera.explode, revision));
+        let parts = scene.parts_review.state();
+        let segments = explosion.guides(camera.explode, |id| parts.visible(id));
         let mut guides = self.explode_guides.borrow_mut();
-        let segments = scene.and_then(|scene| scene.explosion.as_ref().map(|explosion| (scene, explosion)))
-            .filter(|_| camera.explode > 0. && !camera.legacy_explode)
-            .map(|(scene, explosion)| {
-                let parts = scene.parts_review.state();
-                explosion.guides(camera.explode, |id| parts.visible(id))
-            });
-        if let Some(segments) = segments.filter(|segments| !segments.is_empty()) {
+        if !segments.is_empty() {
             let mut bytes = Vec::with_capacity(segments.len() * 28);
             for &(start, end) in &segments {
                 bytes.extend_from_slice(bytemuck::cast_slice(&[start, end]));
@@ -732,6 +784,31 @@ impl Renderer {
         } else if let Some((_, count)) = guides.as_mut() {
             *count = 0;
         }
+    }
+
+    pub fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene: Option<&Scene>,
+        camera: &Camera,
+        aspect: f32,
+        size: [u32; 2],
+    ) {
+        // A saved preview is an image, not geometry to recolor or fade.
+        let original;
+        let camera = if camera.style != DisplayStyle::Original && scene.is_some_and(|s| s.raster_size.is_some()) {
+            original = Camera { style: DisplayStyle::Original, ..camera.clone() };
+            &original
+        } else {
+            camera
+        };
+        if let Some(explosion) = scene.and_then(|scene| scene.explosion.as_ref()) {
+            explosion.apply(&self.uploader.queue, camera.explode, camera.legacy_explode);
+        }
+        self.update_guides(scene, camera);
+        let guides = self.explode_guides.borrow();
         let mut cache = self.style_targets.borrow_mut();
         if cache.as_ref().is_none_or(|targets| targets.size != size) {
             let view = |format| {
@@ -873,7 +950,7 @@ impl Renderer {
         // Without transparent parts this pass equals the one above; the
         // composite then reads an empty buffer and gets the same edges.
         if camera.edges && scene.is_some_and(|s| s.raster_size.is_none()) {
-            if let Some(scene) = scene.filter(|s| s.parts.iter().any(|p| p.transparent)) {
+            if let Some(scene) = scene.filter(|s| has_transparency(s)) {
                 self.draw_parts(&mut pass, scene, false, true, camera);
             }
         }
@@ -913,6 +990,30 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
+    // One color per placement, in the exact order of the GPU transforms.
+    // Component IDs span material splits. Fall back to placement order for meshes
+    // without assembly metadata. Hidden runs retain their original offsets.
+    fn upload_paint(&self, scene: &Scene, style: DisplayStyle) -> wgpu::Buffer {
+        let mut colors = Vec::new();
+        for part in &scene.parts {
+            if part.lines { continue; }
+            let instances = part.instances.as_ref();
+            for i in 0..instances.map_or(1, |batch| batch.count) {
+                colors.push(if style == DisplayStyle::Monochrome {
+                    [200, 200, 200, 255]
+                } else {
+                    let id = instances.and_then(|b| b.components.get(i as usize));
+                    component_color(id.copied().unwrap_or(colors.len()))
+                });
+            }
+        }
+        self.uploader.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("VTX component colors"),
+            contents: bytemuck::cast_slice(&colors),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    }
+
     fn draw_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -930,22 +1031,11 @@ impl Renderer {
             u8::from(camera.light_background) as f32,
             u8::from(camera.edges && scene.is_some_and(|s| s.raster_size.is_none())) as f32,
         ];
-        self.uploader
-            .queue
-            .write_buffer(&self.camera, 32, bytemuck::cast_slice(&flags));
-        self.uploader.queue.write_buffer(
-            &self.camera,
-            48,
-            bytemuck::cast_slice(&[
-                size[0] as f32,
-                size[1] as f32,
-                u8::from(camera.orthographic) as f32,
-                0.,
-            ]),
-        );
-        self.uploader
-            .queue
-            .write_buffer(&self.camera, 64, bytemuck::cast_slice(&camera.clip));
+        let mut uniform = [0.; CAMERA_FLOATS];
+        uniform[8..12].copy_from_slice(&flags);
+        uniform[12..16].copy_from_slice(&[size[0] as f32, size[1] as f32, u8::from(camera.orthographic) as f32, 0.]);
+        uniform[16..20].copy_from_slice(&camera.clip);
+        uniform[20..].copy_from_slice(&camera.volume_params());
         if let Some(scene) = scene {
             let [x, y, z] = scene.center;
             let scale = 0.9 * aspect.min(1.0) * camera.zoom / scene.diameter;
@@ -959,39 +1049,40 @@ impl Renderer {
                 camera.rotation.k,
                 camera.rotation.w,
             ];
-            self.uploader
-                .queue
-                .write_buffer(&self.camera, 0, bytemuck::cast_slice(&data));
-            if scene.parts_review.state().selected().is_some() {
-                let (buffer, _) = self.highlighted_camera.get_or_init(|| {
+            uniform[..8].copy_from_slice(&data);
+        }
+        self.uploader.queue.write_buffer(&self.camera, 0, bytemuck::cast_slice(&uniform));
+        if let Some(scene) = scene {
+            let review = scene.parts_review.state();
+            let selected = review.selected();
+            let transparent = review.visible_transparency();
+            let needed = [selected.is_some(), transparent,
+                transparent && selected.is_some_and(|id| review.transparent(id))];
+            for (index, &needed) in needed.iter().enumerate() {
+                if !needed {
+                    continue;
+                }
+                let (buffer, _) = self.review_cameras[index].get_or_init(|| {
                     let device = &self.uploader.device;
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("VTX highlighted camera"),
+                        label: Some("VTX review camera"),
                         size: self.camera.size(),
                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
                     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("VTX highlighted camera group"),
+                        label: Some("VTX review camera group"),
                         layout: &self.camera_layout,
                         entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
                     });
                     (buffer, group)
                 });
-                let mut highlighted = [0.; 20];
-                highlighted[..8].copy_from_slice(&data);
-                highlighted[8..12].copy_from_slice(&flags);
-                highlighted[12..16].copy_from_slice(&[
-                    size[0] as f32,
-                    size[1] as f32,
-                    u8::from(camera.orthographic) as f32,
-                    1.,
-                ]);
-                highlighted[16..].copy_from_slice(&camera.clip);
-                self.uploader.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&highlighted));
+                uniform[15] = (index + 1) as f32;
+                self.uploader.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&uniform));
             }
         }
-        let section = scene.is_some_and(|scene| {
+        // The stencil winding mask is exact for a single half-space only.
+        let section = camera.section_volume == SectionVolume::Plane && scene.is_some_and(|scene| {
             let normal = nalgebra_glm::vec3(camera.clip[0], camera.clip[1], camera.clip[2]);
             if normal.norm_squared() < 0.5 || scene.plan_view || scene.raster_size.is_some() {
                 return false;
@@ -1038,9 +1129,12 @@ impl Renderer {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..6, 0..*count);
             }
+            if let Some(markers) = self.markers.get() {
+                markers.draw(&mut pass, &self.camera_group);
+            }
         }
         drop(pass);
-        let Some(scene) = scene.filter(|scene| scene.parts.iter().any(|part| part.transparent))
+        let Some(scene) = scene.filter(|s| camera.style == DisplayStyle::XRay || has_transparency(s))
         else {
             return;
         };
@@ -1180,7 +1274,7 @@ impl Renderer {
         body: &[(&'a super::model::Part, u32)],
         highlighted: bool,
     ) {
-        pass.set_bind_group(0, self.part_camera(highlighted), &[]);
+        pass.set_bind_group(0, self.part_camera(highlighted, false), &[]);
         for &(part, instance) in body {
                 pass.set_bind_group(1, &part.material, &[]);
                 pass.set_pipeline(if part.obj_corners { &pipelines.mask_obj } else { &pipelines.mask });
@@ -1208,7 +1302,11 @@ impl Renderer {
 
     fn geometry_for(&self, camera: &Camera) -> &GeometryPipelines {
         let clipping = camera.clip[..3].iter().any(|&v| v != 0.);
-        let variant = usize::from(clipping) + usize::from(camera.orthographic) * 2;
+        let variant = match camera.style {
+            DisplayStyle::Original => usize::from(clipping) + usize::from(camera.orthographic) * 2,
+            DisplayStyle::Monochrome | DisplayStyle::Components => 4,
+            DisplayStyle::XRay => 5,
+        };
         if variant == 0 {
             return &self.pipelines;
         }
@@ -1220,17 +1318,17 @@ impl Renderer {
                 &self.mesh_shader,
                 clipping,
                 camera.orthographic,
+                camera.style,
             )
         })
     }
 
-    fn part_camera(&self, highlighted: bool) -> &wgpu::BindGroup {
-        if highlighted {
-            if let Some((_, group)) = self.highlighted_camera.get() {
-                return group;
-            }
+    fn part_camera(&self, highlighted: bool, transparent: bool) -> &wgpu::BindGroup {
+        let flags = usize::from(highlighted) | (usize::from(transparent) << 1);
+        if flags == 0 {
+            return &self.camera_group;
         }
-        &self.camera_group
+        &self.review_cameras[flags - 1].get().expect("review camera initialized").1
     }
 
     fn draw_parts<'a>(
@@ -1242,12 +1340,26 @@ impl Renderer {
         camera: &Camera,
     ) {
         let pipelines = self.geometry_for(camera);
+        let paint = (!normal && painted(camera.style)).then(|| {
+            let index = usize::from(camera.style == DisplayStyle::Components);
+            scene.parts_review.paint[index].get_or_init(|| self.upload_paint(scene, camera.style))
+        });
+        let mut offset = 0;
         let review = scene.parts_review.state();
-        for (part_index, part) in scene.parts.iter().enumerate().filter(|(_, part)| {
-            part.transparent == transparent && !(normal && (part.points || part.lines))
-        }) {
+        for (part_index, part) in scene.parts.iter().enumerate() {
+            let start = offset;
+            if paint.is_some() && !part.lines {
+                offset += u64::from(part.instances.as_ref().map_or(1, |b| b.count)) * PAINT.array_stride;
+            }
+            if normal && (part.points || part.lines) {
+                continue;
+            }
             let batches = review.batches(part_index);
-            if batches.is_some_and(<[_]>::is_empty) {
+            // X-ray sends all surfaces to weighted OIT, but the normal passes
+            // still distinguish imported/review transparency for edge detail.
+            let blended = part.transparent || (!normal && camera.style == DisplayStyle::XRay && !part.points && !part.lines);
+            let in_pass = |batch: &super::parts::Batch| (blended || batch.transparent) == transparent;
+            if batches.map_or(blended != transparent, |runs| !runs.iter().any(in_pass)) {
                 continue;
             }
             pass.set_pipeline(if part.lines {
@@ -1272,6 +1384,10 @@ impl Renderer {
                 pass.draw(0..6, 0..part.count);
                 continue;
             }
+            if let Some(paint) = &paint {
+                let slot = if part.obj_corners { 1 } else { 2 };
+                pass.set_vertex_buffer(slot, paint.slice(start..offset));
+            }
             if part.obj_corners {
                 pass.draw(0..part.count, 0..1);
                 continue;
@@ -1284,8 +1400,9 @@ impl Renderer {
                 });
             pass.set_vertex_buffer(1, transforms.slice(..));
             if let (Some(batches), Some(instances)) = (batches, &part.instances) {
-                for batch in batches {
-                    pass.set_bind_group(0, self.part_camera(batch.highlighted && !normal), &[]);
+                for batch in batches.iter().filter(|batch| in_pass(batch)) {
+                    let group = self.part_camera(batch.highlighted && !normal, batch.transparent && !normal);
+                    pass.set_bind_group(0, group, &[]);
                     let range = batch.start..batch.end;
                     if let Some(indices) = &part.indices {
                         let indices = if batch.start >= instances.positive_count {
@@ -1324,6 +1441,10 @@ impl Renderer {
     }
 }
 
+fn has_transparency(scene: &Scene) -> bool {
+    scene.parts_review.state().visible_transparency() || scene.parts.iter().any(|part| part.transparent)
+}
+
 /// Extent of a box along a unit plane normal; empty for invalid bounds.
 fn span(bounds: [[f32; 3]; 2], normal: [f32; 3]) -> [f32; 2] {
     super::section::aabb_projection_bounds(bounds, normal.map(f64::from))
@@ -1357,10 +1478,33 @@ impl Snapshot {
 }
 impl Renderer {
     pub fn snapshot(&self, scene: &Scene, path: std::path::PathBuf) -> Result<Snapshot> {
-        let (width, height) = (1920, 1440);
+        let size = [1920, 1440];
+        let mut camera = Camera::default();
+        camera.fit(scene, super::camera::aspect(size));
+        let (readback, bgra) = self.read_view(scene, &camera, size)?;
+        Ok(Snapshot { readback, path, bgra })
+    }
+
+    /// Render only the scene, before egui, without requiring COPY_SRC on the surface.
+    pub(super) fn read_view(
+        &self, scene: &Scene, camera: &Camera, [width, height]: [u32; 2],
+    ) -> Result<(super::readback::Readback, bool)> {
+        use wgpu::TextureFormat::*;
+        let bgra = match self.format {
+            Bgra8Unorm | Bgra8UnormSrgb => true,
+            Rgba8Unorm | Rgba8UnormSrgb => false,
+            _ => return Err("Unsupported viewport pixel format".into()),
+        };
         let device = &self.uploader.device;
+        let limits = device.limits();
+        let stride = (u64::from(width) * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT.into());
+        if width.min(height) == 0 || width.max(height) > limits.max_texture_dimension_2d
+            || stride * u64::from(height) > limits.max_buffer_size.min(u32::MAX.into())
+        {
+            return Err("Viewport size is outside GPU capture limits".into());
+        }
         let image = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("VTX live preview snapshot"),
+            label: Some("VTX viewport capture"),
             size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
@@ -1370,25 +1514,17 @@ impl Renderer {
             view_formats: &[],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut camera = Camera::default();
-        camera.fit(scene, width as f32 / height as f32);
         self.draw(
             &mut encoder,
             &image.create_view(&Default::default()),
             &self.depth(width, height),
             Some(scene),
-            &camera,
-            width as f32 / height as f32,
+            camera,
+            super::camera::aspect([width, height]),
             [width, height],
         );
-        Ok(Snapshot {
-            readback: super::readback::Readback::texture(device, &self.uploader.queue, encoder, &image),
-            path,
-            bgra: matches!(
-                self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-            ),
-        })
+        let readback = super::readback::Readback::texture(device, &self.uploader.queue, encoder, &image);
+        Ok((readback, bgra))
     }
 }
 
@@ -1579,7 +1715,8 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     })?;
     let _ = sender.send(renderer.uploader.clone());
     let scene = import.join().map_err(|_| "UI check import failed")??;
-    let (width, height) = (1280, 832);
+    let (width, height) = if mode.starts_with("wide-") { (3440, 1400) } else { (1280, 832) };
+    let mode = mode.strip_prefix("wide-").unwrap_or(mode);
     let device = &renderer.uploader.device;
     let queue = &renderer.uploader.queue;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1596,6 +1733,10 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     let depth = renderer.depth(width, height);
     let mut camera = Camera::default();
     camera.fit(&scene, width as f32 / height as f32);
+    if mode == "capture" {
+        // Deliberately differ from a fitted preview, so a camera reset fails the check.
+        camera.zoom *= 0.8;
+    }
     if mode == "section-face" {
         camera.look_at_plane([0., 0., 1.], false);
         camera.frame(&scene, width as f32 / height as f32);
@@ -1619,6 +1760,12 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         [width, height],
     );
     queue.submit([encoder.finish()]);
+    if mode == "capture" {
+        let reference = read_rgba(device, queue, &texture)?;
+        super::capture::check(&renderer, &scene, &camera, [width, height], output, &reference)?;
+        println!("ui_mode=capture png=ok clipboard_command=ok total_ms={:.2}", start.elapsed().as_secs_f64() * 1000.);
+        return Ok(());
+    }
     if mode == "explode" || mode == "explode-markup" {
         let exploded = read_rgba(device, queue, &texture)?;
         let mut assembled = Camera { explode: 0., ..camera.clone() };
@@ -1640,9 +1787,45 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         }
     }
     let mut ui = Ui::headless(device, format);
+    if mode == "analyze" { ui.tools.open_analysis(); }
+    let query = mode.split_once('=').map_or(mode, |(name,_)|name);
+    if matches!(query, "health" | "thickness" | "local-thickness" | "clearance" | "deviation") {
+        let reference = if query == "deviation" {
+            let path_b = Path::new(mode.strip_prefix("deviation=").ok_or("Supply deviation=REFERENCE")?);
+            ui.tools.bar.names = vec![super::model_name(path), super::model_name(path_b)];
+            Some(super::model::load(path_b, &UploadTarget::ready(renderer.uploader.clone()))?)
+        } else { None };
+        ui.tools.open_analysis();
+        ui.tools.analysis.check(&scene, reference.as_ref(), &renderer, &ui.ctx, query, output)?;
+    }
+    if matches!(mode, "settings" | "settings-dark" | "parts-dark") {
+        let dark = mode.ends_with("-dark");
+        super::theme::apply(&ui.ctx, dark);
+        camera.light_background = !dark;
+        if mode == "parts-dark" {
+            ui.tools.parts_open = true;
+        } else {
+            ui.tools.open_settings();
+            ui.tools.preferences.store = super::settings::Store::preview(dark);
+        }
+    }
     if mode == "parts" {
         let explosion = scene.explosion.as_ref().ok_or("Parts check needs an assembly")?;
         let first = explosion.component_ids().next().unwrap();
+        let bounds = |camera: &Camera| super::parts::component_bounds(&scene, first, camera)
+            .ok_or("Missing component bounds");
+        let assembled = bounds(&Camera::default())?;
+        let exploded = bounds(&Camera { explode: 1., ..Camera::default() })?;
+        for axis in 0..3 {
+            let mut direction = [0.; 3];
+            direction[axis] = 1.;
+            let shift = explosion.displacement(first, direction, 1., false);
+            for end in 0..2 {
+                if exploded[end][axis] != assembled[end][axis] + shift {
+                    return Err("Component bounds do not follow the explosion".into());
+                }
+            }
+        }
         let baseline = read_rgba(device, queue, &texture)?;
         let draw = || -> Result<Vec<u8>> {
             let mut encoder = device.create_command_encoder(&Default::default());
@@ -1656,21 +1839,63 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         if isolated == baseline || !isolated.chunks_exact(4).any(|p| p[..3].iter().any(|&v| v < 240)) {
             return Err("Isolate did not produce a visible component".into());
         }
-        scene.parts_review.restore_hidden(&scene, &[]);
-        if draw()? != baseline {
+        scene.parts_review.toggle_transparent(&scene, first);
+        if draw()? == isolated {
+            return Err("Component transparency did not change the isolated geometry".into());
+        }
+        scene.parts_review.show_all(&scene);
+        if scene.parts_review.state().transparent(first) || draw()? != baseline {
             return Err("Show all did not restore the assembled model".into());
         }
         scene.parts_review.select(&scene, Some(first));
         if draw()? == baseline {
             return Err("Selecting a component did not highlight its geometry".into());
         }
+        scene.parts_review.toggle_transparent(&scene, first);
+        if draw()? == baseline || !scene.parts_review.show_all(&scene)
+            || scene.parts_review.state().selected() != Some(first) {
+            return Err("Show all should clear transparency and preserve selection".into());
+        }
         ui.tools.parts_open = true;
     }
-    ui.tools.measure = matches!(mode, "measure" | "panels");
+    if mode == "bom" {
+        let assembly = scene.explosion.as_ref().ok_or("BOM requires an assembly")?;
+        std::fs::write(output.with_extension("csv"), super::bom::csv(&scene))?;
+        println!("BOM: {} components", assembly.count);
+        ui.tools.parts_open = true;
+    }
+    if matches!(mode, "properties" | "component-properties") {
+        if mode == "component-properties" {
+            let id = scene.explosion.as_ref().and_then(|e| e.component_ids().next()).ok_or("No assembly components")?;
+            scene.parts_review.select(&scene, Some(id));
+        }
+        ui.tools.open_properties();
+        super::properties::check(&mut ui.tools.properties, &scene, device, queue)?;
+    }
+    ui.tools.measure = matches!(mode, "measure" | "panels" | "measure-open" | "faces" | "point-face" | "smart");
     if mode == "measure" {
         ui.tools.mode = super::ui::Mode::Distance;
     }
     ui.tools.section = matches!(mode, "section" | "section-face" | "panels");
+    let display_check = matches!(mode, "monochrome" | "components" | "xray" | "section-slab" | "section-box");
+    let raw_scene = || read_rgba(device, queue, &renderer.style_targets.borrow().as_ref().unwrap().scene_texture);
+    let reference = if display_check { Some(raw_scene()?) } else { None };
+    match mode {
+        "monochrome" => camera.style = DisplayStyle::Monochrome,
+        "components" => camera.style = DisplayStyle::Components,
+        "xray" => camera.style = DisplayStyle::XRay,
+        "section-slab" | "section-box" => {
+            let [lo, hi] = scene.bounds;
+            let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
+            ui.tools.restore_section((true, axis, 0.72, false, None));
+            camera.section_volume = if mode == "section-slab" {
+                SectionVolume::Slab { thickness: (hi[axis] - lo[axis]) * 0.44 }
+            } else {
+                SectionVolume::Box { min: [0, 1, 2].map(|i| lo[i] + (hi[i] - lo[i]) * 0.2), max: hi }
+            };
+        }
+        _ => (),
+    }
     if mode == "panels" {
         // Every tool panel at once, to check how they share the window.
         ui.tools.parts_open = scene.explosion.is_some();
@@ -1725,7 +1950,89 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         camera.frame(&scene, width as f32 / height as f32);
     }
     let mut picked = if mode == "section-face" { 1 } else { 0 };
-    if mode == "markup" || mode == "explode-markup" {
+    if matches!(mode, "face-span" | "face-angle" | "point-plane") {
+        let picker = Picker::new(&renderer);
+        ui.tools.measure = true;
+        ui.tools.mode = if mode == "point-plane" { super::ui::Mode::PointFace } else { super::ui::Mode::Smart };
+        let mut test = camera.clone();
+        for normal in [[0.,0.,1.], if mode == "face-angle" { [1.,0.,0.] } else { [0.,0.,-1.] }] {
+            test.look_at_plane(normal, false);
+            test.frame(&scene, width as f32 / height as f32);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.draw(&mut encoder, &view, &depth, Some(&scene), &test, width as f32 / height as f32, [width,height]);
+            queue.submit([encoder.finish()]);
+            let mut hit = None;
+            for dx in [0, width/12, width/6, width/4] {
+                let pending = picker.begin(&renderer, &scene, [width,height], [width/2+dx,height/2]);
+                device.poll(wgpu::PollType::Wait)?;
+                hit = pending.poll_hit(device, &scene)?.flatten();
+                picked += 1;
+                if hit.is_some() { break; }
+            }
+            ui.tools.face_pick(Some(hit.ok_or("No visible face across test centerline")?), &scene);
+        }
+        ui.tools.result(&scene).ok_or("No face measurement")?;
+    }
+    if matches!(mode, "history" | "history-dark") {
+        let dark = mode == "history-dark";
+        super::theme::apply(&ui.ctx, dark);
+        camera.light_background = !dark;
+        ui.tools.toggle_measure();
+        let pins = [("Distance", "Length", 83.887), ("Point to plane", "Length", 83.491),
+            ("Plane separation", "Length", 83.491), ("Face angle", "Angle", 90.)];
+        ui.tools.history.restore(pins.iter().map(|&(label, kind, value)| {
+            serde_json::from_value(serde_json::json!({"label":label,"value":{(kind):value},
+                "endpoints":null,"explode":0.,"legacy_explode":false})).unwrap()
+        }).collect());
+    }
+    if mode == "context" {
+        use super::selection::Action;
+        let pixels = read_rgba(device, queue, &texture)?;
+        let picker = Picker::new(&renderer);
+        let mut surface = None;
+        'find: for y in (height / 4..height * 3 / 4).step_by(7) {
+            for x in (width / 4..width * 3 / 4).step_by(7) {
+                let offset = (y * width + x) as usize * 4;
+                if pixels[offset..offset + 3].iter().all(|&v| v > 230) { continue; }
+                let pending = picker.begin(&renderer, &scene, [width, height], [x, y]);
+                device.poll(wgpu::PollType::Wait)?;
+                picked += 1;
+                if let Some(hit) = pending.poll_hit(device, &scene)?.flatten() {
+                    if let (Some(id), Some(n)) = (hit.component, hit.normal) {
+                        let bounds = super::parts::component_bounds(&scene, id, &camera).ok_or("Invalid picked component")?;
+                        if (n.iter().map(|v| v*v).sum::<f32>() - 1.).abs() > 0.001
+                            || (0..3).any(|i| hit.point[i] < bounds[0][i] - 0.001 || hit.point[i] > bounds[1][i] + 0.001) {
+                            return Err("Surface normal or picked component bounds invalid".into());
+                        }
+                        surface = Some((hit, id, egui::pos2(x as f32, y as f32)));
+                        break 'find;
+                    }
+                }
+            }
+        }
+        let (hit, id, pos) = surface.ok_or("No selectable assembly face")?;
+        let review = &scene.parts_review;
+        let selection = &mut ui.tools.selection;
+        let mut test_camera = camera.clone();
+        for action in [Action::Focus, Action::Normal, Action::Section, Action::Transparent,
+            Action::Isolate, Action::Restore, Action::Hide, Action::Restore] {
+            selection.pick(&scene, Some(hit), None);
+            selection.action = Some(action);
+            let (changed, plane) = selection.run(&ui.ctx, &scene, &mut test_camera, width as f32 / height as f32);
+            let state = review.state();
+            if !changed || !test_camera.zoom.is_finite() || match action {
+                Action::Section => plane.is_none(),
+                Action::Transparent => !state.transparent(id),
+                Action::Hide => state.visible(id),
+                Action::Isolate => !state.has_hidden() || !state.visible(id),
+                Action::Restore => state.has_hidden() || state.has_transparency(),
+                _ => false,
+            } { return Err(format!("Viewport action failed: {action:?}").into()); }
+        }
+        selection.pick(&scene, Some(hit), Some(pos));
+        ui.tools.parts_open = true;
+    }
+    if matches!(mode, "markup" | "explode-markup" | "report" | "views") {
         let pixels = read_rgba(device, queue, &texture)?;
         let picker = Picker::new(&renderer);
         let mut point = None;
@@ -1765,6 +2072,8 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
+        let matched = index.features.iter().filter(|f|index.is_step(f)).count();
+        println!("step_source_features={matched} total={}",index.features.len());
         let rows:Vec<_>=index.features.iter().map(|f|match f {
             Feature::Circle(c)=>serde_json::json!({"kind":"circle","radius":c.radius,"center":c.center,"sweep":c.sweep,"exact":c.exact,"residual":c.deviation,"samples":c.samples}),
             Feature::Cylinder{rim,height}=>serde_json::json!({"kind":"cylinder","radius":rim.radius,"center":rim.center,"height":height}),
@@ -1774,7 +2083,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         std::fs::write(
             output.with_extension("features.json"),
             serde_json::to_vec_pretty(
-                &serde_json::json!({"analysis_ms":index.elapsed_ms,"features":rows}),
+                &serde_json::json!({"analysis_ms":index.elapsed_ms,"step_source_features":matched,"features":rows}),
             )?,
         )?;
         if mode == "edgepair" || mode == "hover" || mode == "curve" {
@@ -1979,7 +2288,13 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
             }
         }
     }
-    if mode == "measure" {
+    if matches!(mode, "measure" | "faces" | "point-face" | "smart") {
+        ui.tools.mode = match mode {
+            "faces" => super::ui::Mode::Faces,
+            "point-face" => super::ui::Mode::PointFace,
+            "smart" => super::ui::Mode::Smart,
+            _ => super::ui::Mode::Distance,
+        };
         let coverage = read_rgba(device, queue, &renderer.style_targets.borrow().as_ref().unwrap().scene_texture)?;
         let pixels: Vec<_> = coverage
             .chunks_exact(4)
@@ -1995,11 +2310,11 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
             let pending = picker.begin(&renderer, &scene, [width, height], at);
             device.poll(wgpu::PollType::Wait)?;
             let hit = pending
-                .poll(device)?
+                .poll_hit(device, &scene)?
                 .ok_or("Surface readback did not finish")?
                 .ok_or("Surface query missed visible geometry")?;
             let screen = camera
-                .project(hit, &scene, [width, height])
+                .project(hit.point, &scene, [width, height])
                 .ok_or("Picked point did not project")?;
             if (screen[0] - at[0] as f32 - 0.5).abs() > 1.
                 || (screen[1] - at[1] as f32 - 0.5).abs() > 1.
@@ -2008,28 +2323,78 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
                     format!("Surface query reprojection error: {screen:?} at {at:?}").into(),
                 );
             }
-            ui.tools.picked(Some(hit));
+            if mode == "measure" { ui.tools.picked(Some(hit.point)); }
+            else { ui.tools.face_pick(Some(hit), &scene); }
             picked += 1;
         }
         if ui.tools.result(&scene).is_none() {
             return Err("Measurement result missing".into());
         }
     }
+    if let Some(source) = ui.tools.source_label() { println!("measurement_source={source}"); }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if mode == "report" {
+        let ends = [scene.center, [scene.bounds[1][0],scene.center[1],scene.center[2]]];
+        let pin = serde_json::from_value(serde_json::json!({"label":"Distance","value":{"Length":super::ui::distance(ends[0], ends[1])},
+            "endpoints":ends,"explode":0.,"legacy_explode":false}))?;
+        ui.tools.history.restore(vec![pin]);
+        super::capture::check_report(&renderer,&scene,&camera,[width,height],output,&ui.tools)?;
+        println!("ui_mode=report png=ok pdf=ok");
+        return Ok(());
+    }
+    if mode == "views" { ui.tools.open_views(); }
+    let mut pair = None;
+    if let Some((layout, other)) = mode.split_once('=').filter(|(kind,_)| matches!(*kind,"tabs"|"compare"|"overlay"|"difference")) {
+        use super::comparison::{Comparison, Mode};
+        let path = Path::new(other);
+        let other = super::model::load(path, &UploadTarget::ready(renderer.uploader.clone()))?;
+        ui.tools.bar.names = vec![name.to_string(), super::model_name(path)];
+        if layout != "tabs" {
+            ui.tools.bar.compare = Some(1);
+            ui.tools.bar.options.mode = match layout { "overlay" => Mode::Overlay, "difference" => Mode::Difference, _ => Mode::SideBySide };
+            pair = Some((Comparison::new(device, format), other));
+        }
+    }
     for _ in 0..3 {
         let frame = ui.begin(None, Some(&scene), &mut camera, [width, height], &name);
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.draw(
-            &mut encoder,
-            &view,
-            &depth,
-            Some(&scene),
-            &camera,
-            width as f32 / height as f32,
-            [width, height],
-        );
+        if let Some((compare,b))=&mut pair {
+            let opts = &ui.tools.bar.options;
+            if !compare.present_cached(queue,&mut encoder,&view,[width,height],opts) {
+                compare.draw(&renderer,&view,[width,height],&scene,b,&camera,opts);
+            }
+        } else {
+            renderer.draw(&mut encoder, &view, &depth, Some(&scene), &camera, width as f32 / height as f32, [width,height]);
+        }
         ui.paint(device, queue, &mut encoder, &view, [width, height], &frame);
         queue.submit([encoder.finish()]);
+    }
+    if let Some(reference) = reference {
+        let raw = raw_scene()?;
+        if raw == reference { return Err("Display mode did not change the rendered geometry".into()); }
+        let picker = Picker::new(&renderer);
+        let pick = |index: usize| -> Result<Option<[f32; 3]>> {
+            let at = [index as u32 % width, index as u32 / width];
+            let pending = picker.begin(&renderer, &scene, [width, height], at);
+            device.poll(wgpu::PollType::Wait)?;
+            Ok(pending.poll(device)?.ok_or("Missing display check readback")?)
+        };
+        let mut visible = raw.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 16);
+        let mid = visible.clone().count() / 2;
+        let (index, _) = visible.nth(mid).ok_or("Display check rendered only background")?;
+        let hit = pick(index)?.ok_or("Could not pick the displayed surface")?;
+        picked += 1;
+        if camera.beyond_cut(hit.map(f64::from)).is_some_and(|d| d > f64::from(scene.diameter) * 1e-5) {
+            return Err("Picked a clipped surface".into());
+        }
+        if camera.section_volume != SectionVolume::Plane {
+            let mut removed = reference.chunks_exact(4).zip(raw.chunks_exact(4)).enumerate()
+                .filter(|(_, (a, b))| a[3] > 128 && b[3] == 0);
+            let mid = removed.clone().count() / 2;
+            let (index, _) = removed.nth(mid).ok_or("Section removed no foreground pixels")?;
+            if pick(index)?.is_some() { return Err("Clipped geometry remained pickable".into()); }
+            picked += 1;
+        }
     }
     let pixels = read_rgba(device, queue, &texture)?;
     image::save_buffer(output, &pixels, width, height, image::ColorType::Rgba8)?;
