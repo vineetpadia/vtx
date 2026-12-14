@@ -31,12 +31,12 @@ jobs:
       - name: Validate release version
         run: test "$PREVIEW_RELEASE_TAG" = "preview-v$(cat VERSION)"
       - name: Build native renderer
-        run: cargo build --manifest-path native/Cargo.toml --locked --release -p triangulate --features parallel,desktop --example vtx
+        run: cargo build --manifest-path native/Cargo.toml --locked --release -p triangulate --features parallel,packaged-desktop --example vtx
       - name: Build preview handler and run saved-image tests
         shell: cmd
         run: native\windows-preview\build.cmd
       - name: Collect dependency notices
-        run: cargo metadata --manifest-path native/Cargo.toml --locked --format-version 1 --features triangulate/parallel,triangulate/desktop --filter-platform x86_64-pc-windows-msvc > dependencies.json
+        run: cargo metadata --manifest-path native/Cargo.toml --locked --format-version 1 --features triangulate/parallel,triangulate/packaged-desktop --filter-platform x86_64-pc-windows-msvc > dependencies.json
       - name: Package Explorer preview
         run: >-
           python scripts/package_preview.py

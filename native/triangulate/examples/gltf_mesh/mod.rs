@@ -201,6 +201,7 @@ pub struct SceneMesh<'a> {
 }
 
 pub struct Part<'a> {
+    #[cfg(feature = "desktop")]
     pub node: usize,
     pub points: Cow<'a, [Point]>,
     pub triangles: &'a [Triangle],
@@ -208,21 +209,9 @@ pub struct Part<'a> {
     pub appearance: Option<&'a Appearance>,
 }
 
-fn facing([a, b, c]: Triangle, mirrored: bool) -> Triangle {
-    if mirrored { [a, c, b] } else { [a, b, c] }
-}
-
 impl SceneMesh<'_> {
-    pub fn triangles(&self) -> impl Iterator<Item = [Point; 3]> + '_ {
-        self.parts().flat_map(|part| {
-            part.triangles.iter().map(move |&triangle| {
-                facing(triangle, part.mirrored).map(|i| part.points[i as usize])
-            })
-        })
-    }
-
     pub fn parts(&self) -> impl Iterator<Item = Part<'_>> + '_ {
-        self.instances.iter().enumerate().flat_map(move |(node, (index, world))| {
+        self.instances.iter().enumerate().flat_map(move |(_node, (index, world))| {
             self.meshes[*index].as_ref().unwrap().iter().map(move |primitive| {
                 let points = if *world == Mat4::identity() {
                     Cow::Borrowed(primitive.points.as_ref())
@@ -233,11 +222,16 @@ impl SceneMesh<'_> {
                     }).collect())
                 };
                 let mirrored = world.fixed_slice::<3, 3>(0, 0).determinant() < 0.0;
-                Part { node, points, triangles: &primitive.triangles, mirrored, appearance: primitive.appearance.as_ref() }
+                Part {
+                    #[cfg(feature = "desktop")]
+                    node: _node,
+                    points, triangles: &primitive.triangles, mirrored, appearance: primitive.appearance.as_ref(),
+                }
             })
         })
     }
 
+    #[cfg(feature = "desktop")]
     pub fn node_count(&self) -> usize {
         self.instances.len()
     }
@@ -431,13 +425,6 @@ fn decode<'a>(mesh: gltf::Mesh, buffers: &'a [Cow<[u8]>], quantized: bool,
     }).collect()
 }
 
-/// Keep file and decompression buffers alive while their accessors are in use.
-pub fn with_scene<T>(
-    path: &Path, load_appearance: bool, consume: impl FnOnce(&SceneMesh<'_>) -> Result<T>,
-) -> Result<T> {
-    with_scene_file(path, load_appearance, None, consume)
-}
-
 #[cfg(feature = "desktop")]
 pub fn with_desktop_scene<T>(
     path: &Path, consume: impl FnOnce(&SceneMesh<'_>) -> Result<T>,
@@ -447,7 +434,9 @@ pub fn with_desktop_scene<T>(
     with_scene_file(path, true, Some(directory), consume)
 }
 
-fn with_scene_file<T>(
+/// Keep file and decompression buffers alive while their accessors are in use.
+/// Compare passes no directory: only the desktop viewer resolves local companions.
+pub(super) fn with_scene_file<T>(
     path: &Path, load_appearance: bool, directory: Option<&Path>,
     consume: impl FnOnce(&SceneMesh<'_>) -> Result<T>,
 ) -> Result<T> {

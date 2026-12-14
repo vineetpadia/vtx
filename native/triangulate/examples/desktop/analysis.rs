@@ -4,7 +4,7 @@ use super::{
     analysis_view::Display,
     camera::Camera,
     clearance,
-    geometry::{Body, Snapshot},
+    geometry::{Body, Snapshot, Worker},
     health,
     model::Scene,
     render::Renderer,
@@ -14,14 +14,17 @@ use super::{
     theme,
     vec3::P,
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, OnceLock,
 };
 
 pub struct Study {
     pub bodies: Vec<Body>,
     pub trees: Vec<Bvh>,
+    pub(super) health: health::Cache,
+    pub(super) sampling: sampling::Cache,
 }
 impl Study {
     pub fn build(bodies: Vec<Body>, stop: &AtomicBool) -> Result<Self, String> {
@@ -32,7 +35,12 @@ impl Study {
             .iter()
             .map(|b| Bvh::build(&b.triangles, stop))
             .collect::<Result<_, _>>()?;
-        Ok(Self { bodies, trees })
+        Ok(Self {
+            bodies,
+            trees,
+            health: Default::default(),
+            sampling: Default::default(),
+        })
     }
 }
 
@@ -62,7 +70,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Request {
     mode: Mode,
     selected: Option<usize>,
@@ -117,11 +125,14 @@ impl Reference {
         stop: &AtomicBool,
     ) -> Result<Study, String> {
         let mut bodies = self.snapshot.read(device, queue, stop)?;
+        if self.factor == 1. && self.translation == [0.; 3] {
+            return Study::build(bodies, stop);
+        }
         for b in &mut bodies {
-            if stop.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-            for point in b.triangles.iter_mut().flatten() {
+            for (pos, point) in b.triangles.iter_mut().flatten().enumerate() {
+                if pos % 8192 == 0 && stop.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
                 for i in 0..3 {
                     point[i] = point[i] * self.factor + self.translation[i];
                 }
@@ -139,12 +150,12 @@ fn evaluate(
 ) -> Result<Output, String> {
     match request.mode {
         Mode::Health => {
-            let mut report = health::inspect(&study.bodies, stop)?;
+            let mut report = study.health.report(&study.bodies, stop)?.clone();
             health::check_crossings(&mut report, &study.bodies, &study.trees, stop)?;
             Ok(Output::Health(report))
         }
         Mode::Thickness => match request.local {
-            Some(p) => sampling::local_thickness(study, p).map(Output::Local),
+            Some(p) => sampling::local_thickness_until(study, p, stop).map(Output::Local),
             None => sampling::thickness(study, stop).map(Output::Samples),
         },
         Mode::Clearance => match request.selected {
@@ -161,16 +172,23 @@ fn evaluate(
     }
 }
 
-type Reply = Result<(Arc<Study>, Result<Output, String>), String>;
+type Reply = Result<Output, String>;
 struct Job {
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<Reply>,
-    scope: [Option<usize>; 2],
+    request: Request,
 }
 impl Drop for Job {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+#[derive(PartialEq)]
+struct DeviationSource {
+    tab: Option<usize>,
+    model: u64,
+    units: [Option<f64>; 2],
 }
 
 #[derive(Default)]
@@ -185,16 +203,26 @@ pub struct Panel {
     pub picking: bool,
     request: Option<Request>,
     job: Option<Job>,
-    cache: Option<([Option<usize>; 2], Arc<Study>)>,
-    output: Option<Output>,
+    model: Option<wgpu::Buffer>,
+    cache: Option<([Option<usize>; 2], Arc<OnceLock<Study>>)>,
+    deviation_source: Option<DeviationSource>,
+    reports: Vec<(Request, Arc<Output>)>,
+    output: Option<Arc<Output>>,
     display: Display,
     message: String,
     refresh: bool,
     mapped: bool,
+    focused: bool,
     visibility: u64,
 }
 
 impl Panel {
+    pub fn set_focus(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.refresh = true;
+        }
+    }
     pub fn reference(&self) -> Option<usize> {
         self.reference
     }
@@ -210,6 +238,28 @@ impl Panel {
         self.message.clear();
         self.refresh = true;
     }
+    fn bind_model(&mut self, scene: &Scene) {
+        let model = scene.parts.first().map(|part| &part.positions);
+        if self.model.as_ref() != model {
+            if self.model.is_some() {
+                self.reset_result();
+                self.cache = None;
+                self.reports.clear();
+                self.second = None;
+            }
+            self.model = model.cloned();
+        }
+    }
+    // One compact report per tool plus the last probe, never the BVHs or
+    // assembled triangles. Display changes don't alter model-space results.
+    fn remember(&mut self, request: Request, output: Output) {
+        self.reports.retain(|(r, _)| {
+            r.mode != request.mode || r.local.is_some() != request.local.is_some()
+        });
+        let output = Arc::new(output);
+        self.reports.push((request, output.clone()));
+        self.output = Some(output);
+    }
     pub fn suspend(&mut self, renderer: &Renderer) {
         self.cache = None;
         self.job = None;
@@ -223,6 +273,8 @@ impl Panel {
     }
     pub fn tabs_changed(&mut self) {
         self.reference = None;
+        self.deviation_source = None;
+        self.reports.retain(|(r, _)| r.mode != Mode::Deviation);
         if self.mode == Mode::Deviation {
             self.reset_result();
         }
@@ -232,10 +284,18 @@ impl Panel {
         self.request = Some(Request {
             mode: self.mode,
             selected: self.selected,
-            second: self.second,
-            threshold: self.clearance.unwrap_or(0.),
+            second: if self.mode == Mode::Clearance {
+                self.second
+            } else {
+                None
+            },
+            threshold: if self.mode == Mode::Clearance {
+                self.clearance.unwrap_or(0.)
+            } else {
+                0.
+            },
             local,
-            align: self.align,
+            align: self.mode == Mode::Deviation && self.align,
         });
     }
     pub fn pick(&mut self, hit: Option<super::picking::Hit>) {
@@ -267,16 +327,27 @@ impl Panel {
         other: Option<(&Scene, Option<f64>)>,
         units: Option<f64>,
         renderer: &Renderer,
+        worker: Worker,
     ) -> Result<Job, String> {
         let scope = request.scope();
-        if self.cache.as_ref().is_some_and(|(s, _)| *s != scope) {
-            self.cache = None;
-        }
-        let cached = self.cache.as_ref().map(|(_, s)| s.clone());
-        let source = if cached.is_none() {
-            Some(Snapshot::capture_scope(scene, scope)?)
-        } else {
-            None
+        let cached = self
+            .cache
+            .as_ref()
+            .filter(|(s, _)| *s == scope || (request.mode == Mode::Clearance && *s == [None; 2]))
+            .map(|(_, cell)| cell.clone());
+        let (cell, source) = match cached {
+            Some(cell) if cell.get().is_some() => (cell, None),
+            _ => {
+                // A return to Assemble may have happened in this same frame,
+                // before the renderer applies the new instance transforms.
+                if let Some(explosion) = &scene.explosion {
+                    explosion.apply(&renderer.uploader.queue, 0., false);
+                }
+                let source = Snapshot::capture_scope(scene, scope)?;
+                let cell = Arc::new(OnceLock::new());
+                self.cache = Some((scope, cell.clone()));
+                (cell, Some(source))
+            }
         };
         let reference = if request.mode == Mode::Deviation {
             let (b, b_units) = other.ok_or("Open a second model first.")?;
@@ -292,29 +363,27 @@ impl Panel {
         std::thread::Builder::new()
             .name("VTX geometry analysis".into())
             .spawn(move || {
+                let _worker = worker;
                 let work = || -> Reply {
-                    let study = match cached {
-                        Some(s) => s,
-                        None => Arc::new(Study::build(
-                            source
-                                .ok_or("No snapshot")?
-                                .read(&device, &queue, &cancel)?,
-                            &cancel,
-                        )?),
-                    };
+                    if let Some(snapshot) = source {
+                        let bodies = snapshot.read(&device, &queue, &cancel)?;
+                        let study = Study::build(bodies, &cancel)?;
+                        // Reuse a finished build even when the query itself is cancelled.
+                        cell.get_or_init(|| study);
+                    }
+                    let study = cell.get().ok_or("No snapshot")?;
                     let other = reference
                         .map(|r| r.read(&device, &queue, &cancel))
                         .transpose()?;
                     if cancel.load(Ordering::Relaxed) {
                         return Err("Cancelled".into());
                     }
-                    let result = evaluate(request, &study, other.as_ref(), &cancel);
-                    Ok((study, result))
+                    evaluate(request, study, other.as_ref(), &cancel)
                 };
                 let _ = tx.send(work());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Job { stop, rx, scope })
+        Ok(Job { stop, rx, request })
     }
 
     /// Called before drawing. A dirty map requires a real scene pass, not the cached frame.
@@ -329,17 +398,47 @@ impl Panel {
     ) -> bool {
         if !active {
             let dirty = self.mapped;
-            if dirty || self.busy() || self.picking {
+            if dirty || self.busy() || self.picking || self.cache.is_some() {
                 self.suspend(renderer);
             }
             return dirty;
         }
-        if let Some(request) = self.request.take() {
-            match self.start(request, scene, other, units, renderer) {
-                Ok(job) => self.job = Some(job),
-                Err(e) => {
-                    self.message = e;
+        self.bind_model(scene);
+        if self.mode == Mode::Deviation {
+            let source = other.map(|(scene, b_units)| {
+                // Include the actual reference, not just its tab slot. Avoid
+                // keeping another document's GPU buffers alive while parked.
+                let mut id = DefaultHasher::new();
+                scene.parts.first().map(|p| &p.positions).hash(&mut id);
+                DeviationSource {
+                    tab: self.reference,
+                    model: id.finish(),
+                    units: [units, b_units],
+                }
+            });
+            if source != self.deviation_source {
+                self.deviation_source = source;
+                self.reports.retain(|(r, _)| r.mode != Mode::Deviation);
+                if self.job.is_some() || self.output.is_some() {
+                    self.reset_result();
                     ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(request) = self.request {
+            if let Some((_, report)) = self.reports.iter().find(|(key, _)| *key == request) {
+                self.output = Some(report.clone());
+                self.request = None;
+                self.refresh = true;
+                ctx.request_repaint();
+            } else if let Some(worker) = Worker::acquire() {
+                self.request = None;
+                match self.start(request, scene, other, units, renderer, worker) {
+                    Ok(job) => self.job = Some(job),
+                    Err(e) => {
+                        self.message = e;
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -350,13 +449,10 @@ impl Panel {
                 Err(_) => Some(Err("Analysis worker stopped.".into())),
             };
             if let Some(result) = result {
-                let scope = job.scope;
+                let request = job.request;
                 self.job = None;
-                match result.and_then(|(study, report)| {
-                    self.cache = Some((scope, study));
-                    report
-                }) {
-                    Ok(out) => self.output = Some(out),
+                match result {
+                    Ok(out) => self.remember(request, out),
                     Err(e) => self.message = e,
                 }
                 self.refresh = true;
@@ -370,6 +466,7 @@ impl Panel {
             let markers = self
                 .output
                 .as_ref()
+                .filter(|_| !self.focused)
                 .map(|r| self.display.markers(r, scene))
                 .unwrap_or_default();
             let dirty = self.mapped || !markers.is_empty();
@@ -391,6 +488,7 @@ impl Panel {
         scale: f64,
         unit: &str,
     ) -> bool {
+        self.bind_model(scene);
         let before = (self.mode, self.selected, self.reference, self.align);
         egui::ComboBox::from_id_salt("study")
             .width(ui.available_width() - 8.)
@@ -486,6 +584,7 @@ impl Panel {
             } else {
                 ui.weak("Click a part to scope the check, or run on the whole assembly.");
             }
+            let original = self.clearance;
             let limit = self.clearance.get_or_insert(1. / scale);
             let mut value = *limit * scale;
             ui.horizontal(|ui| {
@@ -502,6 +601,9 @@ impl Panel {
                     *limit = value / scale;
                 }
             });
+            if original.is_some() && original != self.clearance {
+                self.reset_result();
+            }
             ui.weak("Surface distance and potential interference, not penetration depth.");
         }
         if self.mode == Mode::Health {
@@ -538,6 +640,7 @@ impl Panel {
                 }
                 if self.output.is_some() && ui.button("Clear").clicked() {
                     self.cache = None;
+                    self.reports.clear();
                     self.reset_result();
                 }
             });
@@ -552,12 +655,7 @@ impl Panel {
         if !self.message.is_empty() {
             ui.colored_label(theme::palette(ui.ctx()).warning, &self.message);
         }
-        if let Some(out) = &self.output {
-            if let Output::Clearance(r) = out {
-                if self.clearance != Some(r.threshold) {
-                    ui.weak("Threshold changed. Run again to update.");
-                }
-            }
+        if let Some(out) = self.output.as_deref() {
             let changed = self.display.show(ui, scene, camera, out, scale, unit);
             self.refresh |= changed;
             return changed;
@@ -565,6 +663,7 @@ impl Panel {
         false
     }
     /// Offscreen checks use the same snapshots, worker, cache and marker upload as the inspector.
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub fn check(
         &mut self,
         scene: &Scene,
@@ -574,6 +673,7 @@ impl Panel {
         mode: &str,
         output: &std::path::Path,
     ) -> super::Result<()> {
+        self.bind_model(scene);
         self.mode = match mode {
             "health" => Mode::Health,
             "thickness" | "local-thickness" => Mode::Thickness,
@@ -581,9 +681,7 @@ impl Panel {
             "deviation" => Mode::Deviation,
             _ => return Err("Unknown analysis mode".into()),
         };
-        if other.is_some() {
-            self.reference = Some(1);
-        }
+        self.reference = other.map(|_| 1);
         let scale = scene.meters_per_unit.map_or(1., |m| m * 1000.);
         let unit = if scene.meters_per_unit.is_some() {
             "mm"
@@ -609,7 +707,7 @@ impl Panel {
             }
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
-        let csv = match self.output.as_ref().ok_or_else(|| self.message.clone())? {
+        let csv = match self.output.as_deref().ok_or_else(|| self.message.clone())? {
             Output::Health(r) => super::analysis_csv::health(r, scale, unit),
             Output::Clearance(r) => super::analysis_csv::clearance(r, scale, unit),
             Output::Samples(r) => super::analysis_csv::samples(r, scale, unit),
@@ -636,5 +734,53 @@ impl Panel {
             self.display
                 .overlay(ctx, scene, camera, size, out, scale, unit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_request_cancels_old_job_and_survives_busy_worker() {
+        let mut panel = Panel::default();
+        panel.request(None);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        panel.job = Some(Job {
+            stop: stop.clone(),
+            rx,
+            request: panel.request.take().unwrap(),
+        });
+        let worker = Worker::acquire().unwrap();
+        panel.mode = Mode::Thickness;
+        panel.request(Some([1.; 3]));
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(tx.send(Err("obsolete".into())).is_err());
+        assert!(Worker::acquire().is_none());
+        assert!(panel.busy());
+        drop(worker);
+        assert!(Worker::acquire().is_some());
+        assert_eq!(panel.request.unwrap().local, Some([1.; 3]));
+    }
+
+    #[test]
+    fn compact_results_are_bounded_and_reference_changes_are_scoped() {
+        let mut panel = Panel::default();
+        for mode in [Mode::Thickness, Mode::Deviation] {
+            panel.mode = mode;
+            for id in 0..20 {
+                panel.selected = Some(id);
+                panel.request(None);
+                let key = panel.request.take().unwrap();
+                panel.remember(key, Output::Samples(Default::default()));
+            }
+        }
+        assert_eq!(panel.reports.len(), 2);
+        panel.tabs_changed();
+        assert!(panel.output.is_none());
+        assert_eq!(panel.reports.len(), 1);
+        assert_eq!(panel.reports[0].0.mode, Mode::Thickness);
+        assert_eq!(panel.reports[0].0.selected, Some(19));
     }
 }

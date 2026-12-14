@@ -9,6 +9,8 @@ mod sampling;
 mod spatial;
 mod step_geometry;
 mod camera;
+mod culling;
+mod step_cache;
 mod comparison;
 mod report;
 mod undo;
@@ -67,7 +69,7 @@ fn placing_point(tools: &ui::Tools) -> bool {
 
 /// Point measurement picks surfaces, so it shows no edge hover.
 fn hover_allowed(tools: &ui::Tools) -> bool {
-    tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
+    !tools.focused() && tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
         && (!tools.measure || tools.smart_edges() || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter))
 }
 
@@ -561,11 +563,15 @@ impl Viewer {
             self.settings_due = now + Duration::from_secs(1);
             let error = store.error().map(str::to_owned);
             store.poll();
-            if error.as_deref() != store.error() { self.window.request_redraw(); }
+            if error.as_deref() != store.error() {
+                step_cache::enable(store.error().is_none() && store.prefs().step_cache);
+                self.window.request_redraw();
+            }
         }
         let old = self.applied.as_ref();
         if old == Some(store.prefs()) { return None; }
         let prefs = store.prefs().clone();
+        step_cache::enable(prefs.step_cache && store.error().is_none());
         if old.is_none_or(|p| p.dark != prefs.dark) {
             let theme = if prefs.dark { winit::window::Theme::Dark } else { winit::window::Theme::Light };
             self.window.set_theme(Some(theme));
@@ -712,7 +718,8 @@ impl Viewer {
         };
         if let (Some(ui),Some(scene)) = (&mut self.ui,&self.scene) {
             let tools=&mut ui.tools;
-            let active = tools.analyzing() && self.camera.explode == 0.;
+            let active = tools.analysis_open() && self.camera.explode == 0.;
+            tools.analysis.set_focus(tools.focused());
             let workspace=&self.workspace;
             let other = tools.analysis.reference().and_then(|tab| workspace.reference(tab));
             let busy = tools.analysis.busy();
@@ -960,7 +967,7 @@ impl Viewer {
             && interaction.feature_job.is_none()
         {
             let uploader = &self.renderer.uploader;
-            match features::Job::start(scene, &uploader.device, &uploader.queue) {
+            match features::Job::start_cached(scene, &uploader.device, &uploader.queue, &ui.tools.feature_cache, &self.camera) {
                 Ok(job) => {
                     interaction.feature_job = Some(job);
                     ui.tools.indexing = true;
@@ -1723,6 +1730,22 @@ impl ApplicationHandler<Event> for App {
             }
             return;
         }
+        if let WindowEvent::KeyboardInput {event: key, ..} = &event {
+            use winit::keyboard::{Key, NamedKey};
+            if key.state.is_pressed() && !key.repeat {
+                if let Some(ui) = &mut viewer.ui {
+                    if key.logical_key == Key::Named(NamedKey::F11)
+                        || (ui.tools.focused() && key.logical_key == Key::Named(NamedKey::Escape)) {
+                        ui.tools.toggle_focus();
+                        viewer.interaction.cancel_pick();
+                        viewer.interaction.cancel_hover(Some(&mut ui.tools));
+                        ui.tools.cancel_pending();
+                        viewer.window.request_redraw();
+                        return;
+                    }
+                }
+            }
+        }
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
             viewer.modifiers = modifiers.state();
         }
@@ -1973,6 +1996,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if viewer.ui.as_ref().is_some_and(|ui| ui.tools.focused()) && button != MouseButton::Middle {return;}
                 if viewer.comparing() && button != MouseButton::Middle { return; }
                 if state.is_pressed() && viewer.ui.as_mut().is_some_and(|ui| ui.tools.selection.dismiss()) {
                     viewer.window.request_redraw();
@@ -2192,8 +2216,15 @@ pub fn run() -> Result<()> {
     updates::startup();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    // Apply policy before any loader can run, including CLI and preview modes.
+    step_cache::enable(settings::Store::cache_enabled());
     let mut arg = |usage: &'static str| args.next().ok_or(usage);
     let (startup, hot, preview) = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--clear-step-cache") => {
+            step_cache::clear()?;
+            println!("Cleared local STEP cache");
+            return Ok(());
+        }
         Some("--version") => {
             println!("VTX {}", updates::VERSION);
             return Ok(());
@@ -2226,9 +2257,15 @@ pub fn run() -> Result<()> {
         Some("--bench-open") => {
             return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());
         }
+        #[cfg(all(feature = "packaged-desktop", not(test)))]
+        Some(flag @ ("--bench-stability" | "--ui-check")) => {
+            return Err(format!("{flag} is unavailable in packaged builds; use a developer build").into());
+        }
+        #[cfg(any(test, not(feature = "packaged-desktop")))]
         Some("--bench-stability") => {
             return render::bench_stability(&args.map(PathBuf::from).collect::<Vec<_>>());
         }
+        #[cfg(any(test, not(feature = "packaged-desktop")))]
         Some("--ui-check") => {
             let model = arg("Usage: vtx --ui-check MODEL OUTPUT.png [clean|measure|section|section-face|ortho|explode|markup|panels]")?;
             let output = arg("Missing UI screenshot output")?;

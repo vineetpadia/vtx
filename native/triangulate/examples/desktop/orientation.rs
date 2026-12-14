@@ -10,11 +10,18 @@ const SIZE: f32 = 144.;
 
 pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
     let screen = ctx.screen_rect();
-    if scene.plan_view || screen.width() < 400. || screen.height() < 300. {
+    let canvas = ctx.available_rect();
+    if scene.plan_view
+        || screen.width() < 400.
+        || screen.height() < 300.
+        || canvas.width() < SIZE + 24.
+        || canvas.height() < SIZE + 32.
+    {
         return;
     }
     let size = Vec2::splat(SIZE);
-    let pos = screen.right_top() + vec2(-18. - SIZE, ctx.available_rect().top().max(48.) + 6.);
+    // The inspector may grow under the cube. Never let its hit area cover a panel.
+    let pos = canvas.right_top() + vec2(-18. - SIZE, 6.);
     egui::Area::new(egui::Id::new("orientation_cube"))
         .fixed_pos(pos)
         .default_size(size)
@@ -22,6 +29,13 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    "Orientation cube · Fit model",
+                )
+            });
             let center = rect.center();
             let painter = ui.painter_at(rect);
             let fit = rect.right_bottom() - Vec2::splat(14.);
@@ -45,7 +59,7 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
                     egui::CursorIcon::Grab
                 });
             }
-            if response.clicked() && (on_fit || hover.is_some()) {
+            if response.clicked() && (pointer.is_none() || on_fit || hover.is_some()) {
                 if let Some(direction) = hover.take() {
                     camera.rotation = snap(direction);
                     faces = visible_faces(&camera.rotation, center);
@@ -60,7 +74,11 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
                 hover,
                 camera.light_background,
             );
-            fit_button(&painter, fit, on_fit && response.hovered());
+            fit_button(
+                &painter,
+                fit,
+                response.has_focus() || (on_fit && response.hovered()),
+            );
             if on_fit {
                 response.on_hover_text("Fit model");
             }

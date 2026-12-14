@@ -23,36 +23,47 @@ pub fn schedule_repaint(event: &WindowEvent, repaint: bool) -> bool {
 /// Inspector focus is separate from the model state: a section can stay cut
 /// while another tool occupies the same space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page { Parts, Explode, Measure, Properties, Analyze, Section, Notes, Views, Settings, Info, Controls }
+enum Page {
+    Parts,
+    Explode,
+    Measure,
+    Properties,
+    Analyze,
+    Section,
+    Notes,
+    Views,
+    Settings,
+    Info,
+    Controls,
+}
 impl Page {
     fn title(self) -> &'static str {
         match self {
-            Self::Parts => "Parts", Self::Explode => "Explode", Self::Measure => "Measure",
-            Self::Section => "Section", Self::Notes => "Annotations", Self::Info => "Model info", Self::Views => "Saved views",
-            Self::Controls => "Controls", Self::Settings => "Settings", Self::Properties => "Properties", Self::Analyze => "Analyze",
+            Self::Parts => "Parts",
+            Self::Explode => "Explode",
+            Self::Measure => "Measure",
+            Self::Section => "Section",
+            Self::Notes => "Annotations",
+            Self::Info => "Model info",
+            Self::Views => "Saved views",
+            Self::Controls => "Controls",
+            Self::Settings => "Settings",
+            Self::Properties => "Properties",
+            Self::Analyze => "Analyze",
+        }
+    }
+
+    fn tabs(self, mesh: bool) -> &'static [Page] {
+        match self {
+            Self::Parts | Self::Explode => &[Self::Parts, Self::Explode],
+            Self::Analyze | Self::Properties if mesh => &[Self::Analyze, Self::Properties],
+            _ => &[],
         }
     }
 }
-/// The header every tool panel shares: title at left, close at right.
-/// Returns true when the close control was clicked.
-pub(super) fn panel_header(ui: &mut egui::Ui, title: &str, close_hint: &str) -> bool {
-    let mut close = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().size(15.));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = close_button(ui).on_hover_text(close_hint).clicked();
-        });
-    });
-    ui.add_space(5.);
-    close
-}
-/// A panel's close control: a plain glyph with a hover tint, not a box.
+
 pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new("×").size(17.).color(palette(ui.ctx()).muted))
-            .frame(false)
-            .min_size(Vec2::splat(22.)),
-    )
+    Icon::Remove.response(ui, "Close tab · Ctrl+W", false, 22.)
 }
 fn section_shift(ui: &egui::Ui) -> bool {
     ui.input(|i| i.modifiers.shift || i.events.iter().any(|event| {
@@ -193,6 +204,7 @@ pub struct Tools {
     pub open: bool,
     pub file_action: Option<super::file_review::Action>,
     pub preferences: super::preferences::Panel,
+    pub feature_cache: super::features::Cache,
     pub index: Option<Index>,
     pub indexing: bool,
     pub index_failed: bool,
@@ -216,6 +228,7 @@ pub struct Tools {
     pub(super) source_units: Option<f64>,
     pub(super) inches: bool,
     page: Option<Page>,
+    focus_mode: bool,
     last_tools: [bool; 4],
     pub updates_open: bool,
 }
@@ -250,6 +263,7 @@ impl Default for Tools {
             open: false,
             file_action: None,
             preferences: Default::default(),
+            feature_cache: Default::default(),
             index: None,
             indexing: false,
             index_failed: false,
@@ -272,6 +286,7 @@ impl Default for Tools {
             source_units: None,
             inches: false,
             page: None,
+            focus_mode: false,
             last_tools: [false; 4],
             updates_open: false,
         }
@@ -303,7 +318,11 @@ impl Tools {
         let active = self.active_tools();
         for (i, &page) in [Page::Parts, Page::Section, Page::Measure, Page::Notes].iter().enumerate() {
             if active[i] && !self.last_tools[i] { self.page = Some(page); }
-            if !active[i] && self.page == Some(page) { self.page = None; }
+            if !active[i] && (self.page == Some(page)
+                || (page == Page::Parts && self.page == Some(Page::Explode)))
+            {
+                self.page = None;
+            }
         }
         self.last_tools = active;
     }
@@ -318,7 +337,7 @@ impl Tools {
         self.markup.placing = false;
         self.section_pick = false;
         self.cancel_pending();
-        self.parts_open = page == Page::Parts && open;
+        self.parts_open = matches!(page, Page::Parts | Page::Explode) && open;
         self.measure = page == Page::Measure && open;
         self.edge_discovery = false;
         self.hovered = None;
@@ -334,11 +353,23 @@ impl Tools {
         self.last_tools = self.active_tools();
     }
 
+    /// Only hide the UI. Keep the inspector, review draft, picks and camera intact.
+    pub fn toggle_focus(&mut self) {
+        self.focus_mode = !self.focus_mode;
+    }
+
+    pub fn focused(&self) -> bool {
+        self.focus_mode
+    }
+
     pub fn open_views(&mut self) { self.toggle_page(Page::Views); }
     pub fn open_settings(&mut self) { self.page = Some(Page::Settings); }
     pub fn open_properties(&mut self) { self.toggle_page(Page::Properties); }
     pub fn open_analysis(&mut self) { self.toggle_page(Page::Analyze); }
-    pub fn analyzing(&self) -> bool { self.page == Some(Page::Analyze) && self.bar.compare.is_none() }
+    pub fn analysis_open(&self) -> bool {
+        self.page == Some(Page::Analyze) && self.bar.compare.is_none()
+    }
+    pub fn analyzing(&self) -> bool { !self.focused() && self.analysis_open() }
     pub fn toggle_measure(&mut self) { self.toggle_page(Page::Measure); }
     pub fn edge_result(&self) -> bool { self.mode == Mode::Edge || (self.mode == Mode::Smart && self.selected.is_some()) }
 
@@ -423,6 +454,23 @@ impl Tools {
         self.deferred = None;
         self.serial = self.serial.wrapping_add(1);
     }
+    pub fn release_inactive(&mut self, renderer: &super::render::Renderer) {
+        self.analysis.suspend(renderer);
+        self.properties.release_inactive();
+        self.screen_edges = None;
+        self.hovered = None;
+        self.indexing = false;
+        self.selection.dismiss();
+        self.cancel_pending();
+        // Release derived paths on large idle documents unless they back a
+        // live selection (including source-geometry attribution).
+        if self.selected.is_none() && self.index.as_ref().is_some_and(|i| i.features.len() > 4096) {
+            self.index = None;
+            self.edge_discovery = false;
+            self.feature_cache = Default::default();
+        }
+    }
+
     pub fn set_index(&mut self, index: Index, scene: &Scene) {
         self.indexing = false;
         self.index = Some(index);
@@ -563,10 +611,16 @@ impl Tools {
             ];
             let label = OPTIONS.iter().find(|(v, _)| *v == self.source_units).map_or("Unspecified", |(_, name)| *name);
             ui.horizontal(|ui| {
-                ui.label("Source units");
-                egui::ComboBox::from_id_salt("source-units").selected_text(label).show_ui(ui, |ui| {
-                    for (value, label) in OPTIONS { ui.selectable_value(&mut self.source_units, value, label); }
-                });
+                let title = ui.label("Source units");
+                egui::ComboBox::from_id_salt("source-units")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in OPTIONS {
+                            ui.selectable_value(&mut self.source_units, value, label);
+                        }
+                    })
+                    .response
+                    .labelled_by(title.id);
             });
             if before != self.source_units && self.history.has_pins() { self.save_pins(); }
         }
@@ -588,15 +642,112 @@ impl Tools {
             None => (1., "units"),
         }
     }
-    pub fn source_label(&self) -> Option<&'static str> { self.reading().map(|r|r.source) }
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
+    pub fn source_label(&self) -> Option<&'static str> {
+        self.reading().map(|r| r.source)
+    }
 
-    pub fn result(&self, scene: &Scene) -> Option<String> {
-        if scene.raster_size.is_some() { return None; }
+    fn readout(&self, scene: &Scene) -> Option<(measurement::Reading, String)> {
+        if scene.raster_size.is_some() {
+            return None;
+        }
         let (scale, suffix) = self.scale(scene);
         let reading = self.reading()?;
         let text = reading.value.display(scale, suffix);
-        Some(if self.mode == Mode::Diameter { format!("Ø {text}") } else { text })
+        let text = if self.mode == Mode::Diameter { format!("Ø {text}") } else { text };
+        Some((reading, text))
     }
+
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
+    pub fn result(&self, scene: &Scene) -> Option<String> {
+        self.readout(scene).map(|(_, text)| text)
+    }
+
+    fn focus_button(&mut self, ui: &mut egui::Ui) {
+        if ui.add(egui::Button::new("Focus mode").shortcut_text("F11"))
+            .on_hover_text("Hide controls and overlays. Press F11 or Esc to return.")
+            .clicked()
+        {
+            self.toggle_focus();
+            ui.ctx().request_discard("Hide the inspector and toolbar");
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn model_tools(&mut self, ui: &mut egui::Ui, scene: &Scene, menu: bool) -> bool {
+        let mut changed = false;
+        let mesh = scene.triangles > 0;
+        let assembly = scene.explosion.is_some();
+        for (page, hint) in [
+            (Page::Parts, "Show, isolate or explode components"),
+            (Page::Measure, "Measure edges, points or faces · M"),
+            (Page::Section, "Inspect a cut through the model · S"),
+            (Page::Analyze, "Analyze geometry and inspect properties"),
+            (Page::Properties, "Inspect dimensions and physical properties"),
+        ] {
+            if (page == Page::Parts && !assembly) || (page == Page::Analyze && !mesh)
+                || (page == Page::Properties && mesh && !menu)
+            {
+                continue;
+            }
+            let active = self.page == Some(page)
+                || (page == Page::Parts && self.page == Some(Page::Explode))
+                || (!menu && page == Page::Analyze && self.page == Some(Page::Properties));
+            let split = page == Page::Analyze && !menu;
+            let spacing = ui.spacing().item_spacing.x;
+            if split {
+                ui.spacing_mut().item_spacing.x = 0.;
+            }
+            if ui.selectable_label(active, page.title()).on_hover_text(hint).clicked() {
+                self.toggle_page(page);
+                changed |= page == Page::Section;
+                if menu {
+                    ui.close();
+                }
+            }
+            if split {
+                ui.spacing_mut().item_spacing.x = spacing;
+                let options = Icon::Options.response(ui, "Analyze and Properties", false, 22.)
+                    .on_hover_text("Analyze and Properties");
+                egui::Popup::menu(&options).show(|ui| {
+                    if ui.button("Analyze").clicked() {
+                        self.open_analysis();
+                        ui.close();
+                    }
+                    if ui.button("Properties").clicked() {
+                        self.open_properties();
+                        ui.close();
+                    }
+                });
+            }
+        }
+        changed
+    }
+
+    fn inspector_header(&mut self, ui: &mut egui::Ui, page: Page, mesh: bool) {
+        ui.horizontal(|ui| {
+            let tabs = page.tabs(mesh);
+            if tabs.is_empty() {
+                ui.label(RichText::new(page.title()).strong().size(15.));
+            }
+            for &tab in tabs {
+                if ui.selectable_label(page == tab, tab.title()).clicked() && page != tab {
+                    self.toggle_page(tab);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Icon::Remove.button(ui, "Close panel") {
+                    self.toggle_page(page);
+                }
+                if page == Page::Settings && ui.button("Controls").clicked() {
+                    self.toggle_page(Page::Controls);
+                }
+            });
+        });
+        ui.separator();
+        ui.add_space(4.);
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -607,8 +758,16 @@ impl Tools {
         activity: &Activity,
     ) -> bool {
         let mut changed = false;
+        if self.focused() {
+            // Hidden text edits and menus must not consume the exit shortcut.
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            egui::Popup::close_all(ctx);
+            self.selection.dismiss();
+        }
         if self.bar.compare.is_some() {
-            self.bar.comparison(ctx);
+            if !self.focused() {
+                self.bar.comparison(ctx);
+            }
             return false;
         }
         if !scene.is_some_and(|s| s.explosion.is_some()) {
@@ -620,6 +779,32 @@ impl Tools {
         let old_explode = camera.explode;
         let old_explode_layout = camera.legacy_explode;
         self.dragging_explode = false;
+        if !self.focused() {
+            changed |= self.workspace(ctx, scene, camera, size, name, activity);
+        }
+        // Selection shortcuts (fit, hide, etc.) still work without the popup.
+        if let Some(scene) = scene.filter(|s| s.raster_size.is_none()) {
+            let (redraw, plane) = self.selection.run(ctx, scene, camera, super::camera::aspect(size));
+            changed |= redraw;
+            if let Some(plane) = plane {
+                self.cancel_pending();
+                self.apply_plane(plane, scene, camera);
+                ctx.request_repaint();
+            }
+        }
+        self.finish_view(ctx, scene, camera, size, old_explode, old_explode_layout, changed)
+    }
+
+    fn workspace(
+        &mut self,
+        ctx: &egui::Context,
+        scene: Option<&Scene>,
+        camera: &mut Camera,
+        size: [u32; 2],
+        name: &str,
+        activity: &Activity,
+    ) -> bool {
+        let mut changed = false;
         let available = scene.is_some();
         let colors = palette(ctx);
         let opening = activity.opening_shown(ctx);
@@ -627,7 +812,7 @@ impl Tools {
             let (title, detail) = match activity {
                 Activity::Idle => (
                     "Open a model".to_owned(),
-                    "Drop a model or drawing here, or use Open above.".to_owned(),
+                    "Drop a model or drawing here, or press Ctrl+O.".to_owned(),
                 ),
                 Activity::Opening { .. } => match opening {
                     Some(file) => (format!("Opening {file}…"), String::new()),
@@ -642,7 +827,7 @@ impl Tools {
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .interactable(false)
                 .show(ctx, |ui| {
-                    ui.set_max_width(520.);
+                    ui.set_max_width(520_f32.min((ctx.screen_rect().width() - 32.).max(1.)));
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(title).size(23.).color(colors.ink));
                         // Reserve the detail line in every state so the title
@@ -672,55 +857,43 @@ impl Tools {
                     widgets.inactive.bg_stroke = egui::Stroke::NONE;
                     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                    // Fix the row height first, so the wordmark is centered
-                    // on the buttons that follow rather than on itself.
-                    ui.set_min_height(ui.spacing().interact_size.y.max(26.));
-                    ui.label(RichText::new("VTX").strong().color(colors.ink).size(14.));
-                    ui.add_space(10.);
-                    if ui
-                        .button("Open")
-                        .on_hover_text("Open model · Ctrl+O")
-                        .clicked()
-                    {
+                    let width = ui.available_width();
+                    ui.set_min_height(30.);
+                    if width >= 620. {
+                        ui.label(RichText::new("VTX").strong().color(colors.ink).size(14.));
+                        ui.add_space(10.);
+                    } else {
+                        ui.spacing_mut().button_padding.x = if width < 215. { 1. } else { 5. };
+                        ui.spacing_mut().item_spacing.x = if width < 215. { 2. } else { 4. };
+                    }
+                    let model = scene.filter(|s| s.raster_size.is_none());
+                    let tiny = width < 260. && model.is_some();
+                    if !tiny && ui.button("Open").on_hover_text("Open model · Ctrl+O").clicked() {
                         self.open = true;
                     }
-                    if let Some(scene) = scene {
-                        if scene.explosion.is_some()
-                            && ui.selectable_label(self.page == Some(Page::Parts), "Parts")
-                                .on_hover_text("Show or isolate assembly components")
-                                .clicked()
-                        {
-                            self.toggle_page(Page::Parts);
-                        }
-                        if scene.explosion.is_some() && ui.selectable_label(self.page == Some(Page::Explode), "Explode").clicked() {
-                            self.toggle_page(Page::Explode);
+                    if let Some(model) = model {
+                        if width < 490. {
+                            ui.menu_button("Tools", |ui| {
+                                if tiny && ui.button("Open…").clicked() {
+                                    self.open = true;
+                                    ui.close();
+                                }
+                                changed |= self.model_tools(ui, model, true);
+                            });
+                        } else {
+                            changed |= self.model_tools(ui, model, false);
                         }
                     }
-                    ui.add_enabled_ui(available && scene.is_some_and(|s| s.raster_size.is_none()), |ui| {
-                        if ui
-                            .selectable_label(self.page == Some(Page::Measure), "Measure")
-                            .on_hover_text("Select edges or measure points · M")
-                            .clicked()
-                        {
-                            self.toggle_page(Page::Measure);
-                        }
-                        if ui
-                            .selectable_label(self.page == Some(Page::Section), "Section")
-                            .on_hover_text("Inspect inside with a visual cut · S")
-                            .clicked()
-                        {
-                            self.toggle_page(Page::Section);
-                            changed = true;
-                        }
-                        if ui.selectable_label(self.page == Some(Page::Properties), "Properties").clicked() {
-                            self.open_properties();
-                        }
-                        if scene.is_some_and(|s| s.triangles > 0) && ui.selectable_label(self.page == Some(Page::Analyze), "Analyze").clicked() {
-                            self.open_analysis();
-                        }
+                    if available {
                         ui.menu_button("Views", |ui| {
-                            for (label, key, redo, enabled) in [("Undo", "Ctrl+Z", false, self.bar.undo), ("Redo", "Ctrl+Y", true, self.bar.redo)] {
-                                if ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(key)).clicked() {
+                            self.focus_button(ui);
+                            let Some(scene) = model else { return };
+                            for (label, key, redo, enabled) in [
+                                ("Undo", "Ctrl+Z", false, self.bar.undo),
+                                ("Redo", "Ctrl+Y", true, self.bar.redo),
+                            ] {
+                                let button = egui::Button::new(label).shortcut_text(key);
+                                if ui.add_enabled(enabled, button).clicked() {
                                     self.bar.action = Some(super::tabs::Action::Undo(redo));
                                     ui.close();
                                 }
@@ -740,44 +913,40 @@ impl Tools {
                                 ("Top", 0., std::f32::consts::FRAC_PI_2),
                                 ("Bottom", 0., -std::f32::consts::FRAC_PI_2),
                             ];
+                            let mut reframe = false;
                             for (label, yaw, pitch) in views {
                                 if ui.button(label).clicked() {
                                     camera.rotation =
                                         glm::quat_angle_axis(pitch, &glm::vec3(1., 0., 0.))
                                             * glm::quat_angle_axis(yaw, &glm::vec3(0., 1., 0.));
-                                    if let Some(scene) = scene {
-                                        camera.frame(scene, size[0] as f32 / size[1].max(1) as f32);
-                                    }
-                                    changed = true;
+                                    reframe = true;
                                     ui.close();
                                 }
                             }
                             ui.separator();
-                            if ui
-                                .checkbox(&mut camera.orthographic, "Orthographic")
-                                .changed()
-                            {
-                                if let Some(scene) = scene {
-                                    camera.frame(scene, size[0] as f32 / size[1].max(1) as f32);
-                                }
-                                changed = true;
-                            }
+                            reframe |= ui.checkbox(&mut camera.orthographic, "Orthographic").changed();
                             changed |= ui.checkbox(&mut camera.edges, "Edges").changed();
                             changed |= camera.style_controls(ui);
-                            if ui.button("Fit view     F").clicked() {
-                                if let Some(scene) = scene {
-                                    camera.frame(scene, size[0] as f32 / size[1].max(1) as f32);
-                                }
-                                changed = true;
+                            if ui.add(egui::Button::new("Fit view").shortcut_text("F")).clicked() {
+                                reframe = true;
                                 ui.close();
                             }
+                            if reframe {
+                                camera.frame(scene, super::camera::aspect(size));
+                                changed = true;
+                            }
                         });
-                    });
-                    if ui.add_enabled(available, egui::Button::new("Annotate").selected(self.page == Some(Page::Notes))).clicked() {
+                    }
+                    let annotate = egui::Button::new("Annotate").selected(self.page == Some(Page::Notes));
+                    if ui.add_enabled(available, annotate).clicked() {
                         self.toggle_page(Page::Notes);
                     }
-                    if ui.selectable_label(self.page == Some(Page::Settings), "Settings").clicked() {
+                    let settings = matches!(self.page, Some(Page::Settings | Page::Controls | Page::Info));
+                    if Icon::Settings.control(ui, "Settings", settings, 30.) {
                         self.toggle_page(Page::Settings);
+                    }
+                    if ui.available_width() < 60. && matches!(activity, Activity::Idle) {
+                        return;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // The canvas already says what is happening when no
@@ -808,14 +977,21 @@ impl Tools {
         self.bar.strip(ctx);
         // The inspector overlays the canvas; never resize the camera's coordinate space.
         if let Some(page) = self.page {
-            egui::SidePanel::left("inspector").exact_width(298.).resizable(false)
-                .frame(tool_frame(ctx)).show(ctx, |ui| {
-                    if panel_header(ui, page.title(), "Close panel") {
-                        self.toggle_page(page);
-                        return;
+            let width = ctx.available_rect().width();
+            let min_width = width.min(278.);
+            let max_width = (width - 100.).clamp(min_width, 540.);
+            egui::SidePanel::left("inspector")
+                .default_width(298.)
+                .width_range(min_width..=max_width)
+                .resizable(true)
+                .frame(tool_frame(ctx))
+                .show(ctx, |ui| {
+                    if ui.available_width() < 250. {
+                        ui.spacing_mut().button_padding.x = 5.;
+                        ui.spacing_mut().item_spacing.x = 4.;
                     }
-                    ui.separator();
-                    ui.add_space(6.);
+                    self.inspector_header(ui, page, scene.is_some_and(|s| s.triangles > 0));
+                    let Some(page) = self.page else { return };
                     if page == Page::Parts {
                         if let Some(scene) = scene.filter(|s| s.explosion.is_some()) {
                             super::bom::show(ui, scene);
@@ -841,36 +1017,48 @@ impl Tools {
                 super::orientation::show(ctx, camera, scene);
             }
             changed |= before != (camera.rotation, camera.zoom, camera.pan);
-            let (redraw, plane) = self.selection.run(ctx, scene, camera, super::camera::aspect(size));
-            changed |= redraw;
-            if let Some(plane) = plane {
-                self.cancel_pending();
-                self.apply_plane(plane, scene, camera);
-                ctx.request_repaint();
-            }
         }
-        changed |= self.finish_view(ctx, scene, camera, size, old_explode, old_explode_layout, changed);
         changed
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui, page: Page, scene: Option<&Scene>, camera: &mut Camera, size: [u32; 2], name: &str) -> bool {
-        let colors = palette(ui.ctx());
+    fn inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: Page,
+        scene: Option<&Scene>,
+        camera: &mut Camera,
+        size: [u32; 2],
+        name: &str,
+    ) -> bool {
         let mut changed = false;
-        let ctx = ui.ctx().clone();
+        if matches!(page, Page::Controls | Page::Info) && ui.button("Back to Settings").clicked() {
+            self.open_settings();
+            return false;
+        }
         if page == Page::Settings {
             if self.preferences.show(ui) { return false; }
             ui.separator();
             if let Some(path) = self.recent.menu(ui) { self.recent_open = Some(path); }
             if let Some(scene) = scene {
                 use super::{capture::Request, file_review::Action};
-                ui.horizontal(|ui| {
-                    for (label, action) in [("Previous", Action::Previous), ("Reload", Action::Reload), ("Next", Action::Next)] {
-                        if ui.button(label).clicked() { self.file_action = Some(action); }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, action) in [
+                        ("Previous", Action::Previous),
+                        ("Reload", Action::Reload),
+                        ("Next", Action::Next),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.file_action = Some(action);
+                        }
                     }
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Copy image").on_hover_text("Ctrl+Shift+C").clicked() { self.capture = Some(Request::Copy); }
-                    if ui.button("Save PNG…").on_hover_text("Ctrl+Shift+S").clicked() { self.capture = Some(Request::Save); }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copy image").on_hover_text("Ctrl+Shift+C").clicked() {
+                        self.capture = Some(Request::Copy);
+                    }
+                    if ui.button("Save PNG…").on_hover_text("Ctrl+Shift+S").clicked() {
+                        self.capture = Some(Request::Save);
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Model info").clicked() { self.toggle_page(Page::Info); }
@@ -880,11 +1068,11 @@ impl Tools {
                     }
                 });
             }
-            ui.horizontal(|ui| {
-                if ui.button("Controls").clicked() { self.toggle_page(Page::Controls); }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("VTX {}", super::updates::VERSION));
                 if ui.button("Check for updates").clicked() { self.updates_open = true; }
             });
-            ui.weak(format!("VTX {}", super::updates::VERSION));
         }
         if let Some(scene) = scene.filter(|_| page == Page::Analyze) {
             let (scale, unit) = self.scale(scene);
@@ -895,244 +1083,11 @@ impl Tools {
             ui.separator();
             self.properties.show(ui, scene, camera, self.source_units, self.inches);
         }
-        if page == Page::Measure {
-                    let has_faces = scene.is_some_and(|s| !s.plan_view && s.triangles > 0);
-                    if !has_faces && matches!(self.mode, Mode::Smart | Mode::Faces | Mode::PointFace) { self.mode = Mode::Edge; }
-                    let old = self.mode;
-                    super::symbols::modes(ui, &mut self.mode, has_faces);
-                    if old != self.mode {
-                        self.clear();
-                    }
-                    ui.add_space(8.);
-                    let hint = match self.mode {
-                        Mode::Smart if self.first_face.is_some() => "Pick a second face for separation or angle.",
-                        Mode::Smart => "Click an edge or two faces. Ctrl-click a second edge to compare.",
-                        Mode::Faces => "Pick two faces for plane separation or acute angle.",
-                        Mode::PointFace => "Pick a point, then a face for perpendicular distance to its plane.",
-                        Mode::Distance => "Click two points on the model.",
-                        Mode::Angle => "Click three points. The middle point is the vertex.",
-                        Mode::Diameter => "Click a circular rim or cylindrical wall.",
-                        Mode::Edge => "Click an edge. Ctrl-click another to compare.",
-                    };
-                    ui.label(RichText::new(hint).color(colors.muted).size(12.));
-                    if matches!(self.mode, Mode::Distance | Mode::Angle) {
-                        ui.checkbox(&mut self.snap, "Snap to endpoints and centers");
-                    }
-                    if let Some(scene) = scene {
-                        self.unit_controls(ui, scene);
-                        ui.add_space(10.);
-                        if let Some((area, perimeter)) = self.face_metrics {
-                            let (scale, unit) = self.scale(scene);
-                            ui.label("First face · analytic STEP trims");
-                            ui.label(format!("Area   {:.3} {unit}²", area * scale * scale));
-                            ui.label(format!("Perimeter   {:.3} {unit}", perimeter * scale));
-                            ui.separator();
-                        }
-                        if let Some(result) = self.result(scene) {
-                            if let Some(reading) = self.reading() { ui.label(reading.label); }
-                            ui.label(RichText::new(&result).size(28.).strong().color(colors.ink));
-                            if self.edge_result() && self.pair.is_some() {
-                                let (scale,suffix)=self.scale(scene);
-                                let mut remove=None;
-                                for (i,f) in self.selected_edges.iter().enumerate(){ui.horizontal(|ui|{ui.label(RichText::new(format!("Edge {} · {:.3} {suffix}",i+1,f.length()*scale)).color(if i==0{colors.accent}else{colors.second}));if close_button(ui).on_hover_text("Remove edge").clicked(){remove=Some(i);}});}
-                                if let Some(i)=remove{let f=self.selected_edges[i].clone();self.select_edge(Some(f),true);}
-                                if let Some(pair)=&self.pair {
-                                    if let Some(angle)=pair.angle {ui.label(format!("Acute angle  {angle:.2}°"));}
-                                    if let (Some(a),Some(b))=(self.selected_edges[0].circle(),self.selected_edges[1].circle()){ui.label(format!("Center distance  {:.3} {suffix}",(0..3).map(|i|(a.center[i]-b.center[i]).powi(2)).sum::<f64>().sqrt()*scale));}
-                                    ui.label(format!("Total edge length  {:.3} {suffix}",self.selected_edges.iter().map(Feature::length).sum::<f64>()*scale));
-                                }
-                            } else if self.mode == Mode::Diameter || self.edge_result() {
-                                if let Some(feature) = &self.selected {
-                                    let (scale, suffix) = self.scale(scene);
-                                    if let Some(c) = feature.circle() {
-                                        if self.edge_result() { ui.label(format!("Diameter  {:.3} {suffix}",c.radius*2.*scale)); }
-                                        ui.label(format!(
-                                            "Radius  {:.3} {suffix}",
-                                            c.radius * scale
-                                        ));
-                                        if let Feature::Cylinder { height, .. } = feature {
-                                            let [x,y,z] = c.normal();
-                                            ui.label(format!("Axial span   {:.3} {suffix}", height.abs() * scale));
-                                            ui.label(format!("Axis   {x:.3}, {y:.3}, {z:.3}"));
-                                        }
-                                        ui.label(if matches!(feature, Feature::Cylinder { .. }) {
-                                            "Cylindrical wall"
-                                        } else if c.sweep.abs() > std::f64::consts::TAU - 0.02 {
-                                            "Circular edge"
-                                        } else {
-                                            "Circular arc"
-                                        });
-                                    } else {
-                                        ui.label(if matches!(feature,Feature::Line{..}){"Straight edge"}else{"Curved edge"});
-                                    }
-                                }
-                            }
-                            if self.mode == Mode::Distance {
-                                let (scale, suffix) = self.scale(scene);
-                                let a = self.points[0];
-                                let b = self.points[1];
-                                ui.label(
-                                    RichText::new(format!(
-                                        "ΔX  {:.3}     ΔY  {:.3}     ΔZ  {:.3} {suffix}",
-                                        (f64::from(b[0]) - f64::from(a[0])) * scale,
-                                        (f64::from(b[1]) - f64::from(a[1])) * scale,
-                                        (f64::from(b[2]) - f64::from(a[2])) * scale
-                                    ))
-                                    .size(11.)
-                                    .color(colors.muted),
-                                );
-                            }
-                            ui.add_space(6.);
-                            ui.horizontal(|ui| {
-                                if Icon::Copy.button(ui, "Copy measurement") {
-                                    let reading = self.reading().unwrap();
-                                    let mut text = format!("{}: {result}", reading.label);
-                                    if let Some(pair)=&self.pair {
-                                        let (scale,suffix)=self.scale(scene);
-                                        text.push_str(&format!("; edge 1: {:.3} {suffix}; edge 2: {:.3} {suffix}",self.selected_edges[0].length()*scale,self.selected_edges[1].length()*scale));
-                                        if let Some(angle)=pair.angle{text.push_str(&format!("; acute angle: {angle:.2}°"));}
-                                        if let (Some(a),Some(b))=(self.selected_edges[0].circle(),self.selected_edges[1].circle()) {
-                                            text.push_str(&format!("; center distance: {:.3} {suffix}",super::vec3::length(super::vec3::sub(a.center,b.center))*scale));
-                                        }
-                                    }
-                                    if let Some(c) =
-                                        self.selected.as_ref().and_then(Feature::circle)
-                                    {
-                                        let (scale, suffix) = self.scale(scene);
-                                        text.push_str(&format!("; R {:.3} {suffix}", c.radius * scale));
-                                    }
-                                    text.push_str("; ");
-                                    text.push_str(reading.source);
-                                    ctx.copy_text(text);
-                                }
-                                if Icon::Clear.button(ui, "Clear current measurement") {
-                                    self.clear();
-                                }
-                            });
-                        } else if matches!(self.mode, Mode::Smart | Mode::Faces | Mode::PointFace) {
-                            ui.strong(if self.first_face.is_some() { "Select target face" } else if self.mode == Mode::PointFace { "Select a point" } else if self.mode == Mode::Smart { "Select an edge or face" } else { "Select first face" });
-                            if self.first_face.is_some() && Icon::Clear.button(ui, "Clear selection") { self.clear(); }
-                        } else if matches!(self.mode, Mode::Distance | Mode::Angle) {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {} points",
-                                    self.points.len(),
-                                    if self.mode == Mode::Distance { 2 } else { 3 }
-                                ))
-                                .size(23.)
-                                .color(colors.muted),
-                            );
-                            if !self.points.is_empty() && Icon::Clear.button(ui, "Clear selected points") {
-                                self.clear();
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("Select an edge")
-                                    .size(23.)
-                                    .color(colors.muted),
-                            );
-                        }
-                        ui.add_space(9.);
-                        ui.separator();
-                        if let Some(reading) = self.reading() {
-                            ui.label(RichText::new(reading.source).size(11.).color(colors.muted));
-                        }
-                        if scene.meters_per_unit.is_none() && self.source_units.is_none() {
-                            ui.label(
-                                RichText::new("Choose source units to read mm or inches.")
-                                    .size(11.)
-                                    .color(colors.warning),
-                            );
-                        }
-                        // A surface read usually completes within a frame or
-                        // two. Announce work only once it is perceptible, and
-                        // keep the row reserved so the panel never jumps.
-                        let busy = self.indexing || self.pending;
-                        let now = std::time::Instant::now();
-                        let since = *self.busy_since.get_or_insert(now);
-                        if !busy {
-                            self.busy_since = None;
-                        }
-                        let shown = busy && now.duration_since(since) >= BUSY_NOTICE;
-                        if busy && !shown {
-                            ctx.request_repaint_after(BUSY_NOTICE - now.duration_since(since));
-                        }
-                        let status = if shown && self.indexing {
-                            "Finding edges…"
-                        } else if shown {
-                            "Reading surface…"
-                        } else if busy {
-                            ""
-                        } else {
-                            self.message.as_str()
-                        };
-                        ui.label(if status.is_empty() { " " } else { status });
-                        let (scale, suffix) = self.scale(scene);
-                        if self.history.show(ui, scale, suffix) { self.save_pins(); }
-                    }
+        if let Some(scene) = scene.filter(|_| page == Page::Measure) {
+            self.measurement_panel(ui, scene);
         }
-        if page == Page::Section {
-                    ui.horizontal(|ui| {
-                        for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
-                            if ui.selectable_label(self.section_normal.is_none() && self.axis == i, *label).clicked() {
-                                self.axis = i;
-                                self.section_normal = None;
-                                self.section_pick = false;
-                                self.cancel_pending();
-                                changed = true;
-                            }
-                        }
-                        changed |= ui.checkbox(&mut self.flip, "Flip").changed();
-                    });
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    ui.spacing_mut().interact_size.y = 30.;
-                    changed |= section_slider(ui, &mut self.position).changed();
-                    if let Some(scene) = scene {
-                        let [min, max] = super::section::projection_bounds(scene, camera, self.section_direction());
-                        let span = max - min;
-                        let (unit, suffix) = self.scale(scene);
-                        let mut offset = f64::from(min + self.position * span) * unit;
-                        ui.horizontal(|ui| {
-                            ui.label("Position");
-                            if section_offset(ui, &mut offset, suffix).changed() && span > 0. {
-                                self.position = ((offset / unit - f64::from(min)) / f64::from(span)).clamp(0., 1.) as f32;
-                                changed = true;
-                            }
-                            // Always lay out both buttons, including the frame in which minus clicks.
-                            let (_, back) = section_nudge(ui, "−");
-                            let (_, forward) = section_nudge(ui, "+");
-                            let delta = forward - back;
-                            if delta != 0. && span > 0. {
-                                self.position = (self.position + (delta / unit) as f32 / span).clamp(0., 1.);
-                                changed = true;
-                            }
-                        });
-                    }
-                    ui.small("Drag the handle on the model. Shift for fine motion, double-click to center.");
-                    if ui.selectable_label(self.section_pick, "Pick face to place cut").clicked() {
-                        self.cancel_pending();
-                        self.section_pick = !self.section_pick;
-                        self.measure = false;
-                        self.edge_discovery = false;
-                        self.hovered = None;
-                        self.markup.placing = false;
-                        changed = true;
-                    }
-                    if self.section_pick {
-                        if self.pending {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label("Reading selected face…"); });
-                        } else {
-                            ui.label("Click a model face. The cut follows its surface plane.");
-                        }
-                        if !self.message.is_empty() { ui.label(&self.message); }
-                    } else if self.section_normal.is_some() {
-                        ui.label("Face selected · slider moves parallel to the face");
-                    }
-                    if ui.button("Look at cut").clicked() {
-                        camera.look_at_plane(self.section_direction(), self.flip);
-                        changed = true;
-                    }
-                    if let Some(scene) = scene { changed |= camera.section_controls(ui, scene); }
+        if let Some(scene) = scene.filter(|_| page == Page::Section) {
+            changed |= self.section_panel(ui, scene, camera);
         }
         if let Some(scene) = scene.filter(|_| matches!(page, Page::Notes | Page::Views)) {
             let was_placing = self.markup.placing;
@@ -1158,17 +1113,19 @@ impl Tools {
             if self.markup.placing && !was_placing {
                 self.measure = false;
                 self.edge_discovery = false;
-                self.clear();
+                self.cancel_pending();
             }
         }
         if let Some(scene) = scene.filter(|_| page == Page::Explode) {
             if let Some(explosion) = &scene.explosion {
-                ui.label(format!("{} components", explosion.count));
+                let label = ui.label(format!("Explode · {} components", explosion.count));
                 let mut percent = camera.explode * 100.;
-                ui.spacing_mut().slider_width = ui.available_width() - 70.;
-                let slider = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"));
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.).max(1.);
+                let slider = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"))
+                    .labelled_by(label.id);
                 self.dragging_explode = slider.dragged();
-                let mut amount = percent / 100.;
+                // A passive percent round-trip must not refit or clear a selection.
+                let mut amount = if slider.changed() { percent / 100. } else { camera.explode };
                 ui.horizontal(|ui| {
                     if ui.button("Assemble").clicked() { amount = 0.; }
                     if ui.button("Fit").clicked() {
@@ -1186,7 +1143,33 @@ impl Tools {
             }
         }
         if page == Page::Controls {
-            ui.label("Middle drag — rotate\nCtrl + middle drag — pan\nShift + middle drag — zoom\nAlt + middle drag — roll\nScroll — zoom\nF — fit selection or model\nR — reset\nRight click — part and face actions\nH — hide  ·  Shift+H — show all\nI — isolate  ·  T — transparency\nN — normal to picked face\nM — measure  ·  S — section\nCtrl+Shift+C — copy view\nCtrl+Shift+S — save PNG\nCtrl+Z / Ctrl+Y — undo / redo\nCtrl+Tab — next tab\nCtrl+W — close tab\nEsc — leave tools");
+            ui.add_enabled_ui(scene.is_some(), |ui| self.focus_button(ui));
+            ui.label("F11 or Esc returns to the inspector.");
+            ui.separator();
+            ui.strong("Navigation");
+            ui.label("Middle drag — rotate\n\
+                      Ctrl + middle drag — pan\n\
+                      Shift + middle drag — zoom\n\
+                      Alt + middle drag — roll\n\
+                      Scroll — zoom");
+            ui.label("F — fit selection or model\nR — reset view\nE — edges  ·  B — background");
+            ui.strong("Inspect");
+            ui.label("Right click — part and face actions\n\
+                      H — hide  ·  Shift+H — show all\n\
+                      I — isolate or show model info\n\
+                      T — transparency\n\
+                      N — normal to picked face");
+            ui.label("M — measure  ·  S — section\nEsc — clear selection and cut");
+            ui.strong("Files and views");
+            ui.label("Ctrl+O — open  ·  Ctrl+R — reload\n\
+                      Ctrl+Shift+R — toggle auto-reload\n\
+                      Alt+Left / Right — previous / next file\n\
+                      Ctrl+Shift+C — copy view\n\
+                      Ctrl+Shift+S — save PNG");
+            ui.label("Ctrl+Z / Ctrl+Y — undo / redo\n\
+                      Ctrl+Tab — next tab\n\
+                      Ctrl+Shift+Tab — previous tab\n\
+                      Ctrl+W — close tab");
         }
         if let Some(scene) = scene.filter(|_| page == Page::Info) {
             ui.label(RichText::new(name).strong());
@@ -1196,12 +1179,258 @@ impl Tools {
                 ui.label(format!("{} triangles\n{} segments\n{} points", scene.triangles, scene.lines, scene.points));
                 ui.label(if scene.meters_per_unit.is_some() { "Source units recognized" } else { "Source units unspecified" });
             }
-            for detail in &scene.diagnostics { ui.separator(); ui.label(detail); }
+            for detail in &scene.diagnostics {
+                ui.separator();
+                ui.label(detail);
+            }
         }
         changed
     }
 
-    fn finish_view(&mut self, ctx: &egui::Context, scene: Option<&Scene>, camera: &mut Camera, size: [u32; 2], old_explode: f32, old_explode_layout: bool, mut changed: bool) -> bool {
+    fn section_panel(&mut self, ui: &mut egui::Ui, scene: &Scene, camera: &mut Camera) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
+                let active = self.section_normal.is_none() && self.axis == i;
+                if ui.selectable_label(active, *label).clicked() {
+                    self.axis = i;
+                    self.section_normal = None;
+                    self.section_pick = false;
+                    self.cancel_pending();
+                    changed = true;
+                }
+            }
+            changed |= ui.checkbox(&mut self.flip, "Flip").changed();
+        });
+        ui.spacing_mut().slider_width = ui.available_width();
+        ui.spacing_mut().interact_size.y = 30.;
+        let slider = section_slider(ui, &mut self.position);
+        changed |= slider.changed();
+        let [min, max] = super::section::projection_bounds(scene, camera, self.section_direction());
+        let span = max - min;
+        let (unit, suffix) = self.scale(scene);
+        let mut offset = f64::from(min + self.position * span) * unit;
+        ui.horizontal(|ui| {
+            let label = ui.label("Position");
+            slider.labelled_by(label.id);
+            let input = section_offset(ui, &mut offset, suffix).labelled_by(label.id);
+            if input.changed() && span > 0. {
+                self.position = ((offset / unit - f64::from(min)) / f64::from(span)).clamp(0., 1.) as f32;
+                changed = true;
+            }
+            // Always lay out both buttons, including the frame in which minus clicks.
+            let (_, back) = section_nudge(ui, "−");
+            let (_, forward) = section_nudge(ui, "+");
+            let delta = forward - back;
+            if delta != 0. && span > 0. {
+                self.position = (self.position + (delta / unit) as f32 / span).clamp(0., 1.);
+                changed = true;
+            }
+        });
+        if !self.section_pick && !scene.plan_view {
+            ui.small("Drag the handle. Shift for fine motion, double-click to center.");
+        }
+        if ui.selectable_label(self.section_pick, "Pick face to place cut").clicked() {
+            self.cancel_pending();
+            self.section_pick = !self.section_pick;
+            self.message.clear();
+            self.measure = false;
+            self.edge_discovery = false;
+            self.hovered = None;
+            self.markup.placing = false;
+            changed = true;
+        }
+        if self.section_pick {
+            if self.pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading selected face…");
+                });
+            } else if self.message.is_empty() {
+                ui.label("Click a face to align the cut.");
+            } else {
+                ui.label(&self.message);
+            }
+        } else if self.section_normal.is_some() {
+            ui.label("Cut parallel to selected face");
+        }
+        if ui.button("Look at cut").clicked() {
+            camera.look_at_plane(self.section_direction(), self.flip);
+            changed = true;
+        }
+        changed |= camera.section_controls(ui, scene);
+        changed
+    }
+
+    fn measurement_panel(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        let colors = palette(ui.ctx());
+        let has_faces = !scene.plan_view && scene.triangles > 0;
+        if !has_faces && matches!(self.mode, Mode::Smart | Mode::Faces | Mode::PointFace) {
+            self.mode = Mode::Edge;
+        }
+        let old = self.mode;
+        super::symbols::modes(ui, &mut self.mode, has_faces);
+        if old != self.mode {
+            self.clear();
+        }
+        let hint = match self.mode {
+            Mode::Smart | Mode::Edge if self.selected.is_some() => "Ctrl-click another edge to compare.",
+            Mode::Smart | Mode::Faces if self.first_face.is_some() => "Pick a second face for separation or angle.",
+            Mode::Smart => "Pick an edge or two faces.",
+            Mode::Faces => "Pick two faces for separation or angle.",
+            Mode::PointFace if self.first_face.is_some() => "Pick the target face.",
+            Mode::PointFace => "Pick a point, then a face for perpendicular distance.",
+            Mode::Distance => "Pick two points on the model.",
+            Mode::Angle => "Pick three points. The middle point is the vertex.",
+            Mode::Diameter => "Pick a circular rim or cylindrical wall.",
+            Mode::Edge => "Pick an edge. Ctrl-click another to compare.",
+        };
+        ui.label(RichText::new(hint).color(colors.muted).size(12.));
+        if matches!(self.mode, Mode::Distance | Mode::Angle) {
+            ui.checkbox(&mut self.snap, "Snap to endpoints and centers");
+        }
+        self.unit_controls(ui, scene);
+        let (scale, suffix) = self.scale(scene);
+        if scene.meters_per_unit.is_none() && self.source_units.is_none() {
+            ui.label(RichText::new("Choose source units to read mm or inches.").size(11.).color(colors.warning));
+        }
+        if let Some((area, perimeter)) = self.face_metrics {
+            ui.label("First face · analytic STEP trims");
+            ui.label(format!("Area   {:.3} {suffix}²", area * scale * scale));
+            ui.label(format!("Perimeter   {:.3} {suffix}", perimeter * scale));
+        }
+        if let Some((reading, result)) = self.readout(scene) {
+            ui.separator();
+            ui.label(reading.label);
+            ui.label(RichText::new(&result).size(28.).strong().color(colors.ink));
+            if self.mode == Mode::Diameter || self.edge_result() {
+                self.feature_details(ui, scale, suffix);
+            } else if self.mode == Mode::Distance {
+                let [a, b] = reading.ends;
+                let [x, y, z] = [0, 1, 2].map(|i| (f64::from(b[i]) - f64::from(a[i])) * scale);
+                ui.small(format!("ΔX  {x:.3}     ΔY  {y:.3}     ΔZ  {z:.3} {suffix}"));
+            }
+            ui.horizontal(|ui| {
+                if Icon::Copy.button(ui, "Copy measurement") {
+                    let mut text = format!("{}: {result}", reading.label);
+                    if let Some(pair) = &self.pair {
+                        for (i, edge) in self.selected_edges.iter().enumerate() {
+                            text.push_str(&format!("; edge {}: {:.3} {suffix}", i + 1, edge.length() * scale));
+                        }
+                        if let Some(angle) = pair.angle {
+                            text.push_str(&format!("; acute angle: {angle:.2}°"));
+                        }
+                        if let Some(gap) = self.center_distance() {
+                            text.push_str(&format!("; center distance: {:.3} {suffix}", gap * scale));
+                        }
+                    }
+                    if let Some(c) = self.selected.as_ref().and_then(Feature::circle) {
+                        text.push_str(&format!("; R {:.3} {suffix}", c.radius * scale));
+                    }
+                    text.push_str("; ");
+                    text.push_str(reading.source);
+                    ui.ctx().copy_text(text);
+                }
+                if Icon::Clear.button(ui, "Clear current measurement") {
+                    self.clear();
+                }
+            });
+            ui.label(RichText::new(reading.source).size(11.).color(colors.muted));
+        } else if !self.points.is_empty() || self.first_face.is_some() {
+            ui.horizontal(|ui| {
+                if !self.points.is_empty() {
+                    let total = if self.mode == Mode::Distance { 2 } else { 3 };
+                    ui.label(format!("{} / {total} points", self.points.len()));
+                }
+                if Icon::Clear.button(ui, "Clear selection") {
+                    self.clear();
+                }
+            });
+        }
+        // Reserve the status row, but don't announce work lasting only a frame or two.
+        let status = if self.indexing || self.pending {
+            let elapsed = self.busy_since.get_or_insert_with(std::time::Instant::now).elapsed();
+            if elapsed < BUSY_NOTICE {
+                ui.ctx().request_repaint_after(BUSY_NOTICE - elapsed);
+                ""
+            } else if self.indexing {
+                "Finding edges…"
+            } else {
+                "Reading surface…"
+            }
+        } else {
+            self.busy_since = None;
+            self.message.as_str()
+        };
+        ui.label(if status.is_empty() { " " } else { status });
+        if self.history.show(ui, scale, suffix) {
+            self.save_pins();
+        }
+    }
+
+    fn center_distance(&self) -> Option<f64> {
+        let [a, b] = self.selected_edges.as_slice() else { return None };
+        Some(super::vec3::length(super::vec3::sub(a.circle()?.center, b.circle()?.center)))
+    }
+
+    fn feature_details(&mut self, ui: &mut egui::Ui, scale: f64, suffix: &str) {
+        if let Some(pair) = &self.pair {
+            let colors = palette(ui.ctx());
+            let mut remove = None;
+            for (i, edge) in self.selected_edges.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let color = if i == 0 { colors.accent } else { colors.second };
+                    ui.colored_label(color, format!("Edge {} · {:.3} {suffix}", i + 1, edge.length() * scale));
+                    if Icon::Remove.button(ui, &format!("Remove edge {}", i + 1)) {
+                        remove = Some(edge.clone());
+                    }
+                });
+            }
+            if let Some(angle) = pair.angle {
+                ui.label(format!("Acute angle  {angle:.2}°"));
+            }
+            if let Some(gap) = self.center_distance() {
+                ui.label(format!("Center distance  {:.3} {suffix}", gap * scale));
+            }
+            let total = self.selected_edges.iter().map(Feature::length).sum::<f64>();
+            ui.label(format!("Total edge length  {:.3} {suffix}", total * scale));
+            if let Some(edge) = remove {
+                self.select_edge(Some(edge), true);
+            }
+        } else if let Some(feature) = &self.selected {
+            if let Some(c) = feature.circle() {
+                if self.edge_result() {
+                    ui.label(format!("Diameter  {:.3} {suffix}", c.radius * 2. * scale));
+                }
+                ui.label(format!("Radius  {:.3} {suffix}", c.radius * scale));
+                if let Feature::Cylinder { height, .. } = feature {
+                    let [x, y, z] = c.normal();
+                    ui.label(format!("Axial span   {:.3} {suffix}", height.abs() * scale));
+                    ui.label(format!("Axis   {x:.3}, {y:.3}, {z:.3}"));
+                    ui.label("Cylindrical wall");
+                } else if c.sweep.abs() > std::f64::consts::TAU - 0.02 {
+                    ui.label("Circular edge");
+                } else {
+                    ui.label("Circular arc");
+                }
+            } else if matches!(feature, Feature::Line { .. }) {
+                ui.label("Straight edge");
+            } else {
+                ui.label("Curved edge");
+            }
+        }
+    }
+
+    fn finish_view(
+        &mut self,
+        ctx: &egui::Context,
+        scene: Option<&Scene>,
+        camera: &mut Camera,
+        size: [u32; 2],
+        old_explode: f32,
+        old_explode_layout: bool,
+        mut changed: bool,
+    ) -> bool {
         if old_explode != camera.explode || old_explode_layout != camera.legacy_explode {
             self.selection.invalidate();
             self.index = None;
@@ -1226,6 +1455,9 @@ impl Tools {
         if changed {
             self.hovered = None;
         }
+        if self.focused() {
+            return changed;
+        }
         if let Some(scene) = scene {
             let colors = palette(ctx);
             egui::TopBottomPanel::bottom("status")
@@ -1248,13 +1480,7 @@ impl Tools {
                     } else {
                         format!("{:.2} × {:.2} × {:.2} {suffix}", spans[0], spans[1], spans[2])
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(dimensions)
-                            .size(11.)
-                            .color(colors.muted),
-                        );
-                    });
+                    ui.add(egui::Label::new(RichText::new(dimensions).size(11.).color(colors.muted)).truncate());
                 });
             if self.page == Some(Page::Properties) { self.properties.overlay(ctx, scene, camera, size); }
             if self.measure || self.hovered.is_some() {
@@ -1360,7 +1586,7 @@ impl Tools {
             }
             let (scale, suffix) = self.scale(scene);
             if self.analyzing() && camera.explode == 0. {
-                self.analysis.overlay(ctx,scene,camera,size,scale,suffix);
+                self.analysis.overlay(ctx, scene, camera, size, scale, suffix);
             }
             self.history.overlay(ctx, scene, camera, size, scale, suffix, self.measure);
         }
@@ -1423,8 +1649,10 @@ impl Ui {
         name: &str,
     ) -> Frame {
         if scene.is_some_and(|s| s.raster_size.is_some()) {
-            self.tools.measure = false; self.tools.section = false;
-            self.tools.edge_discovery = false; self.tools.clear();
+            self.tools.measure = false;
+            self.tools.section = false;
+            self.tools.edge_discovery = false;
+            self.tools.clear();
         }
         let raw = if let (Some(state), Some(window)) = (&mut self.state, window) {
             state.take_egui_input(window)
@@ -1445,7 +1673,7 @@ impl Ui {
         let mut changed = false;
         let output = ctx.run(raw, |ctx| {
             changed |= self.tools.show(ctx, scene, camera, size, name, &self.activity);
-            if self.tools.updates_open {
+            if self.tools.updates_open && !self.tools.focused() {
                 let mut updates_open = true;
                 egui::Window::new("Updates")
                     .open(&mut updates_open)
@@ -1581,16 +1809,16 @@ mod tests {
                 let delta = value - before;
                 let before_release = value;
                 section_input_frame(&ctx, kind, &mut value, modifiers, vec![section_pointer(end, false, modifiers)]);
-                assert!((value - before_release).abs() < 0.000002, "release jumped: widget {kind}");
+                assert!((value - before_release).abs() < 0.000002, "release jumped: widget {}", kind);
                 delta
             };
             let normal = drag(egui::Modifiers::NONE);
             let fine = drag(egui::Modifiers::SHIFT);
-            assert!(fine > 0., "fine drag must actually move widget {kind}");
-            assert!((normal / fine - 10.).abs() < 0.02, "widget {kind}: normal={normal}, fine={fine}");
+            assert!(fine > 0., "fine drag must actually move widget {}", kind);
+            assert!((normal / fine - 10.).abs() < 0.02, "widget {}: normal={}, fine={}", kind, normal, fine);
             let combined = drag(egui::Modifiers { shift: true, ctrl: true, ..Default::default() });
             assert!((normal / combined - 10.).abs() < 0.02,
-                "Shift must remain fine with Ctrl held: widget {kind}");
+                "Shift must remain fine with Ctrl held: widget {}", kind);
         }
     }
 
@@ -1881,6 +2109,109 @@ mod tests {
         };
         assert!(tools.result(&scene).is_none());
     }
+    fn ui_frame(
+        ctx: &egui::Context,
+        tools: &mut Tools,
+        scene: &Scene,
+        camera: &mut Camera,
+        width: u32,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, egui::Rect) {
+        let mut canvas = egui::Rect::NOTHING;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 700.))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            tools.show(ctx, Some(scene), camera, [width, 700], "test.step", &Activity::Idle);
+            canvas = ctx.available_rect();
+        });
+        (output, canvas)
+    }
+
+    #[test]
+    fn narrow_toolbar_keeps_the_settings_button_beside_annotate() {
+        for (width, dark) in [(260, true), (320, false), (440, true), (600, false), (1200, true)] {
+            let ctx = egui::Context::default();
+            super::super::theme::apply(&ctx, dark);
+            let scene = sample_scene(Some(0.001));
+            let mut camera = Camera::default();
+            let mut tools = Tools::default();
+            let mut run = |events| ui_frame(&ctx, &mut tools, &scene, &mut camera, width, events).0;
+            let output = run(vec![]);
+            let label = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect()),
+                _ => None,
+            });
+            assert!(label(if width < 500 { "Tools" } else { "Analyze" }).is_some());
+            assert!(label("Settings").is_none(), "use a vector button, not text");
+            let pos = label("Annotate").unwrap().right_center() + egui::vec2(25., 0.);
+            assert!(pos.x < width as f32 && pos.y < 48.);
+            run(vec![egui::Event::PointerMoved(pos), section_pointer(pos, true, egui::Modifiers::NONE)]);
+            let clicked = run(vec![section_pointer(pos, false, egui::Modifiers::NONE)]);
+            assert!(clicked.platform_output.events.iter().any(|event| {
+                event.widget_info().label.as_deref() == Some("Settings")
+            }));
+            assert_eq!(tools.page, Some(Page::Settings));
+        }
+    }
+
+    #[test]
+    fn resizing_the_shared_inspector_does_not_reframe_the_model() {
+        let ctx = egui::Context::default();
+        let scene = sample_scene(Some(0.001));
+        let mut camera = Camera::default();
+        let mut tools = Tools::default();
+        tools.toggle_page(Page::Section);
+        let project = |c: &Camera| c.project(scene.bounds[1], &scene, [1200, 700]);
+        let initial = project(&camera);
+        let mut show = |events| ui_frame(&ctx, &mut tools, &scene, &mut camera, 1200, events).1;
+        let start = show(vec![]).left_center();
+        let end = start + egui::vec2(110., 0.);
+        show(vec![egui::Event::PointerMoved(start), section_pointer(start, true, egui::Modifiers::NONE)]);
+        show(vec![egui::Event::PointerMoved(end)]);
+        show(vec![section_pointer(end, false, egui::Modifiers::NONE)]);
+        let resized = show(vec![]).left();
+        assert!(resized > start.x + 90.);
+        tools.toggle_page(Page::Notes);
+        let (_, canvas) = ui_frame(&ctx, &mut tools, &scene, &mut camera, 1200, vec![]);
+        assert_eq!(canvas.left(), resized);
+        assert_eq!(project(&camera), initial);
+    }
+
+    #[test]
+    fn focus_hides_ui_and_preserves_cut_selection_and_draft() {
+        let ctx = egui::Context::default();
+        let scene = sample_scene(Some(0.001));
+        let mut camera = Camera::default();
+        let mut tools = Tools::default();
+        tools.toggle_page(Page::Section);
+        tools.select_edge(Some(Feature::Line { a: [0.; 3], b: [20.; 3] }), false);
+        tools.toggle_page(Page::Notes);
+        tools.markup.placing = true;
+        tools.markup.picked(Some([25.; 3]), &camera, &scene);
+        let mut draft = serde_json::to_value(tools.markup.hot_notes()).unwrap();
+        draft["draft"]["text"] = serde_json::json!("In progress");
+        tools.markup.restore_hot_notes(serde_json::from_value(draft.clone()).unwrap(), &scene);
+        let (_, before) = ui_frame(&ctx, &mut tools, &scene, &mut camera, 900, vec![]);
+        let clip = camera.clip;
+        let selection = tools.selected.clone();
+        tools.toggle_focus();
+        assert!(tools.focused());
+        let (output, canvas) = ui_frame(&ctx, &mut tools, &scene, &mut camera, 900, vec![]);
+        assert!(ctx.tessellate(output.shapes, output.pixels_per_point).is_empty());
+        assert_eq!(canvas.size(), egui::vec2(900., 700.));
+        tools.toggle_focus();
+        let (_, restored) = ui_frame(&ctx, &mut tools, &scene, &mut camera, 900, vec![]);
+        assert_eq!(restored, before);
+        assert_eq!(tools.page, Some(Page::Notes));
+        assert_eq!(camera.clip, clip);
+        assert_eq!(tools.selected, selection);
+        assert!(tools.markup.unsaved());
+        assert_eq!(serde_json::to_value(tools.markup.hot_notes()).unwrap(), draft);
+    }
+
     #[test]
     fn toolbar_click_opens_measurement_and_section_plane_tracks_bounds() {
         let ctx = egui::Context::default();
@@ -1976,7 +2307,7 @@ mod tests {
         let mut tools = Tools::default();
         tools.restore_section((true, 0, 0.500001, false, Some(normal)));
         let mut camera = Camera::default();
-        let mut show = |tools: &mut Tools, camera: &mut Camera| {
+        let show = |tools: &mut Tools, camera: &mut Camera| {
             let _ = ctx.run(Default::default(), |ctx| {
                 tools.show(ctx, Some(&scene), camera, [1280, 832], "test", &Activity::Idle);
             });

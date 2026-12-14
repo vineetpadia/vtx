@@ -37,6 +37,7 @@ impl Pending {
         }))
     }
 
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub fn poll(&self, device: &wgpu::Device) -> Result<Option<Option<[f32; 3]>>> {
         Ok(self.poll_pixels(device)?.map(|hit| hit.map(|p| p.point)))
     }
@@ -302,8 +303,11 @@ impl Picker {
             });
             pass.set_bind_group(0, &renderer.camera_group, &[]);
             let review = scene.parts_review.state();
+            let frame = renderer.visibility.borrow();
+            let visibility = frame.matches(scene).then_some(&*frame);
             for (part_index, part) in scene.parts.iter().enumerate() {
-                let batches = review.batches(part_index);
+                let batches = visibility.and_then(|v| v.batches(part_index))
+                    .or_else(|| review.batches(part_index));
                 if batches.is_some_and(<[_]>::is_empty) {
                     continue;
                 }

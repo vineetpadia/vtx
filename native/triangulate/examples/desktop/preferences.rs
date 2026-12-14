@@ -29,7 +29,7 @@ fn heading(ui: &mut Ui, title: &str) {
 
 fn optional(ui: &mut Ui, label: &str, value: &mut Option<bool>) {
     ui.horizontal(|ui| {
-        ui.label(label);
+        let title = ui.label(label);
         egui::ComboBox::from_id_salt(label)
             .width(94.)
             .selected_text(match value {
@@ -41,7 +41,9 @@ fn optional(ui: &mut Ui, label: &str, value: &mut Option<bool>) {
                 for (v, name) in [(None, "Default"), (Some(true), "On"), (Some(false), "Off")] {
                     ui.selectable_value(value, v, name);
                 }
-            });
+            })
+            .response
+            .labelled_by(title.id);
     });
 }
 
@@ -87,7 +89,7 @@ impl Panel {
         }
         heading(ui, "Appearance");
         ui.checkbox(&mut prefs.dark, "Dark mode");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Canvas");
             for (bg, label) in [
                 (Background::Theme, "Auto"),
@@ -120,19 +122,21 @@ impl Panel {
         heading(ui, "Navigation");
         optional(ui, "Reverse wheel", &mut prefs.reverse_wheel);
         optional(ui, "Zoom to center", &mut prefs.zoom_center);
-        ui.horizontal(|ui| {
-            ui.label("Orbit speed");
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Orbit speed");
             let id = ui.id().with("orbit-speed");
             let mut speed = ui
                 .data(|d| d.get_temp::<f32>(id))
                 .or(prefs.rotate_speed)
                 .unwrap_or(1.);
-            let input = ui.add(
-                egui::DragValue::new(&mut speed)
-                    .range(0.1..=5.)
-                    .speed(0.02)
-                    .suffix("×"),
-            );
+            let input = ui
+                .add(
+                    egui::DragValue::new(&mut speed)
+                        .range(0.1..=5.)
+                        .speed(0.02)
+                        .suffix("×"),
+                )
+                .labelled_by(label.id);
             if input.changed() && (input.dragged() || input.has_focus()) {
                 ui.data_mut(|d| d.insert_temp(id, speed));
             } else if input.changed() || input.drag_stopped() || input.lost_focus() {
@@ -151,6 +155,8 @@ impl Panel {
         heading(ui, "Files and updates");
         ui.checkbox(&mut prefs.auto_reload, "Reload changed models");
         ui.checkbox(&mut prefs.remember_files, "Remember recent files");
+        ui.checkbox(&mut prefs.step_cache, "Cache large STEP models")
+            .on_hover_text("Store reusable geometry on this computer. Clear existing entries with vtx --clear-step-cache.");
         ui.checkbox(&mut prefs.auto_check, "Check for updates automatically");
         if prefs != *self.store.prefs() {
             self.store.save(prefs);
@@ -160,12 +166,15 @@ impl Panel {
 
     fn json(&mut self, ui: &mut Ui) {
         let path = self.store.path().display().to_string();
-        ui.horizontal(|ui| {
-            ui.strong("settings.json");
-            if ui.button("Copy path").on_hover_text(&path).clicked() {
-                ui.ctx().copy_text(path.clone());
-            }
-        });
+        let label = ui
+            .horizontal(|ui| {
+                let label = ui.strong("settings.json");
+                if ui.button("Copy path").on_hover_text(&path).clicked() {
+                    ui.ctx().copy_text(path.clone());
+                }
+                label.id
+            })
+            .inner;
         ui.add(egui::Label::new(RichText::new(&path).small()).truncate())
             .on_hover_text(path);
         ui.label("Save here or edit the file externally. Changes apply automatically.");
@@ -176,7 +185,8 @@ impl Panel {
                 .desired_width(ui.available_width())
                 .desired_rows(16)
                 .char_limit(32_768),
-        );
+        )
+        .labelled_by(label);
         let stale = draft.original != *self.store.prefs();
         if stale {
             ui.colored_label(

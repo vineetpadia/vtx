@@ -1,10 +1,12 @@
-//! Vector measurement icons, independent of the installed system fonts.
+//! Vector controls, independent of the installed system fonts.
 use super::{theme::palette, ui::Mode};
 use egui::{vec2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType};
 
 #[derive(Clone, Copy)]
 pub enum Icon {
     Measure(Mode),
+    Settings,
+    Options,
     Gap,
     Copy,
     Clear,
@@ -30,6 +32,12 @@ impl Icon {
     }
 
     pub fn control(self, ui: &mut Ui, hint: &str, selected: bool, side: f32) -> bool {
+        self.response(ui, hint, selected, side)
+            .on_hover_text(hint)
+            .clicked()
+    }
+
+    pub fn response(self, ui: &mut Ui, hint: &str, selected: bool, side: f32) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, hint)
@@ -62,10 +70,7 @@ impl Icon {
             if side > 24. { 1. } else { 0.85 },
             color,
         );
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hint)
-            .clicked()
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     pub fn badge(self, ui: &mut Ui, hint: &str, color: Color32) {
@@ -94,6 +99,21 @@ impl Icon {
             line(x, 18., x, 5.);
         };
         match self {
+            Self::Settings => {
+                let mut outline = Vec::with_capacity(32);
+                for tooth in 0..8 {
+                    for (offset, radius) in [(-0.34, 6.6), (-0.21, 9.), (0.21, 9.), (0.34, 6.6)] {
+                        let angle = (tooth as f32 + offset) * std::f32::consts::FRAC_PI_4;
+                        outline.push(center + egui::Vec2::angled(angle) * (radius * scale));
+                    }
+                }
+                p.add(egui::Shape::closed_line(outline, pen));
+                p.circle_stroke(center, 3. * scale, pen);
+            }
+            Self::Options => {
+                line(5., 8., 10., 13.);
+                line(10., 13., 15., 8.);
+            }
             Self::Copy => {
                 p.rect_stroke(
                     Rect::from_two_pos(at(7., 7.), at(17., 18.)),

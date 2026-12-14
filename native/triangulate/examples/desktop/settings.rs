@@ -1,6 +1,6 @@
 //! User-editable desktop settings. Keep the last good snapshot on read or write errors.
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,8 @@ pub struct Preferences {
     pub zoom_center: Option<bool>,
     #[serde(rename = "files.autoReload")]
     pub auto_reload: bool,
+    #[serde(rename = "files.cacheStepGeometry")]
+    pub step_cache: bool,
     #[serde(rename = "files.rememberFiles")]
     pub remember_files: bool,
     #[serde(rename = "updates.autoCheck")]
@@ -63,6 +65,7 @@ impl Default for Preferences {
             zoom_center: None,
             auto_reload: false,
             remember_files: true,
+            step_cache: true,
             auto_check: true,
         }
     }
@@ -112,6 +115,16 @@ fn settings_path() -> Option<PathBuf> {
     Some(root.join("VTX/settings.json"))
 }
 
+fn read_settings(path: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("settings.json exceeds 128 KiB"));
+    }
+    Ok(bytes)
+}
+
 #[derive(Default)]
 pub struct Store {
     path: PathBuf,
@@ -121,6 +134,7 @@ pub struct Store {
 }
 
 impl Store {
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub fn preview(dark: bool) -> Self {
         Self {
             prefs: Preferences {
@@ -128,6 +142,16 @@ impl Store {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    pub fn cache_enabled() -> bool {
+        let Some(path) = settings_path() else {
+            return false;
+        };
+        match read_settings(&path) {
+            Ok(bytes) => Preferences::parse(&bytes).is_ok_and(|p| p.step_cache),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
         }
     }
 
@@ -173,7 +197,7 @@ impl Store {
         if self.path.as_os_str().is_empty() {
             return Err(io::Error::other("User configuration directory unavailable"));
         }
-        let bytes = match fs::read(&self.path) {
+        let bytes = match read_settings(&self.path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.snapshot.is_none() => {
                 fs::create_dir_all(self.path.parent().unwrap())?;
                 self.commit(&Preferences::default())?
@@ -218,8 +242,20 @@ impl Store {
         prefs.validate()?;
         let mut bytes = serde_json::to_vec_pretty(prefs)?;
         bytes.push(b'\n');
-        // Exclusive sibling doubles as a writer lock across desktop instances.
-        let tmp = self.path.with_extension("json.tmp");
+        // The OS releases this lock even if a writer crashes. A temporary
+        // file from a dead process must never permanently block future saves.
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("json.lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+        let tmp = self.path.with_extension("json.vtx-writing");
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
         let mut file = File::create_new(&tmp).map_err(|e| {
             io::Error::new(e.kind(), format!("Cannot create {}: {}", tmp.display(), e))
         })?;
@@ -229,7 +265,7 @@ impl Store {
             drop(file);
             if let Some(snapshot) = &self.snapshot {
                 // Recheck immediately before replacement, including edits since the last poll.
-                if fs::read(&self.path)? != *snapshot {
+                if read_settings(&self.path)? != *snapshot {
                     return Err(io::Error::other(
                         "Settings changed on disk; reload before saving",
                     ));
@@ -299,6 +335,19 @@ mod tests {
         fs::write(&path, "{}").unwrap();
         assert!(!s.poll());
         assert!(s.error().is_none());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn incomplete_writes_and_oversized_settings_are_recoverable() {
+        let mut s = fixture("recovery");
+        let path = s.path().to_owned();
+        fs::write(path.with_extension("json.vtx-writing"), b"{").unwrap();
+        assert!(s.update(|p| p.dark = true));
+        fs::write(&path, vec![b' '; 131073]).unwrap();
+        assert!(!s.poll() && s.error().is_some() && s.prefs().dark);
+        fs::write(&path, b"{}").unwrap();
+        assert!(s.poll() && !s.prefs().dark);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

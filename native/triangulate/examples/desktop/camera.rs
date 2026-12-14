@@ -166,6 +166,12 @@ impl Camera {
         self.section_volume != before
     }
 
+    /// Match the origin and scale sent to mesh.wgsl, including f32 rounding.
+    pub(super) fn framing(&self, center: [f32; 3], diameter: f32, aspect: f32) -> [f32; 4] {
+        let [x, y, z] = center;
+        [x + self.pan[0], y + self.pan[1], z + self.pan[2], 0.9 * aspect.min(1.) * self.zoom / diameter]
+    }
+
     /// A model point in view space after the framing scale, and its
     /// perspective divisor (1 in orthographic views).
     pub fn view_point(&self, point: [f32; 3], scene: &Scene, aspect: f32) -> (glm::Vec3, f32) {
@@ -236,7 +242,7 @@ impl Camera {
     pub fn clipped(&self, p: [f64; 3]) -> bool {
         self.beyond_cut(p).is_some_and(|d| d > 0.)
     }
-    fn to_world(&self, v: glm::Vec3) -> glm::Vec3 {
+    pub(super) fn to_world(&self, v: glm::Vec3) -> glm::Vec3 {
         glm::quat_rotate_vec3(&glm::quat_conjugate(&self.rotation), &v)
     }
     /// Model units per physical pixel on the view plane.

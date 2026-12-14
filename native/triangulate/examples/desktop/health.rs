@@ -8,7 +8,13 @@ use super::{
     spatial::Bvh,
     vec3::{add, cross, dot, length, mul, sub, P},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
@@ -107,6 +113,24 @@ impl Findings {
         }
     }
 
+    fn merge(&mut self, other: &Self) {
+        self.shells += other.shells;
+        for (to, from) in [
+            (&mut self.open, &other.open),
+            (&mut self.winding, &other.winding),
+            (&mut self.duplicate, &other.duplicate),
+            (&mut self.degenerate, &other.degenerate),
+            (&mut self.edges, &other.edges),
+            (&mut self.vertices, &other.vertices),
+            (&mut self.disconnected, &other.disconnected),
+            (&mut self.volume, &other.volume),
+        ] {
+            to.count += from.count;
+            to.lines
+                .extend(from.lines.iter().take(32 - to.lines.len()).copied());
+        }
+    }
+
     fn report(self, triangles: usize, closed: Vec<bool>, isolation_complete: bool) -> Report {
         let counts = Counts {
             bodies: closed.len(),
@@ -153,9 +177,70 @@ fn cancelled(stop: &AtomicBool) -> Result<(), &'static str> {
     }
 }
 
+// Belongs to one immutable Study. Local picks must not validate a whole
+// assembly. Retain a few per-body findings until an aggregate supersedes them.
+#[derive(Default)]
+pub(super) struct Cache {
+    all: OnceLock<Report>,
+    picked: Mutex<BTreeMap<usize, (Findings, bool)>>,
+}
+
+impl Cache {
+    pub(super) fn closed(
+        &self,
+        bodies: &[Body],
+        index: usize,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        cancelled(stop)?;
+        if bodies.len() == 1 || self.all.get().is_some() {
+            return Ok(self.report(bodies, stop)?.closed[index]);
+        }
+        let mut picked = self.picked.lock().map_err(|_| "Topology worker stopped.")?;
+        if let Some((_, closed)) = picked.get(&index) {
+            return Ok(*closed);
+        }
+        let faces = &bodies[index].triangles;
+        if faces.is_empty() || faces.len() > MAX_TRIANGLES {
+            return Err("Empty body or triangle limit exceeded.".into());
+        }
+        let mut findings = Findings::new();
+        let closed = analyze(faces, stop, &mut findings)?.is_ok() && findings.shells == 1;
+        cancelled(stop)?;
+        if picked.len() == 16 {
+            picked.pop_first();
+        }
+        picked.insert(index, (findings, closed));
+        Ok(closed)
+    }
+
+    pub(super) fn report(&self, bodies: &[Body], stop: &AtomicBool) -> Result<&Report, String> {
+        cancelled(stop)?;
+        if let Some(report) = self.all.get() {
+            return Ok(report);
+        }
+        let mut picked = self.picked.lock().map_err(|_| "Topology worker stopped.")?;
+        let report = if picked.is_empty() {
+            inspect(bodies, stop)?
+        } else {
+            inspect_with(bodies, stop, &picked)?
+        };
+        picked.clear();
+        Ok(self.all.get_or_init(|| report))
+    }
+}
+
 /// Inspect all triangles; zero-area faces are counted but excluded from edge,
 /// fan and shell connectivity. Duplicate faces are *not* removed from the mesh.
 pub fn inspect(bodies: &[Body], stop: &AtomicBool) -> Result<Report, String> {
+    inspect_with(bodies, stop, &BTreeMap::new())
+}
+
+fn inspect_with(
+    bodies: &[Body],
+    stop: &AtomicBool,
+    picked: &BTreeMap<usize, (Findings, bool)>,
+) -> Result<Report, String> {
     cancelled(stop)?;
     if bodies.is_empty() || bodies.len() > MAX_PLACEMENTS {
         return Err("No bodies or too many mesh placements to inspect.".into());
@@ -164,7 +249,7 @@ pub fn inspect(bodies: &[Body], stop: &AtomicBool) -> Result<Report, String> {
     let mut closed = Vec::with_capacity(bodies.len());
     let mut boxes = Vec::with_capacity(bodies.len());
     let mut triangles = 0;
-    for body in bodies {
+    for (index, body) in bodies.iter().enumerate() {
         cancelled(stop)?;
         let faces = &body.triangles;
         if faces.is_empty() || faces.len() > MAX_TRIANGLES - triangles {
@@ -185,6 +270,11 @@ pub fn inspect(bodies: &[Body], stop: &AtomicBool) -> Result<Report, String> {
             }
         }
         boxes.push([lo, hi]);
+        if let Some((prior, valid)) = picked.get(&index) {
+            findings.merge(prior);
+            closed.push(*valid);
+            continue;
+        }
         let before = findings.shells;
         let valid = analyze(faces, stop, &mut findings)?;
         closed.push(valid.is_ok() && findings.shells == before + 1);
@@ -322,6 +412,47 @@ struct Topology {
     invalid: Option<&'static str>,
 }
 
+// Sorting millions of corners in one call can outlive several tool changes.
+// Sort cache-sized runs, then merge with bounded cancellation intervals.
+fn sort<T: Copy>(
+    values: &mut Vec<T>,
+    stop: &AtomicBool,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<(), &'static str> {
+    let mut width = 16_384;
+    for run in values.chunks_mut(width) {
+        cancelled(stop)?;
+        run.sort_unstable_by(&cmp);
+    }
+    if values.len() > width {
+        let mut merged = Vec::with_capacity(values.len());
+        while width < values.len() {
+            merged.clear();
+            for pair in values.chunks(2 * width) {
+                cancelled(stop)?;
+                let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+                while !left.is_empty() && !right.is_empty() {
+                    if merged.len() % 8192 == 0 {
+                        cancelled(stop)?;
+                    }
+                    if cmp(&left[0], &right[0]).is_gt() {
+                        merged.push(right[0]);
+                        right = &right[1..];
+                    } else {
+                        merged.push(left[0]);
+                        left = &left[1..];
+                    }
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+            }
+            std::mem::swap(values, &mut merged);
+            width *= 2;
+        }
+    }
+    cancelled(stop)
+}
+
 /// Weld *exactly* coincident corners, including -0/+0. Snapping nearby points
 /// could bridge a real opening. Both callers validate coordinates before sorting.
 fn topology(
@@ -329,27 +460,36 @@ fn topology(
     stop: &AtomicBool,
     out: &mut Findings,
 ) -> Result<Topology, &'static str> {
+    if faces.len() > MAX_TRIANGLES {
+        return Err("Triangle limit exceeded.");
+    }
     let n = faces.len() * 3;
     let point = |i: usize| faces[i / 3][i % 3];
     let mut invalid = None;
-    let mut order: Vec<_> = (0..n).collect();
-    order.sort_unstable_by(|&i, &j| {
-        point(i)
-            .partial_cmp(&point(j))
+    // Use 32-bit corner indices so even the merge scratch and input together
+    // take no more room than one usize per corner on desktop.
+    let mut order: Vec<_> = (0..n as u32).collect();
+    sort(&mut order, stop, |&i, &j| {
+        point(i as usize)
+            .partial_cmp(&point(j as usize))
             .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    cancelled(stop)?;
+    })?;
     // The snapshot limit keeps even the fully unwelded corner count below u32::MAX.
     let mut ids = vec![0u32; n];
     let mut vertices = 0u32;
     let mut last = None;
-    for &i in &order {
-        if last != Some(point(i)) {
-            vertices += 1;
-            last = Some(point(i));
+    for (pos, &i) in order.iter().enumerate() {
+        if pos % 8192 == 0 {
+            cancelled(stop)?;
         }
-        ids[i] = vertices;
+        let p = point(i as usize);
+        if last != Some(p) {
+            vertices += 1;
+            last = Some(p);
+        }
+        ids[i as usize] = vertices;
     }
+    drop(order);
     let mut keys = Vec::with_capacity(faces.len());
     let mut degenerate = Vec::with_capacity(faces.len());
     for (f, &[a, b, c]) in faces.iter().enumerate() {
@@ -369,29 +509,39 @@ fn topology(
         key.sort_unstable();
         keys.push((key, f as u32));
     }
-    keys.sort_unstable();
-    cancelled(stop)?;
-    for pair in keys.windows(2) {
+    sort(&mut keys, stop, Ord::cmp)?;
+    for (pos, pair) in keys.windows(2).enumerate() {
+        if pos % 8192 == 0 {
+            cancelled(stop)?;
+        }
         if pair[0].0 == pair[1].0 {
             invalid.get_or_insert("Non-manifold edge or duplicate face.");
             out.duplicate.record(example(faces[pair[1].1 as usize]));
         }
     }
     drop(keys);
-    order.retain(|&i| !degenerate[i / 3]);
-    let key = |i: usize| {
+    let mut order = Vec::with_capacity(n);
+    for (f, skip) in degenerate.into_iter().enumerate() {
+        if f % 8192 == 0 {
+            cancelled(stop)?;
+        }
+        if !skip {
+            let i = 3 * f as u32;
+            order.extend_from_slice(&[i, i + 1, i + 2]);
+        }
+    }
+    let key = |edge: u32| {
+        let i = edge as usize;
         let (a, b) = (ids[i], ids[next(i)]);
         (a.min(b), a.max(b))
     };
-    cancelled(stop)?;
-    order.sort_unstable_by_key(|&i| key(i));
-    cancelled(stop)?;
+    sort(&mut order, stop, |&i, &j| key(i).cmp(&key(j)))?;
     let mut ring = vec![usize::MAX; n];
     for (index, group) in order.chunk_by(|&i, &j| key(i) == key(j)).enumerate() {
         if index % 4096 == 0 {
             cancelled(stop)?;
         }
-        let i = group[0];
+        let i = group[0] as usize;
         let line = [point(i), point(next(i))];
         match group {
             [_] => {
@@ -399,7 +549,7 @@ fn topology(
                 out.open.record(line);
             }
             [a, b] => {
-                if ids[*a] == ids[*b] {
+                if ids[*a as usize] == ids[*b as usize] {
                     invalid.get_or_insert("Inconsistent face winding.");
                     out.winding.record(line);
                 }
@@ -410,8 +560,11 @@ fn topology(
             }
         }
         let mut prior = group[group.len() - 1];
-        for &edge in group {
-            ring[prior] = edge;
+        for (pos, &edge) in group.iter().enumerate() {
+            if pos != 0 && pos % 8192 == 0 {
+                cancelled(stop)?;
+            }
+            ring[prior as usize] = edge as usize;
             prior = edge;
         }
     }
@@ -439,6 +592,7 @@ fn topology(
         seen[i] = true;
         stack.push(i);
         while let Some(j) = stack.pop() {
+            cancelled(stop)?;
             for edge in [j, next(next(j))] {
                 let other = ring[edge];
                 let k = if ids[other] == v { other } else { next(other) };
@@ -452,7 +606,7 @@ fn topology(
     Ok(Topology { ring, invalid })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Solid {
     pub volume: f64,
     pub centroid: P,
@@ -481,6 +635,9 @@ fn analyze(
     let mut winding = None;
     let before = out.shells;
     for start in 0..faces.len() {
+        if start % 8192 == 0 {
+            cancelled(stop)?;
+        }
         if seen[start] || ring[start * 3] == usize::MAX {
             continue;
         }
@@ -670,6 +827,43 @@ mod tests {
         assert_eq!(r.crossings_complete, Some(true));
         assert_eq!(r.counts.crossings, 2);
         assert_eq!(r.issues.iter().filter(|i| i.name == CROSSINGS).count(), 1);
+    }
+
+    #[test]
+    fn local_findings_feed_aggregate_once_and_cancellation_does_not_poison_it() {
+        let mut open = tetra(0.);
+        open.triangles.pop();
+        let bodies = [tetra(4.), open];
+        let cache = Cache::default();
+        let stop = AtomicBool::new(false);
+        assert!(!cache.closed(&bodies, 1, &stop).unwrap());
+        assert_eq!(cache.picked.lock().unwrap().len(), 1);
+        stop.store(true, Ordering::Relaxed);
+        assert!(cache.report(&bodies, &stop).is_err());
+        assert!(cache.all.get().is_none());
+        stop.store(false, Ordering::Relaxed);
+        let report = cache.report(&bodies, &stop).unwrap();
+        assert_eq!(report.closed, vec![true, false]);
+        assert_eq!(report.counts.open_edges, 3);
+        assert_eq!(report.counts.isolated_bodies, 2);
+        assert!(cache.closed(&bodies, 0, &stop).unwrap());
+        assert!(cache.picked.lock().unwrap().is_empty());
+        assert!(std::ptr::eq(report, cache.report(&bodies, &stop).unwrap()));
+    }
+
+    #[test]
+    fn multi_run_sort_preserves_duplicates_and_honors_cancellation() {
+        let stop = AtomicBool::new(false);
+        let mut values: Vec<_> = (0..70_003).map(|i| i * 31 % 417).collect();
+        let mut expected = values.clone();
+        expected.sort_unstable();
+        sort(&mut values, &stop, Ord::cmp).unwrap();
+        assert_eq!(values, expected);
+        assert!(sort(&mut values, &stop, |a, b| {
+            stop.store(true, Ordering::Relaxed);
+            a.cmp(b)
+        })
+        .is_err());
     }
 
     #[test]

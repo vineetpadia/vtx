@@ -172,7 +172,8 @@ fn search(
             .ok_or("Selected component not found.")?;
         items.swap(0, index);
         let first = items[0];
-        items[1..].sort_unstable_by(|&a, &b| gap(first, a).total_cmp(&gap(first, b)));
+        // Finite nonnegative distances have the same order as their bits.
+        items[1..].sort_by_cached_key(|&item| gap(first, item).to_bits());
     } else {
         items.sort_unstable_by(|a, b| {
             a.bounds[0][axis]
@@ -283,10 +284,17 @@ fn measure(
         // stopped at an edge contact even when a different face crosses.
         let crosses = if ma.len().saturating_mul(mb.len()) <= 256 {
             ma.iter().any(|x| mb.iter().any(|y| proper_crossing(x, y)))
-        } else if let (Some((i, _, _)), Some((j, _, _))) = (ta.nearest(ma, p), tb.nearest(mb, q)) {
-            proper_crossing(&ma[i], &mb[j])
         } else {
-            false
+            let nearest = |tree: &Bvh, mesh: &[Triangle], point| {
+                if mesh.len() < 1024 {
+                    tree.nearest(mesh, point)
+                } else {
+                    tree.nearest_until(mesh, point, stop)
+                }
+            };
+            let witnesses = nearest(ta, ma, p).zip(nearest(tb, mb, q));
+            check(stop)?;
+            witnesses.is_some_and(|((i, _, _), (j, _, _))| proper_crossing(&ma[i], &mb[j]))
         };
         if crosses {
             Status::Crossing
@@ -368,7 +376,13 @@ fn possibly_inside(
             let (mut min, mut ignore, mut hits) = (0., None, 0);
             loop {
                 check(stop)?;
-                let Some((index, distance)) = tree.ray(mesh, point, dir, min, ignore) else {
+                let hit = if mesh.len() < 1024 {
+                    tree.ray(mesh, point, dir, min, ignore)
+                } else {
+                    tree.ray_until(mesh, point, dir, min, ignore, stop)
+                };
+                check(stop)?;
+                let Some((index, distance)) = hit else {
                     break;
                 };
                 hits += 1;

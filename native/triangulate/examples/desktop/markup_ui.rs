@@ -55,7 +55,6 @@ impl Markup {
         ui.horizontal(|ui| self.file_buttons(ui));
         self.feedback(ui);
         ui.separator();
-        ui.label("Capture the camera, section, visible parts and exploded layout.");
         let input = ui.add(
             egui::TextEdit::singleline(&mut self.view_name)
                 .hint_text("View name")
@@ -72,6 +71,8 @@ impl Markup {
         let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if ui
             .add_enabled(ready, egui::Button::new("Capture view"))
+            .on_hover_text("Save the camera, section, visible parts and exploded layout")
+            .on_disabled_hover_text("Enter a unique view name first")
             .clicked()
             || (ready && enter)
         {
@@ -125,7 +126,7 @@ impl Markup {
         if std::mem::take(&mut self.reveal_note) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     self.draft.is_none() && self.notes.len() < MAX_NOTES,
@@ -141,12 +142,14 @@ impl Markup {
         });
         self.feedback(ui);
         if self.placing {
-            ui.label("Click a visible surface to place the pin.");
+            if self.message.is_empty() {
+                ui.label("Click a visible surface to place the pin.");
+            }
         } else if let Some(draft) = &mut self.draft {
             ui.separator();
             let editing = self.selected.is_some();
-            ui.strong(if editing { "Edit note" } else { "New note" });
-            editor(ui, draft);
+            let label = ui.strong(if editing { "Edit note" } else { "New note" });
+            editor(ui, draft, label.id);
             let mut cancel = false;
             let apply = ui
                 .horizontal(|ui| {
@@ -260,14 +263,15 @@ impl Markup {
     }
 }
 
-fn editor(ui: &mut Ui, draft: &mut Note) {
+fn editor(ui: &mut Ui, draft: &mut Note, label: egui::Id) {
     ui.add(
         egui::TextEdit::multiline(&mut draft.text)
             .hint_text("Write a note")
             .desired_rows(3)
             .desired_width(f32::INFINITY)
             .char_limit(MAX_TEXT),
-    );
+    )
+    .labelled_by(label);
     if draft.text.trim().len() > MAX_TEXT {
         ui.colored_label(
             palette(ui.ctx()).warning,
@@ -290,8 +294,16 @@ fn editor(ui: &mut Ui, draft: &mut Note) {
             if response.clicked() {
                 draft.ink = ink;
             }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    draft.ink == ink,
+                    name,
+                )
+            });
             ui.painter().circle_filled(rect.center(), 8., ink.color());
-            if draft.ink == ink || response.hovered() {
+            if draft.ink == ink || response.hovered() || response.has_focus() {
                 ui.painter().circle_stroke(
                     rect.center(),
                     11.,
@@ -413,7 +425,15 @@ impl Markup {
                     .show(ctx, |ui| ui.set_min_size(hit))
                     .response
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                hovered = response.hovered();
+                hovered = response.hovered() || response.has_focus();
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        self.selected == Some(b.index),
+                        format!("Note {}: {}", b.index + 1, b.note.text),
+                    )
+                });
                 if response.clicked() {
                     self.selected = Some(b.index);
                     self.reveal_note = true;

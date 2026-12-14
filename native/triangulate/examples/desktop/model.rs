@@ -1397,10 +1397,10 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
             }
         }
         "stp" | "step" | "p21" => {
-            let triangulate::triangulate::Triangulated { mesh, stats, meters_per_unit, .. } =
-                triangulate::triangulate::triangulate_step_with_geometry(fs::read(path)?);
-            builder.scene.meters_per_unit = meters_per_unit;
-            builder.scene.issues = stats.num_errors + stats.num_panics;
+            let (mut model, cache) = super::step_cache::load(fs::read(path)?);
+            builder.scene.meters_per_unit = model.meters_per_unit;
+            builder.scene.issues = model.stats.num_errors + model.stats.num_panics;
+            let mesh = &mut model.mesh;
             // Stream each original range straight into staging, including single-body files.
             let (verts, faces, has_colors) = (&mesh.verts, &mesh.triangles, mesh.has_colors);
             let upload = |builder: &mut Builder<'_>,
@@ -1487,19 +1487,18 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 )
             };
             if mesh.bodies.len() > 1 {
-                let mut bodies = mesh.bodies;
-                bodies.sort_unstable_by_key(|body| (body.entity, body.placement));
-                let components = builder.reserve_components(bodies.len());
-                for (body, id) in bodies.into_iter().zip(components) {
+                mesh.bodies.sort_unstable_by_key(|body| (body.entity, body.placement));
+                let components = builder.reserve_components(mesh.bodies.len());
+                for (body, id) in mesh.bodies.iter().zip(components) {
                     if !body.name.trim().is_empty() {
                         builder.scene.parts_review.labels.insert(id, body.name.replace('/', "∕"));
                     }
                     upload(
                         &mut builder,
-                        body.vertices,
-                        body.triangles,
+                        body.vertices.clone(),
+                        body.triangles.clone(),
                         Style {
-                            step: body.analytic,
+                            step: body.analytic.clone(),
                             instances: &super::explode::IDENTITY,
                             components: Some(&[id]),
                             ..Default::default()
@@ -1512,10 +1511,13 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                     0..verts.len(),
                     0..faces.len(),
                     Style {
-                        step: mesh.bodies.into_iter().next().and_then(|b| b.analytic),
+                        step: mesh.bodies.first().and_then(|b| b.analytic.clone()),
                         ..Default::default()
                     },
                 )?;
+            }
+            if let Some(cache) = cache {
+                cache.save_async(model);
             }
         }
         "stl" => builder.add(&read_stl(&fs::read(path)?)?, &[], false, Style::default())?,

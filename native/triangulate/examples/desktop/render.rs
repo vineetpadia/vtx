@@ -65,6 +65,7 @@ pub struct Renderer {
     section_pipelines: std::cell::OnceCell<SectionPipelines>,
     explode_guides: std::cell::RefCell<Option<(wgpu::Buffer, u32)>>,
     guide_key: std::cell::RefCell<Option<(wgpu::Buffer, f32, u64)>>,
+    pub(super) visibility: std::cell::RefCell<super::culling::Visibility>,
     markers: std::cell::OnceCell<super::heatmap::Overlay>,
     pub uploader: Uploader,
     pub(super) camera: wgpu::Buffer,
@@ -661,6 +662,7 @@ impl Renderer {
             section_pipelines: Default::default(),
             explode_guides: Default::default(),
             guide_key: Default::default(),
+            visibility: Default::default(),
             markers: Default::default(),
             uploader: Uploader {
                 device,
@@ -796,6 +798,20 @@ impl Renderer {
         aspect: f32,
         size: [u32; 2],
     ) {
+        self.draw_frame(encoder, color, depth, scene, camera, aspect, size, true);
+    }
+
+    fn draw_frame(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene: Option<&Scene>,
+        camera: &Camera,
+        aspect: f32,
+        size: [u32; 2],
+        cull: bool,
+    ) {
         // A saved preview is an image, not geometry to recolor or fade.
         let original;
         let camera = if camera.style != DisplayStyle::Original && scene.is_some_and(|s| s.raster_size.is_some()) {
@@ -807,6 +823,7 @@ impl Renderer {
         if let Some(explosion) = scene.and_then(|scene| scene.explosion.as_ref()) {
             explosion.apply(&self.uploader.queue, camera.explode, camera.legacy_explode);
         }
+        self.visibility.borrow_mut().update(scene.filter(|_| cull), camera, aspect);
         self.update_guides(scene, camera);
         let guides = self.explode_guides.borrow();
         let mut cache = self.style_targets.borrow_mut();
@@ -1037,19 +1054,13 @@ impl Renderer {
         uniform[16..20].copy_from_slice(&camera.clip);
         uniform[20..].copy_from_slice(&camera.volume_params());
         if let Some(scene) = scene {
-            let [x, y, z] = scene.center;
-            let scale = 0.9 * aspect.min(1.0) * camera.zoom / scene.diameter;
-            let data = [
-                x + camera.pan[0],
-                y + camera.pan[1],
-                z + camera.pan[2],
-                scale,
+            uniform[..4].copy_from_slice(&camera.framing(scene.center, scene.diameter, aspect));
+            uniform[4..8].copy_from_slice(&[
                 camera.rotation.i,
                 camera.rotation.j,
                 camera.rotation.k,
                 camera.rotation.w,
-            ];
-            uniform[..8].copy_from_slice(&data);
+            ]);
         }
         self.uploader.queue.write_buffer(&self.camera, 0, bytemuck::cast_slice(&uniform));
         if let Some(scene) = scene {
@@ -1238,26 +1249,33 @@ impl Renderer {
         let normal = [camera.clip[0], camera.clip[1], camera.clip[2]];
         let mut bodies = std::collections::BTreeMap::<usize, Vec<_>>::new();
         let review = scene.parts_review.state();
-        for part in scene.parts.iter().filter(|part| !part.points && !part.lines) {
+        let visibility = self.visibility.borrow();
+        for (index, part) in scene.parts.iter().enumerate().filter(|(_, p)| !p.points && !p.lines) {
             let count = part.instances.as_ref().map_or(1, |batch| batch.count);
             for instance in 0..count {
+                let visible = visibility.visible(index, instance);
                 if let Some(body) = part.instances.as_ref().and_then(|batch| batch.components.get(instance as usize)) {
                     if review.visible(*body) {
-                        bodies.entry(*body).or_default().push((part, instance));
+                        // Retain every material region for the crossing test and cap
+                        // color, but only rasterize masks that can reach the viewport.
+                        bodies.entry(*body).or_default().push((part, instance, visible));
                     }
-                } else {
+                } else if visible {
                     let bounds = part.instances.as_ref().map_or(part.bounds, |batch| batch.bounds[instance as usize]);
                     if crosses(span(bounds, normal), camera.clip[3]) {
-                        self.draw_section_body(pass, pipelines, &[(part, instance)], false);
+                        self.draw_section_body(pass, pipelines, &[(part, instance, visible)], false);
                     }
                 }
             }
         }
         for (id, body) in bodies {
+            if !body.iter().any(|&(_, _, visible)| visible) {
+                continue;
+            }
             let shift = scene.explosion.as_ref().map_or(0., |explosion| {
                 explosion.displacement(id, normal, camera.explode, camera.legacy_explode)
             });
-            let [lo, hi] = body.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], (part, instance)| {
+            let [lo, hi] = body.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], (part, instance, _)| {
                 let [a, b] = span(part.instances.as_ref().unwrap().bounds[*instance as usize], normal);
                 [lo.min(a), hi.max(b)]
             });
@@ -1271,11 +1289,12 @@ impl Renderer {
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         pipelines: &'a SectionPipelines,
-        body: &[(&'a super::model::Part, u32)],
+        body: &[(&'a super::model::Part, u32, bool)],
         highlighted: bool,
     ) {
         pass.set_bind_group(0, self.part_camera(highlighted, false), &[]);
-        for &(part, instance) in body {
+        for &(part, instance, visible) in body {
+                if !visible { continue; }
                 pass.set_bind_group(1, &part.material, &[]);
                 pass.set_pipeline(if part.obj_corners { &pipelines.mask_obj } else { &pipelines.mask });
                 pass.set_vertex_buffer(0, part.positions.slice(..));
@@ -1292,7 +1311,7 @@ impl Renderer {
                     pass.draw(0..part.count, instance..instance + 1);
                 }
         }
-        let material = body.iter().max_by_key(|(part, _)| part.count).unwrap().0;
+        let material = body.iter().max_by_key(|(part, _, _)| part.count).unwrap().0;
         pass.set_bind_group(1, &material.material, &[]);
         pass.set_pipeline(&pipelines.cap);
         pass.draw(0..3, 0..1);
@@ -1346,6 +1365,7 @@ impl Renderer {
         });
         let mut offset = 0;
         let review = scene.parts_review.state();
+        let visibility = self.visibility.borrow();
         for (part_index, part) in scene.parts.iter().enumerate() {
             let start = offset;
             if paint.is_some() && !part.lines {
@@ -1354,7 +1374,7 @@ impl Renderer {
             if normal && (part.points || part.lines) {
                 continue;
             }
-            let batches = review.batches(part_index);
+            let batches = visibility.batches(part_index).or_else(|| review.batches(part_index));
             // X-ray sends all surfaces to weighted OIT, but the normal passes
             // still distinguish imported/review transparency for edge detail.
             let blended = part.transparent || (!normal && camera.style == DisplayStyle::XRay && !part.points && !part.lines);
@@ -1580,6 +1600,7 @@ pub fn bench_open(paths: &[std::path::PathBuf]) -> Result<()> {
 /// Development measurement: steady-state frame cost and temporal stability of
 /// the CAD edge outlines. An outline that moves by a pixel with the camera is
 /// expected; one that appears or vanishes for a 0.2% zoom step is flicker.
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 pub fn bench_stability(paths: &[std::path::PathBuf]) -> Result<()> {
     let path = paths.first().ok_or("Usage: vtx --bench-stability MODEL")?;
     struct Shutdown;
@@ -1703,6 +1724,7 @@ fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
 
 /// Render the actual native UI to a deterministic artifact and validate GPU
 /// surface queries without desktop capture or a second graphics stack.
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
     use super::{picking::Picker, ui::Ui};
     let start = Instant::now();
@@ -1742,7 +1764,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         camera.frame(&scene, width as f32 / height as f32);
         camera.clip = [0., 0., 1., scene.center[2]];
     }
-    if mode == "explode" || mode == "explode-markup" {
+    if mode == "explode" || mode == "explode-markup" || (mode == "culling" && scene.explosion.is_some()) {
         if scene.explosion.is_none() {
             return Err("Explode check needs an assembly with separate components".into());
         }
@@ -1760,6 +1782,55 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         [width, height],
     );
     queue.submit([encoder.finish()]);
+    if mode == "culling" {
+        // Aim the close-up at real geometry rather than the (often empty)
+        // assembly center. A fitted-only or completely blank test is vacuous.
+        let size = [width, height];
+        let picker = Picker::new(&renderer);
+        let pick = |at| -> Result<Option<[f32; 3]>> {
+            let pending = picker.begin(&renderer, &scene, size, at);
+            device.poll(wgpu::PollType::Wait)?;
+            Ok(pending.poll(device)?.ok_or("Missing culling pick readback")?)
+        };
+        let raw = read_rgba(device, queue, &renderer.style_targets.borrow().as_ref().unwrap().scene_texture)?;
+        let foreground = raw.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 16);
+        let mid = foreground.clone().count() / 2;
+        let mut anchor = None;
+        for (i, _) in foreground.skip(mid).step_by((mid / 32).max(1)).take(32) {
+            anchor = pick([i as u32 % width, i as u32 / width])?;
+            if anchor.is_some() { break; }
+        }
+        let anchor = anchor.ok_or("Culling check requires pickable geometry")?;
+        camera.pan = [0, 1, 2].map(|i| anchor[i] - scene.center[i]);
+        camera.zoom = 8.;
+        camera.pan_by([0.5, 0.5], scene.diameter, size); // align with the center pixel sample
+        let draw = |cull| -> Result<_> {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.draw_frame(&mut encoder, &view, &depth, Some(&scene), &camera,
+                width as f32 / height as f32, size, cull);
+            queue.submit([encoder.finish()]);
+            Ok((read_rgba(device, queue, &texture)?, pick([width / 2, height / 2])?))
+        };
+        let reference = draw(false)?;
+        let result = draw(true)?;
+        let visibility = renderer.visibility.borrow();
+        let culled = visibility.culled;
+        let (mut total, mut kept) = (0, 0);
+        for (index, part) in scene.parts.iter().enumerate() {
+            let count = part.instances.as_ref().map_or(1, |b| b.count);
+            total += count as usize;
+            kept += super::parts::pick_ranges(visibility.batches(index), count).map(|r| r.len()).sum::<usize>();
+        }
+        if culled == 0 || kept == 0 || kept + culled != total {
+            return Err(format!("Culling check requires separated placements; culled={culled} kept={kept} total={total}").into());
+        }
+        if result != reference || result.1.is_none() {
+            return Err("Culling changed pixels or pick, or rendered no center surface".into());
+        }
+        image::save_buffer(output, &result.0, width, height, image::ColorType::Rgba8)?;
+        println!("ui_mode=culling culled={culled} placements={total} pixels=identical pick=identical");
+        return Ok(());
+    }
     if mode == "capture" {
         let reference = read_rgba(device, queue, &texture)?;
         super::capture::check(&renderer, &scene, &camera, [width, height], output, &reference)?;
@@ -2050,6 +2121,32 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         ui.tools.markup.verify_round_trip(path, &output.with_extension("vtx-markup.json"),
             point.ok_or("Could not pick an annotation anchor")?, &camera, &scene)?;
         picked += 1;
+    }
+    if mode == "focus" { ui.tools.toggle_focus(); }
+    if mode == "feature-cache" {
+        use super::features::Job;
+        let cache = super::features::Cache::default();
+        let analyze = |camera: &Camera| -> Result<super::features::Index> {
+            let job = Job::start_cached(&scene, device, queue, &cache, camera)?;
+            loop {
+                if let Some(index) = job.poll() { return Ok(index?); }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let first = analyze(&camera)?;
+        let explosion = scene.explosion.as_ref().ok_or("Feature cache test requires an assembly")?;
+        let id = explosion.component_ids().next().ok_or("No assembly components")?;
+        let moved = analyze(&Camera { explode: 0.7, ..camera.clone() })?;
+        if moved.features == first.features { return Err("Explosion did not move features".into()); }
+        scene.parts_review.isolate(&scene, id);
+        let isolated = analyze(&camera)?;
+        scene.parts_review.show_all(&scene);
+        let restored = analyze(&camera)?;
+        if isolated.features.len() >= first.features.len() || restored.features != first.features
+            || restored.features.iter().any(|f| first.is_step(f) != restored.is_step(f)) {
+            return Err("Feature cache lost geometry or provenance".into());
+        }
+        println!("features={} isolated={} first_ms={:.2} reuse_ms={:.2}", first.features.len(), isolated.features.len(), first.elapsed_ms, restored.elapsed_ms);
     }
     if mode == "diameter"
         || mode == "cylinder"

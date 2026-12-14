@@ -3,10 +3,10 @@ use super::{
     camera::Camera, model::Scene, readback::Readback, render::Renderer, report::Report, ui::Tools,
     Result,
 };
+use std::{path::PathBuf, sync::mpsc, thread};
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 use std::{
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -214,6 +214,7 @@ impl Capture {
         Ok(None)
     }
 
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     fn finish(&mut self, renderer: &Renderer, ctx: &egui::Context) -> Result<()> {
         let start = Instant::now();
         while self.busy() {
@@ -228,6 +229,7 @@ impl Capture {
 }
 
 /// Exercise the review writer and asynchronous capture path without a dialog.
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 pub fn check_report(
     renderer: &Renderer,
     scene: &Scene,
@@ -271,6 +273,7 @@ pub fn check_report(
 }
 
 /// Exercise both destinations without a native dialog or clipboard integration.
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 pub(super) fn check(
     renderer: &Renderer,
     scene: &Scene,

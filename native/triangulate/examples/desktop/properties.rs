@@ -2,7 +2,7 @@
 //! Keep the cache in model units: changing display units or density costs no readback.
 use super::{
     camera::Camera,
-    geometry::{Snapshot, Triangle},
+    geometry::{Body, Snapshot, Worker},
     health::{solid, Solid},
     model::Scene,
     parts,
@@ -20,32 +20,69 @@ use std::{
 type Selection = Option<usize>;
 type Outcome = Result<Report, String>;
 
-#[derive(Debug)]
+type Cache = BTreeMap<Selection, Outcome>;
+const MAX_REPORTS: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
 struct Report {
     area: f64,
     solid: Result<Solid, &'static str>,
 }
 
-fn measure(bodies: impl Iterator<Item = Vec<Triangle>>, stop: &AtomicBool) -> Outcome {
+fn remember(cache: &mut Cache, key: Selection, result: Outcome) {
+    if cache.len() >= MAX_REPORTS && !cache.contains_key(&key) {
+        // Retain the whole-model total when evicting a component.
+        if let Some(old) = cache.keys().copied().flatten().next() {
+            cache.remove(&Some(old));
+        }
+    }
+    cache.insert(key, result);
+}
+
+fn measure(bodies: Vec<Body>, stop: &AtomicBool, cache: &mut Cache) -> Outcome {
     let (mut area, mut volume) = (0., 0.);
     let mut moment = [0.; 3];
     let mut invalid = None;
-    for faces in bodies {
+    for body in bodies {
         if stop.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        for &[a, b, c] in &faces {
-            let twice = length(cross(sub(b, a), sub(c, a)));
-            if !twice.is_finite() {
-                return Err("Invalid mesh coordinates".into());
+        // Only a named component is a complete selection. Anonymous bodies
+        // must never be mistaken for a cached whole-model total (None).
+        let key = body.component;
+        let report = if let Some(Ok(report)) = key.and_then(|id| cache.get(&Some(id))) {
+            *report
+        } else {
+            let mut part_area = 0.;
+            for (i, &[a, b, c]) in body.triangles.iter().enumerate() {
+                if i % 4096 == 0 && stop.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                let twice = length(cross(sub(b, a), sub(c, a)));
+                if !twice.is_finite() {
+                    return Err("Invalid mesh coordinates".into());
+                }
+                if twice == 0. {
+                    invalid = Some("Degenerate triangles.");
+                }
+                part_area += twice * 0.5;
             }
-            if twice == 0. {
-                invalid = Some("Degenerate triangles.");
+            if invalid.is_some() {
+                area += part_area;
+                continue; // area only; don't cache an unchecked component
             }
-            area += twice * 0.5;
-        }
+            let report = Report {
+                area: part_area,
+                solid: solid(&body.triangles, stop),
+            };
+            if key.is_some() && cache.len() < MAX_REPORTS && part_area.is_finite() {
+                remember(cache, key, Ok(report));
+            }
+            report
+        };
+        area += report.area;
         if invalid.is_none() {
-            match solid(&faces, stop) {
+            match report.solid {
                 Ok(s) => {
                     volume += s.volume;
                     moment = add(moment, mul(s.centroid, s.volume));
@@ -73,8 +110,9 @@ fn measure(bodies: impl Iterator<Item = Vec<Triangle>>, stop: &AtomicBool) -> Ou
 
 struct Job {
     key: Selection,
-    receive: mpsc::Receiver<Outcome>,
+    receive: mpsc::Receiver<(Outcome, Cache)>,
     stop: Arc<AtomicBool>,
+    read_done: Arc<AtomicBool>,
     offsets: BTreeMap<usize, [f32; 3]>,
 }
 
@@ -90,9 +128,17 @@ impl Job {
         key: Selection,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mut cache: Cache,
+        worker: Worker,
     ) -> Result<Self, String> {
         let snapshot = Snapshot::capture(scene, key)?;
-        let offsets = snapshot.offsets();
+        let offsets = if scene.explosion.is_some() {
+            snapshot.offsets()
+        } else {
+            BTreeMap::new()
+        };
+        let read_done = Arc::new(AtomicBool::new(false));
+        let read = read_done.clone();
         let (device, queue) = (device.clone(), queue.clone());
         let (send, receive) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -100,16 +146,18 @@ impl Job {
         std::thread::Builder::new()
             .name("VTX properties".into())
             .spawn(move || {
-                let result = snapshot.read(&device, &queue, &cancel).and_then(|bodies| {
-                    measure(bodies.into_iter().map(|body| body.triangles), &cancel)
-                });
-                let _ = send.send(result);
+                let _worker = worker;
+                let bodies = snapshot.read(&device, &queue, &cancel);
+                read.store(true, Ordering::Release);
+                let result = bodies.and_then(|bodies| measure(bodies, &cancel, &mut cache));
+                let _ = send.send((result, cache));
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             key,
             receive,
             stop,
+            read_done,
             offsets,
         })
     }
@@ -120,7 +168,7 @@ pub struct Properties {
     model: Option<wgpu::Buffer>,
     requested: Option<Selection>,
     job: Option<Job>,
-    cache: BTreeMap<Selection, Outcome>,
+    cache: Cache,
     draw_bounds: bool,
     material: usize,
     custom: Option<f64>,
@@ -160,45 +208,73 @@ fn target(key: Selection) -> String {
 }
 
 impl Properties {
+    /// Stop pending reads on tab changes without losing dimensions, material
+    /// settings or completed reports in assembled model units.
+    pub fn release_inactive(&mut self) {
+        self.requested = None;
+        self.job = None;
+    }
+
+    fn bind_model(&mut self, scene: &Scene) {
+        let model = scene.parts.first().map(|p| &p.positions);
+        if self.model.as_ref() != model {
+            self.model = model.cloned();
+            self.cache.clear();
+            self.release_inactive();
+        }
+    }
+
     /// Called after drawing the UI. Completion requests exactly one more frame
     /// so that the panel can show the result; idle frames never schedule work.
     pub fn tick(&mut self, scene: &Scene, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if self.model.is_none() {
+        if self.model.is_none() || (self.job.is_none() && self.requested.is_none()) {
             return false;
         }
-        if self.model.as_ref() != scene.parts.first().map(|p| &p.positions) {
-            self.model = None;
-            self.cache.clear();
-            self.job = None;
+        self.bind_model(scene);
+        if let Some(key) = self.requested {
+            if matches!(self.cache.get(&key), Some(Ok(_))) {
+                self.requested = None;
+                return false;
+            }
+            let Some(worker) = Worker::acquire() else {
+                return true;
+            };
             self.requested = None;
-            return false;
-        }
-        if let Some(key) = self.requested.take() {
-            match Job::start(scene, key, device, queue) {
+            match Job::start(scene, key, device, queue, self.cache.clone(), worker) {
                 Ok(job) => self.job = Some(job),
-                Err(e) => {
-                    self.cache.insert(key, Err(e));
-                }
+                Err(e) => remember(&mut self.cache, key, Err(e)),
             }
             return true;
         }
-        let Some(job) = &self.job else { return false };
-        // Instance buffers are live. Discard a read spanning a change of layout.
+        let Some(job) = &mut self.job else {
+            return false;
+        };
+        // Check once more after the copy, not every frame through topology.
+        let copied = job.read_done.load(Ordering::Acquire);
+        let offsets = &job.offsets;
         let moved = scene.explosion.as_ref().is_some_and(|e| {
-            job.offsets
+            offsets
                 .iter()
                 .any(|(&id, &shift)| e.applied_offset(id) != shift)
         });
+        if copied && !job.offsets.is_empty() {
+            job.offsets.clear();
+        }
         let result = if moved {
             Err("Explode changed. Calculate again when stationary.".into())
         } else {
             match job.receive.try_recv() {
-                Ok(result) => result,
+                Ok((result, updated)) => {
+                    if result.is_ok() {
+                        self.cache = updated;
+                    }
+                    result
+                }
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Err(_) => Err("Properties worker stopped.".into()),
             }
         };
-        self.cache.insert(job.key, result);
+        remember(&mut self.cache, job.key, result);
         self.job = None;
         true
     }
@@ -211,13 +287,7 @@ impl Properties {
         units: Option<f64>,
         inches: bool,
     ) {
-        let model = scene.parts.first().map(|p| &p.positions);
-        if self.model.as_ref() != model {
-            self.model = model.cloned();
-            self.cache.clear();
-            self.job = None;
-            self.requested = None;
-        }
+        self.bind_model(scene);
         if scene.raster_size.is_some() {
             ui.weak("Saved images have no model geometry.");
             return;
@@ -278,8 +348,13 @@ impl Properties {
                 "Import reported issues; geometry may be incomplete.",
             );
         }
-        if let Some(job) = &self.job {
-            ui.label(format!("Calculating · {}…", target(job.key)));
+        if let Some(pending) = self.requested.or_else(|| self.job.as_ref().map(|j| j.key)) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Calculating · {}…", target(pending)));
+                if ui.button("Cancel").clicked() {
+                    self.release_inactive();
+                }
+            });
         } else if ui.button("Calculate").clicked() {
             self.requested = Some(key);
         }
@@ -383,6 +458,7 @@ impl Properties {
 }
 
 /// Headless only: exercise the same snapshot, GPU decoding and validation as Calculate.
+#[cfg(any(test, not(feature = "packaged-desktop")))]
 pub fn check(
     panel: &mut Properties,
     scene: &Scene,
@@ -390,7 +466,7 @@ pub fn check(
     queue: &wgpu::Queue,
 ) -> super::Result<()> {
     let key = scene.parts_review.state().selected();
-    panel.model = scene.parts.first().map(|part| part.positions.clone());
+    panel.bind_model(scene);
     panel.requested = Some(key);
     panel.draw_bounds = true;
     let start = std::time::Instant::now();
@@ -433,6 +509,7 @@ pub fn check(
 
 #[cfg(test)]
 mod tests {
+    use super::super::geometry::Triangle;
     use super::*;
 
     fn tetra() -> Vec<Triangle> {
@@ -441,7 +518,14 @@ mod tests {
     }
 
     fn report(parts: Vec<Vec<Triangle>>) -> Report {
-        measure(parts.into_iter(), &AtomicBool::new(false)).unwrap()
+        let bodies = parts
+            .into_iter()
+            .map(|triangles| Body {
+                component: None,
+                triangles,
+            })
+            .collect();
+        measure(bodies, &AtomicBool::new(false), &mut Cache::new()).unwrap()
     }
 
     #[test]
@@ -460,6 +544,59 @@ mod tests {
             report(vec![tetra(), tetra()]).solid.unwrap().volume,
             s.volume
         );
+    }
+
+    #[test]
+    fn bounded_cache_keeps_named_body_and_total_without_caching_skipped_checks() {
+        let mut cache = Cache::new();
+        let stop = AtomicBool::new(false);
+        let named = |id| Body {
+            component: Some(id),
+            triangles: tetra(),
+        };
+        let total = measure(vec![named(0), named(1)], &stop, &mut cache).unwrap();
+        let part = cache[&Some(0)].as_ref().unwrap();
+        assert_eq!(part.area * 2., total.area);
+        assert_eq!(part.solid.unwrap().volume * 2., total.solid.unwrap().volume);
+        let mut open = named(2);
+        open.triangles.remove(0);
+        assert!(measure(vec![open, named(3)], &stop, &mut cache)
+            .unwrap()
+            .solid
+            .is_err());
+        assert!(!cache.contains_key(&Some(3)));
+        remember(&mut cache, None, Ok(total));
+        for id in 0..MAX_REPORTS * 2 {
+            remember(&mut cache, Some(id), Err("retry".into()));
+        }
+        assert_eq!(cache.len(), MAX_REPORTS);
+        assert_eq!(cache[&None].as_ref().unwrap().area, total.area);
+    }
+
+    #[test]
+    fn release_cancels_pending_work_and_keeps_review_settings() {
+        let (_, receive) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut panel = Properties {
+            requested: Some(None),
+            job: Some(Job {
+                key: None,
+                receive,
+                stop: stop.clone(),
+                read_done: Arc::new(AtomicBool::new(false)),
+                offsets: BTreeMap::new(),
+            }),
+            draw_bounds: true,
+            material: 1,
+            custom: Some(5.),
+            ..Default::default()
+        };
+        panel.cache.insert(None, Ok(report(vec![tetra()])));
+        panel.release_inactive();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(panel.requested.is_none() && panel.job.is_none());
+        assert!(panel.draw_bounds && panel.cache[&None].is_ok());
+        assert_eq!((panel.material, panel.custom), (1, Some(5.)));
     }
 
     #[test]

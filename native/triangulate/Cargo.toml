@@ -26,6 +26,7 @@ zip = { version = "9.4", default-features = false, features = ["deflate-flate2-z
 
 [features]
 parallel = ["rayon", "step/parallel"]
+packaged-desktop = ["desktop"]
 desktop = ["dep:crc32fast", "dep:ifc-lite-processing", "dep:image", "dep:libdeflater", "dep:pollster", "dep:quick-xml", "dep:rfd", "dep:wgpu", "dep:winit", "dep:zip"]
 
 [[example]]

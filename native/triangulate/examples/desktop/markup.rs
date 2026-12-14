@@ -470,6 +470,7 @@ impl Markup {
         Some(view)
     }
 
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub(super) fn verify_round_trip(
         &mut self,
         model: &Path,

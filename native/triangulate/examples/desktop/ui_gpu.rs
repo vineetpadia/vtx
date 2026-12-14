@@ -1,6 +1,35 @@
 //! Small egui painter using VTX's existing wgpu device/version.
 use std::collections::HashMap;
-use wgpu::util::DeviceExt;
+
+#[derive(Default)]
+struct Stream<T> {
+    data: Vec<T>,
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl<T: bytemuck::Pod> Stream<T> {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        usage: wgpu::BufferUsages,
+    ) -> &wgpu::Buffer {
+        let bytes = bytemuck::cast_slice(&self.data);
+        let len = bytes.len() as u64;
+        if self.buffer.as_ref().is_none_or(|b| b.size() < len) {
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("VTX UI stream"),
+                size: len.next_power_of_two().min(device.limits().max_buffer_size),
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.buffer.as_ref().unwrap();
+        queue.write_buffer(buffer, 0, bytes);
+        buffer
+    }
+}
+
 struct Texture {
     image: wgpu::Texture,
     group: wgpu::BindGroup,
@@ -13,6 +42,8 @@ pub struct Painter {
     sampler: wgpu::Sampler,
     textures: HashMap<egui::TextureId, Texture>,
     srgb: bool,
+    vertices: Stream<egui::epaint::Vertex>,
+    indices: Stream<u32>,
 }
 impl Painter {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -118,6 +149,8 @@ impl Painter {
             sampler,
             textures: HashMap::new(),
             srgb: format.is_srgb(),
+            vertices: Default::default(),
+            indices: Default::default(),
         }
     }
     pub fn paint(
@@ -210,23 +243,25 @@ impl Painter {
                 0.,
             ]),
         );
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        let mut draws = Vec::new();
+        let (vertices, indices) = (&mut self.vertices.data, &mut self.indices.data);
+        vertices.clear();
+        indices.clear();
+        let mut draws = Vec::with_capacity(meshes.len());
         for clipped in meshes {
             if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
-                let start = indices.len() as u32;
-                let base = vertices.len() as u32;
-                vertices.extend_from_slice(&mesh.vertices);
-                indices.extend(mesh.indices.iter().map(|i| i + base));
                 let r = clipped.clip_rect;
                 let x = (r.min.x * ppp).floor().max(0.).min(size[0] as f32) as u32;
                 let y = (r.min.y * ppp).floor().max(0.).min(size[1] as f32) as u32;
                 let right = (r.max.x * ppp).ceil().max(x as f32).min(size[0] as f32) as u32;
                 let bottom = (r.max.y * ppp).ceil().max(y as f32).min(size[1] as f32) as u32;
-                if right > x && bottom > y {
+                if right > x && bottom > y && !mesh.indices.is_empty() {
+                    let start = indices.len() as u32;
+                    let base = vertices.len() as i32;
+                    vertices.extend_from_slice(&mesh.vertices);
+                    indices.extend_from_slice(&mesh.indices);
                     draws.push((
                         mesh.texture_id,
+                        base,
                         start..indices.len() as u32,
                         [x, y, right - x, bottom - y],
                     ));
@@ -234,16 +269,12 @@ impl Painter {
             }
         }
         if !indices.is_empty() {
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("VTX UI vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("VTX UI indices"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
+            let vb = self
+                .vertices
+                .upload(device, queue, wgpu::BufferUsages::VERTEX);
+            let ib = self
+                .indices
+                .upload(device, queue, wgpu::BufferUsages::INDEX);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("VTX UI"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -261,11 +292,11 @@ impl Painter {
             pass.set_bind_group(0, &self.screen_group, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            for (id, range, [x, y, w, h]) in draws {
+            for (id, base, range, [x, y, w, h]) in draws {
                 if let Some(texture) = self.textures.get(&id) {
                     pass.set_bind_group(1, &texture.group, &[]);
                     pass.set_scissor_rect(x, y, w, h);
-                    pass.draw_indexed(range, 0, 0..1);
+                    pass.draw_indexed(range, base, 0..1);
                 }
             }
         }

@@ -291,14 +291,15 @@ impl Viewer {
         self.dragging = None;
         let ui = self.ui.as_mut().unwrap();
         let mut tools = mem::take(&mut ui.tools);
-        tools.analysis.suspend(&self.renderer);
+        tools.release_inactive(&self.renderer);
+        if let Some(scene) = &mut self.scene {
+            // Rebuild optional display buffers lazily rather than keeping
+            // every inactive tab's style variants resident on the GPU.
+            scene.parts_review.paint = Default::default();
+        }
         ui.tools.preferences = mem::take(&mut tools.preferences);
         ui.tools.recent = mem::take(&mut tools.recent);
         tools.bar = Bar::default();
-        tools.hovered = None;
-        tools.selection.dismiss();
-        tools.indexing = false;
-        tools.cancel_pending();
         Document {
             path,
             stamp,
@@ -386,11 +387,7 @@ impl App {
                     v.config.format,
                 ));
                 let tools = &mut v.ui.as_mut().unwrap().tools;
-                tools.cancel_pending();
-                tools.indexing = false;
-                tools.hovered = None;
-                tools.selection.dismiss();
-                tools.analysis.suspend(&v.renderer);
+                tools.release_inactive(&v.renderer);
                 tools.bar.compare = Some(index);
                 v.scene_dirty = true;
                 return;

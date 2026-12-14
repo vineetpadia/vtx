@@ -1,0 +1,29 @@
+name: Desktop regressions
+
+on:
+  push:
+    branches: [main, public-release]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check libraries and desktop example
+        run: cargo check --locked -p step -p triangulate --features triangulate/parallel,triangulate/desktop --lib --example vtx
+      - name: Check packaged desktop example
+        run: cargo check --locked -p triangulate --features parallel,packaged-desktop --example vtx
+      - name: Test libraries
+        run: cargo test --locked -p step -p triangulate --features triangulate/parallel,triangulate/desktop --lib
+      - name: Test desktop (GPU integration tests remain ignored)
+        run: cargo test --locked -p triangulate --features parallel,desktop --example vtx

@@ -46,7 +46,7 @@ Use **Settings → Model info** (or **I** with no part selected) for model detai
 
 ### Settings and dark mode
 
-Select **Settings** beside **Annotate** to open the left inspector. Choose **Dark mode** for the interface; **Canvas → Auto** follows that choice, or select a separate background. Inspectors overlay the model without changing the camera position or zoom.
+Select the **Settings** gear beside **Annotate** to open the left inspector. Drag the inspector's right edge to resize it. On narrow windows, look under **Tools** for model commands. **Parts → Explode** and **Analyze → Properties** share inspector tabs. **F11** hides the controls and overlays; use **F11** or **Esc** to leave focus mode. Choose **Dark mode** for the interface; **Canvas → Auto** follows that choice, or select a separate background. Inspectors overlay the model without changing the camera position or zoom.
 
 Use **Edit settings.json** for the built-in JSON editor and **Copy path** to locate the same file in another editor. Changes saved externally are checked once a second. Use a JSON object with double-quoted keys and no comments. Missing keys use defaults; invalid edits leave the last working preferences active. **Reset…** restores the defaults.
 
@@ -69,11 +69,18 @@ Use **Edit settings.json** for the built-in JSON editor and **Copy path** to loc
   "navigation.zoomAboutCenter": null,
   "files.autoReload": false,
   "files.rememberFiles": true,
+  "files.cacheStepGeometry": true,
   "updates.autoCheck": true
 }
 ```
 
 Background accepts `"theme"`, `"light"`, or `"dark"`. Navigation `null` uses the detected defaults. Override orbit speed with a number from 0.1 to 5, or the wheel and zoom options with `true` or `false`. File-specific state like hidden parts, annotations and cut position belongs to the review file, not global preferences.
+
+### Local STEP cache
+
+By default VTX caches converted geometry for STEP files of at least 1 MiB. Entries include mesh data, colors, part labels and analytic geometry. They are stored locally, not encrypted, and may remain after the source is moved or deleted. Clearing recent files **does not** delete cached geometry. To disable it for confidential models, uncheck **Settings → Cache large STEP models** before opening them, set `files.cacheStepGeometry` to `false`, or launch with `VTX_DISABLE_STEP_CACHE=1`. To delete existing entries, close the viewer and run `vtx --clear-step-cache` from the executable directory.
+
+The cache uses `%LOCALAPPDATA%\VTX\step` on Windows, `~/Library/Caches/VTX/step` on macOS and `$XDG_CACHE_HOME/VTX/step` (normally `~/.cache/VTX/step`) on Linux. It retains up to 128 entries within a 1.5 GiB budget. The key includes source contents, version and cache schema. Damaged entries fall back to reimporting the source. The first write is asynchronous and may not finish if VTX exits immediately.
 
 ### Tabs and revision comparison
 

@@ -18,7 +18,8 @@ fn xyz(v: DVec3) -> P {
 #[derive(Clone)]
 pub struct Placement {
     pub geometry: Arc<Geometry>,
-    pub(crate) matrix: DMat4,
+    /// Body-local to world transform, retained exactly in the desktop STEP cache.
+    pub matrix: DMat4,
 }
 impl Placement {
     pub fn point(&self, [x, y, z]: P) -> P {

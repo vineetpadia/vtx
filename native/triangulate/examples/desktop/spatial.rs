@@ -115,7 +115,10 @@ impl Bvh {
             return Ok(());
         }
         let mut span = [centers[ids[0]]; 2];
-        for &i in &ids[1..] {
+        for (pos, &i) in ids[1..].iter().enumerate() {
+            if pos % 8192 == 0 {
+                check(stop)?;
+            }
             span = union(span, [centers[i]; 2]);
         }
         let axis = widest(sub(span[1], span[0]));
@@ -159,6 +162,7 @@ impl Bvh {
     // leaves at most one deferred sibling per bit of the triangle count.
     fn search<T>(
         &self,
+        stop: &AtomicBool,
         lower: impl Fn(Bounds) -> f64,
         test: impl Fn(usize) -> Option<(T, f64)>,
     ) -> Option<(usize, T, f64)> {
@@ -168,6 +172,9 @@ impl Bvh {
         let mut best: Option<(usize, T, f64)> = None;
         let mut limit = f64::INFINITY;
         while len != 0 {
+            if stop.load(Ordering::Relaxed) {
+                return None; // never return a partial nearest hit
+            }
             len -= 1;
             let (id, bound) = stack[len];
             if !bound.is_finite() || bound > limit {
@@ -203,10 +210,20 @@ impl Bvh {
     }
 
     pub fn nearest(&self, triangles: &[Triangle], p: P) -> Option<(usize, P, f64)> {
+        self.nearest_until(triangles, p, &AtomicBool::new(false))
+    }
+
+    pub(super) fn nearest_until(
+        &self,
+        triangles: &[Triangle],
+        p: P,
+        stop: &AtomicBool,
+    ) -> Option<(usize, P, f64)> {
         if triangles.len() != self.indices.len() || !p.iter().all(|v| v.is_finite()) {
             return None;
         }
         self.search(
+            stop,
             |bounds| gap2(bounds, [p; 2]),
             |i| {
                 let face = Face::new(triangles[i]);
@@ -228,6 +245,25 @@ impl Bvh {
         min_distance: f64,
         ignore: Option<usize>,
     ) -> Option<(usize, f64)> {
+        self.ray_until(
+            triangles,
+            origin,
+            unit_dir,
+            min_distance,
+            ignore,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(super) fn ray_until(
+        &self,
+        triangles: &[Triangle],
+        origin: P,
+        unit_dir: P,
+        min_distance: f64,
+        ignore: Option<usize>,
+        stop: &AtomicBool,
+    ) -> Option<(usize, f64)> {
         if triangles.len() != self.indices.len()
             || !min_distance.is_finite()
             || !origin.iter().chain(unit_dir.iter()).all(|v| v.is_finite())
@@ -236,6 +272,7 @@ impl Bvh {
         }
         let ray = Ray::new(origin, unit_dir, min_distance.max(0.))?;
         self.search(
+            stop,
             |bounds| ray.entry(bounds),
             |i| {
                 if Some(i) == ignore {
@@ -930,5 +967,9 @@ mod tests {
         assert!(bvh.closest_pair(&[BASE], &bvh, &[BASE], &stop).is_err());
         assert!(bvh.closest_pair(&[], &bvh, &[BASE], &RUN).is_err());
         assert!(bvh.nearest(&[], UP).is_none());
+        assert!(bvh.nearest_until(&[BASE], UP, &stop).is_none());
+        assert!(bvh
+            .ray_until(&[BASE], [1., 1., -1.], UP, 0., None, &stop)
+            .is_none());
     }
 }

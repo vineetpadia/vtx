@@ -2,11 +2,13 @@
 //! Readback, welding and fitting happen on a cancellable worker, once requested.
 use super::{
     camera::Camera,
+    explode::PlacementBatch,
     model::Scene,
     readback::{read_buffer, read_mesh},
     step_geometry::{Matcher, Provenance},
     vec3::{add, cross, dot, length, mul, sub, unit, P},
 };
+use crate::three_mf::Instance;
 use nalgebra_glm as glm;
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +16,7 @@ use std::{
     f64::consts::{PI, TAU},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, OnceLock,
     },
 };
 fn f32p(a: P) -> [f32; 3] {
@@ -98,31 +100,37 @@ impl Feature {
             }
         }
     }
-    pub fn anchors(&self) -> Vec<(P, &'static str)> {
-        match self {
+    // Snap scans the whole index. At most three anchors, no allocation per edge.
+    fn anchors(&self) -> impl ExactSizeIterator<Item = (P, &'static str)> {
+        let mut anchors = [([0.; 3], "Endpoint"); 3];
+        let count = match self {
             Self::Circle(c) => {
-                let mut a = vec![(c.center, "Center")];
-                if !c.full() {
-                    a.extend([
-                        (c.at(c.start), "Endpoint"),
-                        (c.at(c.start + c.sweep), "Endpoint"),
-                    ]);
+                anchors[0] = (c.center, "Center");
+                if c.full() {
+                    1
+                } else {
+                    anchors[1].0 = c.at(c.start);
+                    anchors[2].0 = c.at(c.start + c.sweep);
+                    3
                 }
-                a
             }
-            Self::Cylinder { rim, height } => vec![
-                (rim.center, "Center"),
-                (add(rim.center, mul(rim.normal(), *height)), "Center"),
-            ],
-            Self::Line { a, b } => vec![
-                (*a, "Endpoint"),
-                (*b, "Endpoint"),
-                (mul(add(*a, *b), 0.5), "Midpoint"),
-            ],
+            Self::Cylinder { rim, height } => {
+                anchors[0] = (rim.center, "Center");
+                anchors[1] = (add(rim.center, mul(rim.normal(), *height)), "Center");
+                2
+            }
+            Self::Line { a, b } => {
+                anchors[0].0 = *a;
+                anchors[1].0 = *b;
+                anchors[2] = (mul(add(*a, *b), 0.5), "Midpoint");
+                3
+            }
+            Self::Curve { points }
+                if points.len() < 2 || length(sub(points[0], *points.last().unwrap())) < 1e-10 =>
+            {
+                0
+            }
             Self::Curve { points } => {
-                if points.len() < 2 || length(sub(points[0], *points.last().unwrap())) < 1e-10 {
-                    return Vec::new();
-                }
                 let mut midpoint = points[0];
                 let mut remaining = self.length() * 0.5;
                 for pair in points.windows(2) {
@@ -136,20 +144,28 @@ impl Feature {
                     }
                     remaining -= l;
                 }
-                vec![
-                    (points[0], "Endpoint"),
-                    (*points.last().unwrap(), "Endpoint"),
-                    (midpoint, "Midpoint"),
-                ]
+                anchors[0].0 = points[0];
+                anchors[1].0 = *points.last().unwrap();
+                anchors[2] = (midpoint, "Midpoint");
+                3
             }
-        }
+        };
+        IntoIterator::into_iter(anchors).take(count)
     }
+}
+
+// ScreenEdges only uses single paths. Borrow curves from Feature and defer
+// tessellation of both cylinder rims (already selectable as separate circles).
+enum Paths {
+    Single(Vec<P>),
+    Curve,
+    Wall(OnceLock<Vec<Vec<P>>>),
 }
 #[derive(Default)]
 pub struct Index {
     pub features: Vec<Feature>,
-    /// World-space polylines of each feature, built once rather than per view.
-    paths: Vec<Vec<Vec<P>>>,
+    paths: Vec<Paths>,
+    walls: Vec<usize>,
     step: Provenance,
     pub elapsed_ms: f64,
 }
@@ -334,15 +350,25 @@ fn edge_paths(
     edges: &[(usize, usize)],
     epsilon: f64,
     mut step: Option<&mut Matcher<'_>>,
-) -> Vec<Feature> {
+    cancel: &AtomicBool,
+) -> Result<Vec<Feature>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let mut graph = vec![Vec::new(); points.len()];
     for (i, &(a, b)) in edges.iter().enumerate() {
+        if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         graph[a].push(i);
         graph[b].push(i);
     }
     let mut used = vec![false; edges.len()];
     let mut features = Vec::new();
     for (e, &(a, b)) in edges.iter().enumerate() {
+        if e % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         if used[e] {
             continue;
         }
@@ -391,7 +417,7 @@ fn edge_paths(
             features.push(feature);
         });
     }
-    features
+    Ok(features)
 }
 
 pub fn analyze_mesh(
@@ -463,7 +489,7 @@ fn analyze_with_source(
         .filter_map(|(edge, (_, crease, count))| (crease || count == 1).then_some(edge))
         .collect();
     edges.sort_unstable();
-    if let Some(source) = step.as_deref_mut() {
+    if step.is_some() {
         // CDT may reference just one of a seam's duplicate vertices.
         for (v, id) in positions.iter().zip(ids.iter_mut()) {
             if *id == usize::MAX {
@@ -473,11 +499,13 @@ fn analyze_with_source(
                 }
             }
         }
-        drop(weld);
+    }
+    drop(weld);
+    if let Some(source) = step.as_deref_mut() {
         source.index(&ids);
     }
     drop(ids);
-    Ok(edge_paths(&points, &edges, epsilon, step))
+    edge_paths(&points, &edges, epsilon, step, cancel)
 }
 
 fn cylinders(features: &[Feature], mut step: Option<&mut Matcher<'_>>) -> Vec<Feature> {
@@ -598,21 +626,55 @@ fn transform_feature(f: &Feature, m: [[f32; 4]; 3]) -> Option<Feature> {
 }
 
 impl Index {
+    #[cfg(test)]
     pub fn new(features: Vec<Feature>, elapsed_ms: f64) -> Self {
-        let paths = features.iter().map(Feature::paths).collect();
-        Self {
+        let mut index =
+            Self::assemble(features, Provenance::default(), &AtomicBool::new(false)).unwrap();
+        index.elapsed_ms = elapsed_ms;
+        index
+    }
+    fn assemble(
+        features: Vec<Feature>,
+        step: Provenance,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let mut paths = Vec::with_capacity(features.len());
+        let mut walls = Vec::new();
+        for (id, f) in features.iter().enumerate() {
+            if id % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            paths.push(match f {
+                Feature::Line { a, b } => Paths::Single(vec![*a, *b]),
+                Feature::Circle(c) => Paths::Single(c.polyline()),
+                Feature::Curve { .. } => Paths::Curve,
+                Feature::Cylinder { .. } => {
+                    walls.push(id);
+                    Paths::Wall(OnceLock::new())
+                }
+            });
+        }
+        Ok(Self {
             features,
             paths,
-            step: Provenance::default(),
-            elapsed_ms,
-        }
+            walls,
+            step,
+            elapsed_ms: 0.,
+        })
     }
     /// True only for features actually replaced with verified STEP parameters.
     pub fn is_step(&self, feature: &Feature) -> bool {
         self.step.contains(&self.features, feature)
     }
     pub fn paths(&self, id: usize) -> &[Vec<P>] {
-        &self.paths[id]
+        match &self.paths[id] {
+            Paths::Single(path) => std::slice::from_ref(path),
+            Paths::Curve => match &self.features[id] {
+                Feature::Curve { points } => std::slice::from_ref(points),
+                _ => unreachable!(),
+            },
+            Paths::Wall(paths) => paths.get_or_init(|| self.features[id].paths()),
+        }
     }
     /// The cylindrical wall under a picked surface point. Rims and other
     /// edges are found on screen by `edges::ScreenEdges`.
@@ -622,7 +684,8 @@ impl Index {
             return None;
         }
         let mut best: Option<(f64, &Feature)> = None;
-        for f in &self.features {
+        for &id in &self.walls {
+            let f = &self.features[id];
             let Feature::Cylinder { rim, height } = f else {
                 continue;
             };
@@ -693,15 +756,132 @@ impl Index {
     }
 }
 
-struct Source {
-    step: Option<Arc<triangulate::analytic::Placement>>,
+// GPU mesh buffers are immutable after upload. Compare live handles, not
+// addresses or hashes: material splits can share a vertex table. Keep the
+// whole STEP placement alive too, not just its shared analytic geometry.
+#[derive(Clone)]
+struct Step(Option<Arc<triangulate::analytic::Placement>>);
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+struct MeshKey {
+    step: Step,
     positions: wgpu::Buffer,
     indices: Option<wgpu::Buffer>,
     obj: Option<wgpu::Buffer>,
+    obj_corners: bool,
+    count: u32,
+    material: wgpu::BindGroup,
+    // Only immutable placements here for cached jobs. Explosion buffers are
+    // rewritten in place, so instead snapshot those from their CPU bases.
     instances: Option<wgpu::Buffer>,
+}
+struct Source {
+    part: usize,
+    key: MeshKey,
+    placed: Option<Vec<Instance>>,
     visible: Option<Vec<std::ops::Range<u32>>>,
     lines: bool,
-    points: bool,
+}
+
+#[derive(Clone, Default)]
+struct Local {
+    features: Vec<Feature>,
+    matched: Vec<bool>,
+    instances: Vec<Instance>,
+}
+impl Local {
+    fn append(
+        &self,
+        instances: &[Instance],
+        visible: Option<&[std::ops::Range<u32>]>,
+        features: &mut Vec<Feature>,
+        provenance: &mut Provenance,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.features.is_empty() {
+            return Ok(());
+        }
+        let all = 0..instances.len() as u32;
+        for instance in visible
+            .unwrap_or(std::slice::from_ref(&all))
+            .iter()
+            .cloned()
+            .flatten()
+        {
+            let matrix = *instances
+                .get(instance as usize)
+                .ok_or("Invalid feature instance")?;
+            for (id, f) in self.features.iter().enumerate() {
+                if id % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                if let Some(f) = transform_feature(f, matrix) {
+                    if let Some(&matched) = self.matched.get(id) {
+                        provenance.record(features.len(), &f, matched);
+                    }
+                    features.push(f);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = self.features.capacity() * size_of::<Feature>()
+            + self.instances.capacity() * size_of::<Instance>()
+            + self.matched.capacity();
+        for f in &self.features {
+            if let Feature::Curve { points } = f {
+                bytes += points.capacity() * size_of::<P>();
+            }
+        }
+        bytes
+    }
+}
+
+/// One per loaded model. Never holds readback meshes or world-space results.
+/// Only workers lock the store, so a replacement job can wait out a cancelled
+/// GPU read without blocking the UI or starting another large read in parallel.
+#[derive(Default)]
+pub struct Cache(Arc<Mutex<Store>>);
+#[derive(Default)]
+struct Store {
+    parts: HashMap<usize, (MeshKey, Arc<Local>)>,
+    bytes: usize,
+}
+impl Store {
+    fn remember(&mut self, source: &Source, local: &Arc<Local>) {
+        // Stable first-fit rather than evicting every part on each traversal
+        // of a model larger than the budget. Also bound empty-entry overhead.
+        const LIMIT: usize = 32 * 1024 * 1024;
+        if let Some((_, old)) = self.parts.remove(&source.part) {
+            self.bytes -= old.bytes();
+        }
+        let bytes = local.bytes();
+        if self.parts.len() < 8192 && bytes <= LIMIT - self.bytes {
+            self.bytes += bytes;
+            self.parts
+                .insert(source.part, (source.key.clone(), local.clone()));
+        }
+    }
+}
+
+// Match Explosion::apply's f32 addition exactly, even when the requested
+// view hasn't been rendered yet. Never subtract offsets from a rounded GPU
+// translation to recover a base matrix.
+fn place(mut matrix: Instance, shift: [f32; 3]) -> Instance {
+    for (row, delta) in matrix.iter_mut().zip(shift) {
+        row[3] += delta;
+    }
+    matrix
 }
 pub struct Job {
     receive: mpsc::Receiver<std::result::Result<Index, String>>,
@@ -713,37 +893,102 @@ impl Drop for Job {
     }
 }
 impl Job {
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub fn start(
         scene: &Scene,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> std::result::Result<Self, String> {
+    ) -> Result<Self, String> {
+        Self::launch(scene, device, queue, None)
+    }
+    /// Snapshot the requested view, not the mutable GPU transforms.
+    pub fn start_cached(
+        scene: &Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &Cache,
+        camera: &Camera,
+    ) -> Result<Self, String> {
+        let placements = scene.explosion.as_ref().map_or(&[][..], |e| e.batches.as_slice());
+        Self::launch(scene, device, queue, Some((cache, camera, placements)))
+    }
+    fn launch(
+        scene: &Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cached: Option<(&Cache, &Camera, &[PlacementBatch])>,
+    ) -> Result<Self, String> {
         if scene.raster_size.is_some() {
             return Err("Saved images contain no selectable model geometry".into());
         }
+        let bases: HashMap<_, _> = cached
+            .into_iter()
+            .flat_map(|(_, _, batches)| batches)
+            .map(|batch| (&batch.buffer, batch))
+            .collect();
         let review = scene.parts_review.state();
-        let sources: Vec<_> = scene
-            .parts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, p)| {
-                let batches = review.batches(index);
-                if batches.is_some_and(<[_]>::is_empty) {
-                    return None;
+        let mut sources = Vec::new();
+        for (part, p) in scene.parts.iter().enumerate() {
+            let batches = review.batches(part);
+            if p.points || batches.is_some_and(<[_]>::is_empty) {
+                continue;
+            }
+            let mut instances = p.instances.as_ref().map(|i| i.transforms.clone());
+            let mut placed = None;
+            if let (Some((_, camera, _)), Some(explosion), Some(i)) = (
+                cached,
+                &scene.explosion,
+                p.instances.as_ref().filter(|i| !i.components.is_empty()),
+            ) {
+                let batch = bases
+                    .get(&i.transforms)
+                    .ok_or("Missing feature placement")?;
+                if batch.components != i.components
+                    || batch.base.len() != i.components.len()
+                    || batch.base.len() != i.count as usize
+                {
+                    return Err("Invalid feature placement".into());
                 }
-                Some(Source {
-                    step: p.step.clone(),
+                instances = None;
+                let mut matrices = batch.base.clone();
+                if camera.explode != 0. {
+                    for (matrix, &id) in matrices.iter_mut().zip(&i.components) {
+                        if !explosion.contains(id) {
+                            return Err("Invalid feature component".into());
+                        }
+                        let shift = [0, 1, 2].map(|axis| {
+                            let mut direction = [0.; 3];
+                            direction[axis] = 1.;
+                            explosion.displacement(
+                                id,
+                                direction,
+                                camera.explode,
+                                camera.legacy_explode,
+                            )
+                        });
+                        *matrix = place(*matrix, shift);
+                    }
+                }
+                placed = Some(matrices);
+            }
+            sources.push(Source {
+                part,
+                key: MeshKey {
+                    step: Step(p.step.clone()),
                     positions: p.positions.clone(),
                     indices: p.indices.clone(),
                     obj: p.source_positions.clone(),
-                    instances: p.instances.as_ref().map(|i| i.transforms.clone()),
-                    visible: batches
-                        .map(|batches| batches.iter().map(|b| b.start..b.end).collect()),
-                    lines: p.lines,
-                    points: p.points,
-                })
-            })
-            .collect();
+                    obj_corners: p.obj_corners,
+                    count: p.count,
+                    material: p.material.clone(),
+                    instances,
+                },
+                placed,
+                visible: batches.map(|batches| batches.iter().map(|b| b.start..b.end).collect()),
+                lines: p.lines,
+            });
+        }
+        let cache = cached.map(|(cache, _, _)| cache.0.clone());
         let curves = scene.curves.clone();
         let device = device.clone();
         let queue = queue.clone();
@@ -753,7 +998,17 @@ impl Job {
         std::thread::Builder::new()
             .name("VTX feature recognition".into())
             .spawn(move || {
-                let _ = send.send(build(sources, curves, &device, &queue, &stop));
+                let mut store = cache
+                    .as_ref()
+                    .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                let _ = send.send(build(
+                    sources,
+                    curves,
+                    &device,
+                    &queue,
+                    &stop,
+                    store.as_deref_mut(),
+                ));
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { receive, cancel })
@@ -772,13 +1027,17 @@ fn build(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     cancel: &AtomicBool,
-) -> std::result::Result<Index, String> {
+    mut store: Option<&mut Store>,
+) -> Result<Index, String> {
     let started = std::time::Instant::now();
     let mut features = Vec::new();
     let mut provenance = Provenance::default();
     let mut curve_ranges: Vec<_> = curves.iter().map(|c| c.segments.clone()).collect();
     curve_ranges.sort_by_key(|r| r.start);
     for curve in curves {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         if curve.sweep.abs() < 1e-8 {
             continue;
         }
@@ -819,17 +1078,19 @@ fn build(
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        if source.points {
-            continue;
-        }
-        let mut step = source.step.as_deref().map(Matcher::new);
-        let (mut local, instances) = if source.lines {
-            let bytes = read_buffer(&source.positions, device, queue)?;
+        let key = &source.key;
+        // DXF recognition also depends on the drawing's analytic segment
+        // ranges. Drawings don't explode; keep this path uncached.
+        if source.lines {
+            let bytes = read_buffer(&key.positions, device, queue)?;
             let mut points = Vec::new();
             let mut edges = Vec::new();
             let mut weld = HashMap::new();
             let mut range = 0;
             for (i, line) in bytes.chunks_exact(28).enumerate() {
+                if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
                 while range < curve_ranges.len() && curve_ranges[range].end <= i {
                     range += 1;
                 }
@@ -849,64 +1110,83 @@ fn build(
                 });
                 edges.push((a, b));
             }
-            let features = edge_paths(&points, &edges, 1e-6, None)
-                .into_iter()
-                .filter(|f| !matches!(f, Feature::Circle(_)))
-                .collect();
-            (features, Vec::new())
+            drop(weld);
+            features.extend(
+                edge_paths(&points, &edges, 1e-6, None, cancel)?
+                    .into_iter()
+                    .filter(|f| !matches!(f, Feature::Circle(_))),
+            );
+            continue;
+        }
+        let hit = store
+            .as_ref()
+            .and_then(|s| s.parts.get(&source.part))
+            .filter(|(k, _)| k == key);
+        let local = if let Some((_, cached)) = hit {
+            cached.clone()
         } else {
             let mesh = read_mesh(
-                &source.positions,
-                source.obj.as_ref(),
-                source.indices.as_ref(),
-                source.instances.as_ref(),
+                &key.positions,
+                key.obj.as_ref(),
+                key.indices.as_ref(),
+                key.instances.as_ref(),
                 device,
                 queue,
             )?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let mut step = key.step.0.as_deref().map(Matcher::new);
             let points: Vec<_> = mesh.positions.into_iter().map(f64p).collect();
             let triangles: Vec<_> = mesh
                 .indices
                 .chunks_exact(3)
                 .map(|t| [t[0], t[1], t[2]])
                 .collect();
-            let local = match step.as_mut() {
+            drop(mesh.indices);
+            let mut detected = match step.as_mut() {
                 Some(s) => analyze_with_source(&points, &triangles, cancel, Some(s))?,
                 None => analyze_mesh(&points, &triangles, cancel)?,
             };
-            (local, mesh.instances)
+            drop((points, triangles));
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            detected.extend(cylinders(&detected, step.as_mut()));
+            let matched = step
+                .map(|s| (0..detected.len()).map(|id| s.matched(id)).collect())
+                .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let local = Arc::new(Local {
+                features: detected,
+                matched,
+                instances: mesh.instances,
+            });
+            if let Some(store) = store.as_deref_mut() {
+                store.remember(&source, &local);
+            }
+            local
         };
-        local.extend(cylinders(&local, step.as_mut()));
-        if source.instances.is_some() {
-            let ranges = source.visible.iter().flatten().cloned().chain(
-                source
-                    .visible
-                    .is_none()
-                    .then_some(0..instances.len() as u32),
-            );
-            for instance in ranges.flatten() {
-                let Some(&matrix) = instances.get(instance as usize) else {
-                    continue;
-                };
-                for (id, f) in local.iter().enumerate() {
-                    if let Some(f) = transform_feature(f, matrix) {
-                        if let Some(source) = step.as_ref() {
-                            provenance.record(features.len(), &f, source.matched(id));
-                        }
-                        features.push(f);
-                    }
-                }
-            }
+        if source.placed.is_some() || key.instances.is_some() {
+            let instances = source.placed.as_deref().unwrap_or(&local.instances);
+            local.append(
+                instances,
+                source.visible.as_deref(),
+                &mut features,
+                &mut provenance,
+                cancel,
+            )?;
         } else {
-            if let Some(step) = step {
-                for (id, f) in local.iter().enumerate() {
-                    provenance.record(features.len() + id, f, step.matched(id));
-                }
+            let local = Arc::unwrap_or_clone(local);
+            for (id, &matched) in local.matched.iter().enumerate() {
+                provenance.record(features.len() + id, &local.features[id], matched);
             }
-            features.extend(local);
+            features.extend(local.features);
         }
     }
-    let mut index = Index::new(features, 0.);
-    index.step = provenance;
+    let mut index = Index::assemble(features, provenance, cancel)?;
     index.elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
     Ok(index)
 }
@@ -922,6 +1202,92 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn cache_key_distinguishes_step_placements_sharing_one_geometry() {
+        let a = Arc::new(triangulate::analytic::Placement {
+            geometry: Arc::default(),
+            matrix: glm::DMat4::identity(),
+        });
+        let mut b = (*a).clone();
+        b.matrix[(0, 3)] = 1.;
+        let key = Step(Some(a.clone()));
+        assert!(key == Step(Some(a)));
+        assert!(key != Step(Some(Arc::new(b))));
+        assert!(key != Step(None));
+    }
+
+    #[test]
+    fn cached_features_rebuild_visible_placements_and_step_ids_without_drift() {
+        let local = Local {
+            features: vec![
+                Feature::Circle(fit_circle(&ring(5., 0.), 1e-6).unwrap()),
+                Feature::Line {
+                    a: [0.; 3],
+                    b: [1., 0., 0.],
+                },
+            ],
+            matched: vec![false, true],
+            ..Local::default()
+        };
+        let base = super::super::explode::IDENTITY[0].0;
+        let mut stretched = base;
+        stretched[0][0] = 2.;
+        let cancel = AtomicBool::new(false);
+        let rebuild = |shift, visible: Option<&[std::ops::Range<u32>]>| {
+            let mut out = Vec::new();
+            let mut step = Provenance::default();
+            local.append(
+                &[base, place(stretched, shift)],
+                visible,
+                &mut out,
+                &mut step,
+                &cancel,
+            )?;
+            Index::assemble(out, step, &cancel)
+        };
+        let range = 1..2;
+        // The stretched circle is dropped, moving the verified line to ID 0.
+        let one = rebuild([10., 2., 1.], Some(std::slice::from_ref(&range))).unwrap();
+        assert_eq!(
+            one.features,
+            vec![Feature::Line {
+                a: [10., 2., 1.],
+                b: [12., 2., 1.]
+            }]
+        );
+        assert!(one.is_step(&one.features[0]));
+        let all = rebuild([0.; 3], None).unwrap();
+        assert_eq!(all.features.len(), 3);
+        assert_eq!(&all.features[..2], local.features.as_slice());
+        assert!(!all.is_step(&all.features[0]));
+        assert!(all.is_step(&all.features[1]) && all.is_step(&all.features[2]));
+        assert_eq!(all.paths(2)[0][1], [2., 0., 0.]);
+        assert!(rebuild([0.; 3], Some(&[])).unwrap().features.is_empty());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(rebuild([0.; 3], None).is_err());
+    }
+
+    #[test]
+    fn index_borrows_curve_points_and_defers_wall_tessellation() {
+        let rim = fit_circle(&ring(5., 0.), 1e-6).unwrap();
+        let points = ring(2., 3.);
+        let original = points.as_ptr();
+        let index = Index::new(
+            vec![
+                Feature::Curve { points },
+                Feature::Circle(rim.clone()),
+                Feature::Cylinder { rim, height: 3. },
+            ],
+            0.,
+        );
+        assert_eq!(index.walls, vec![2]);
+        assert!(matches!(&index.paths[2], Paths::Wall(cell) if cell.get().is_none()));
+        assert_eq!(index.paths(0)[0].as_ptr(), original);
+        for (id, f) in index.features.iter().enumerate() {
+            assert_eq!(index.paths(id), f.paths().as_slice());
+        }
+    }
+
     #[test]
     fn fitted_circles_reject_ellipses_lines_and_warped_loops() {
         let p = ring(12.7, 3.);

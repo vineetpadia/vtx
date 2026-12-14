@@ -18,7 +18,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Analyze:** inspect mesh health, sample wall thickness, check component clearance and compare surfaces against a second open revision. Export CSV results. See [analysis scope and accuracy](docs/INSTALL.md#analyze-geometry).
 - **STEP measurements:** recognized edges and planar faces use original analytic geometry when the match is unambiguous. Measure identifies the source or fallback used.
 - **Properties:** inspect bounding dimensions, draw a bounding box, and calculate mesh surface area, volume, centroid and density-based mass for the whole model or a selected component.
-- **Inspector:** Parts, Explode, Measure, Section, Properties, Analyze and Annotate share one left panel. Switch tools in the toolbar or close the panel for a full-width view.
+- **Inspector:** the resizable left panel groups **Parts → Explode** and **Analyze → Properties**. Opening, resizing or closing it keeps the camera fixed. Press **F11** for a distraction-free view, then **F11** or **Esc** to return.
 - **Section:** slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
 - **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. Use **Assemble** to return them to their original positions.
 - **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
@@ -30,7 +30,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Display modes:** original colors, monochrome, component colors and X-ray. Use a single section with caps or an uncapped slab or box.
 - **Familiar navigation:** SolidWorks-style mouse controls and zoom toward the pointer.
 - **3D models and 2D drawings:** SolidWorks, STEP, STL, OBJ, PLY, glTF/GLB, FBX, 3MF, IFC, and DXF. IGES through an optional extension.
-- **Local viewing:** no model uploads or separate CAD application required.
+- **Local viewing:** no model uploads or separate CAD application required. Large STEP files can reuse a [local geometry cache](docs/INSTALL.md#local-step-cache) on subsequent opens.
 - **Windows extras:** background auto-updates and an optional, separately installed [navigable Explorer preview](https://github.com/vineetpadia/vtx/releases/download/preview-v0.2.1/vtx-explorer-preview-windows-x64.zip).
 
 Mesh measurements are approximate; SolidWorks appearances and DXF entities have limits. [Format and tool details →](docs/INSTALL.md#open-a-model)

@@ -8,6 +8,28 @@ use std::{
 
 pub type Triangle = [P; 3];
 
+// Both panels can outlive a tool change. Keep the latest request on the UI
+// side until the previous worker (possibly in a GPU wait) has really exited.
+// No thread, polling, or retained snapshot when neither tool has work.
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct Worker(());
+
+impl Worker {
+    pub(super) fn acquire() -> Option<Self> {
+        WORKING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(()))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        WORKING.store(false, Ordering::Release);
+    }
+}
+
 /// A component or an anonymous mesh placement, not necessarily a closed solid.
 #[derive(Clone, Debug)]
 pub struct Body {
@@ -15,7 +37,7 @@ pub struct Body {
     pub triangles: Vec<Triangle>,
 }
 
-// Bound staging and decoding (including repeated OBJ buffers) as well as
+// Bound staging and decoding (count shared OBJ vertices once per run) as well as
 // expanded topology. Never sample triangles for a closed-solid test.
 pub(super) const MAX_TRIANGLES: usize = 1_000_000;
 pub(super) const MAX_PLACEMENTS: usize = 65_536;
@@ -51,7 +73,7 @@ impl Snapshot {
     }
 
     pub fn capture_scope(scene: &Scene, selection: [Option<usize>; 2]) -> Result<Self, String> {
-        let mut sources = Vec::new();
+        let mut sources: Vec<Source> = Vec::new();
         let (mut remaining, mut bytes, mut placements) = (MAX_TRIANGLES, MAX_BYTES, MAX_PLACEMENTS);
         if scene.raster_size.is_some() || scene.triangles == 0 {
             return Err("No triangle mesh to measure.".into());
@@ -103,7 +125,9 @@ impl Snapshot {
             let instances = batch.map(|b| &b.transforms);
             for buffer in [
                 Some(&part.positions),
-                part.source_positions.as_ref(),
+                part.source_positions.as_ref().filter(|obj| {
+                    sources.last().and_then(|s| s.obj.as_ref()) != Some(*obj) || instances.is_some()
+                }),
                 part.indices.as_ref(),
                 instances,
             ]
@@ -148,18 +172,37 @@ impl Snapshot {
         // components may touch or coincide without sharing topology.
         let mut bodies = BTreeMap::<(Option<usize>, usize), Vec<Triangle>>::new();
         let mut serial = 0;
+        let mut previous = None;
         for src in self.sources {
             if stop.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            let mesh = readback::read_mesh(
-                &src.positions,
-                src.obj.as_ref(),
-                src.indices.as_ref(),
-                src.instances.as_ref(),
-                device,
-                queue,
-            )?;
+            // Consecutive OBJ material groups use the same vertex table.
+            // Only their packed (vertex, UV) corner stream changes.
+            let mesh = match previous.take() {
+                Some((obj, positions))
+                    if src.obj.as_ref() == Some(&obj) && src.instances.is_none() =>
+                {
+                    let corners = readback::read_buffer(&src.positions, device, queue)?;
+                    let indices = corners
+                        .chunks_exact(8)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    readback::Mesh {
+                        positions,
+                        indices,
+                        instances: Vec::new(),
+                    }
+                }
+                _ => readback::read_mesh(
+                    &src.positions,
+                    src.obj.as_ref(),
+                    src.indices.as_ref(),
+                    src.instances.as_ref(),
+                    device,
+                    queue,
+                )?,
+            };
             let repeated = src.draws.len() > 1;
             for draw in src.draws {
                 // Some formats instance without exposing selectable components.
@@ -178,6 +221,9 @@ impl Snapshot {
                     faces,
                     stop,
                 )?;
+            }
+            if let Some(obj) = src.obj {
+                previous = Some((obj, mesh.positions));
             }
         }
         if stop.load(Ordering::Relaxed) {
@@ -232,6 +278,9 @@ fn append(
         }
         Ok(world)
     };
+    if stop.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     faces.reserve(count / 3);
     for (i, t) in indices.chunks_exact(3).enumerate() {
         if i % 4096 == 0 && stop.load(Ordering::Relaxed) {

@@ -441,6 +441,9 @@ fn load_chunks<const TRACK: bool>(path: &Path) -> std::result::Result<(Vec<Chunk
     Ok((read_blocks::<TRACK>(path, length)?, "buffered"))
 }
 
+// Compare needs the geometry-only entry even with desktop enabled; VTX uses
+// appearance::load instead. Keep Chunk and its decoding helpers private.
+#[cfg_attr(feature = "desktop", allow(dead_code))]
 pub fn load(path: &Path) -> std::result::Result<Obj, Box<dyn std::error::Error>> {
     let start = Instant::now();
     let (chunks, read_mode) = load_chunks::<false>(path)?;

@@ -4,10 +4,19 @@
 use super::{
     analysis::Study,
     geometry::Triangle,
-    health,
+    spatial::Bvh,
     vec3::{add, cross, dot, length, mul, sub, P},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+
+#[derive(Default)]
+pub(super) struct Cache {
+    nodes: OnceLock<Vec<Node>>,
+    signs: OnceLock<Vec<OnceLock<f64>>>,
+}
 
 const MAX_SAMPLES: usize = 4096;
 // A BVH can still visit every triangle in a pathological mesh. Reduce the
@@ -130,20 +139,29 @@ pub fn deviation(study: &Study, other: &Study, stop: &AtomicBool) -> Result<Repo
 
 /// Snap a pick to the nearest surface. Do not search for a different eligible
 /// body if the picked one is open. This includes a topology check; run off UI.
+#[cfg(test)]
 pub fn local_thickness(study: &Study, point: P) -> Result<Sample, String> {
+    local_thickness_until(study, point, &AtomicBool::new(false))
+}
+
+pub(super) fn local_thickness_until(
+    study: &Study,
+    point: P,
+    stop: &AtomicBool,
+) -> Result<Sample, String> {
+    check(stop)?;
     validate(study)?;
     if !point.iter().all(|x| x.is_finite()) {
         return Err("Invalid thickness pick.".into());
     }
-    let stop = AtomicBool::new(false);
-    let hit = Assembly::new(study, &stop)?.nearest(point, true, &stop)?;
-    let body = &study.bodies[hit.body];
-    if !health::inspect(std::slice::from_ref(body), &stop)?.closed[0] {
+    let hit = Assembly::new(study, stop)?.nearest(point, true, stop)?;
+    if !study.health.closed(&study.bodies, hit.body, stop)? {
         return Err(NOT_CLOSED.into());
     }
-    let sign = winding(&body.triangles, &stop)?;
-    chord(study, hit.body, hit.triangle, hit.point, sign, true)
-        .ok_or_else(|| "Ambiguous edge or no reliable opposite wall. Pick inside a face.".into())
+    let sign = winding(study, hit.body, stop)?;
+    let sample = chord(study, hit.body, hit.triangle, hit.point, sign, true, stop);
+    check(stop)?;
+    sample.ok_or_else(|| "Ambiguous edge or no reliable opposite wall. Pick inside a face.".into())
 }
 
 fn area_vector([a, b, c]: Triangle) -> P {
@@ -158,7 +176,16 @@ fn normal(t: Triangle) -> Option<P> {
 
 // A single verified shell may be inside-out. Use signed volume relative to a
 // nearby vertex, not the first of two normal rays (which can measure air in a slot).
-fn winding(faces: &[Triangle], stop: &AtomicBool) -> Result<f64, String> {
+fn winding(study: &Study, body: usize, stop: &AtomicBool) -> Result<f64, String> {
+    check(stop)?;
+    let signs = study
+        .sampling
+        .signs
+        .get_or_init(|| (0..study.bodies.len()).map(|_| OnceLock::new()).collect());
+    if let Some(&sign) = signs[body].get() {
+        return Ok(sign);
+    }
+    let faces = &study.bodies[body].triangles;
     let origin = faces[0][0];
     let (mut sum, mut magnitude) = (0., 0.);
     for (i, &face) in faces.iter().enumerate() {
@@ -172,13 +199,22 @@ fn winding(faces: &[Triangle], stop: &AtomicBool) -> Result<f64, String> {
     if !sum.is_finite() || sum.abs() <= 1e-10 * magnitude {
         return Err("Uncertain shell orientation for thickness.".into());
     }
-    Ok(sum.signum())
+    check(stop)?;
+    Ok(*signs[body].get_or_init(|| sum.signum()))
 }
 
 // Reject sharp edges at either end. For a single pick allow a flat tessellation
 // seam (a common pick at the center of a quad). Never scan the body per ray in
 // a batch: just discard edge hits there, even if they might have been flat.
-fn unambiguous(faces: &[Triangle], t: Triangle, n: P, p: P, eps: f64, local: bool) -> bool {
+fn unambiguous(
+    faces: &[Triangle],
+    t: Triangle,
+    n: P,
+    p: P,
+    eps: f64,
+    local: bool,
+    stop: &AtomicBool,
+) -> bool {
     for i in 0..3 {
         let (a, b) = (t[i], t[(i + 1) % 3]);
         let edge = sub(b, a);
@@ -191,7 +227,10 @@ fn unambiguous(faces: &[Triangle], t: Triangle, n: P, p: P, eps: f64, local: boo
         }
         let at_a = length(sub(p, a)) <= eps;
         let at_b = length(sub(p, b)) <= eps;
-        for &f in faces {
+        for (j, &f) in faces.iter().enumerate() {
+            if j % 4096 == 0 && stop.load(Ordering::Relaxed) {
+                return false;
+            }
             if (at_b || f.contains(&a))
                 && (at_a || f.contains(&b))
                 && normal(f).is_none_or(|m| dot(n, m) < 1. - 1e-10)
@@ -210,6 +249,7 @@ fn chord(
     point: P,
     sign: f64,
     local: bool,
+    stop: &AtomicBool,
 ) -> Option<Sample> {
     let faces = &study.bodies[body].triangles;
     let tree = &study.trees[body];
@@ -221,19 +261,19 @@ fn chord(
         .fold(0., f64::max);
     let eps = 1e-10 * length(sub(hi, lo)) + 32. * f64::EPSILON * scale;
     let n = normal(faces[triangle])?;
-    if !unambiguous(faces, faces[triangle], n, point, eps, local) {
+    if !unambiguous(faces, faces[triangle], n, point, eps, local, stop) {
         return None;
     }
     let inward = mul(n, -sign);
     // Stop at the first surface, even if it invalidates this chord. Advancing
     // through an ambiguous hit could measure across a void or a very thin wall.
-    let (other_triangle, value) = tree.ray(faces, point, inward, 0., Some(triangle))?;
+    let (other_triangle, value) = tree.ray_until(faces, point, inward, 0., Some(triangle), stop)?;
     let m = normal(faces[other_triangle])?;
     if value <= eps || !value.is_finite() || dot(n, m) > -0.25 {
         return None;
     }
     let other = add(point, mul(inward, value));
-    if !unambiguous(faces, faces[other_triangle], m, other, eps, local) {
+    if !unambiguous(faces, faces[other_triangle], m, other, eps, local, stop) {
         return None;
     }
     let component = study.bodies[body].component;
@@ -300,14 +340,14 @@ fn pass(
     check(stop)?;
     let mut index = target.map(|s| Assembly::new(s, stop)).transpose()?;
     let closed = if target.is_none() {
-        let valid = health::inspect(&study.bodies, stop)?.closed;
+        let valid = &study.health.report(&study.bodies, stop)?.closed;
         report.rejected_bodies = valid.iter().filter(|&&ok| !ok).count();
         if report.rejected_bodies == valid.len() {
             return Err(NOT_CLOSED.into());
         }
-        valid
+        Some(valid)
     } else {
-        vec![true; study.bodies.len()]
+        None
     };
     let largest = target
         .unwrap_or(study)
@@ -325,7 +365,7 @@ fn pass(
     let mut areas = vec![0.; study.bodies.len()];
     let mut weights = Vec::new();
     for (body, b) in study.bodies.iter().enumerate() {
-        if !closed[body] {
+        if closed.is_some_and(|ok| !ok[body]) {
             continue;
         }
         for (i, &t) in b.triangles.iter().enumerate() {
@@ -354,7 +394,7 @@ fn pass(
     let start = report.samples.len();
     let (mut offset, mut attempted, mut covered) = (0, 0, 0);
     for (body, b) in study.bodies.iter().enumerate() {
-        if !closed[body] {
+        if closed.is_some_and(|ok| !ok[body]) {
             continue;
         }
         let faces = &b.triangles;
@@ -365,7 +405,7 @@ fn pass(
         }
         let before = report.samples.len();
         let sign = if target.is_none() {
-            winding(faces, stop)?
+            winding(study, body, stop)?
         } else {
             0.
         };
@@ -387,7 +427,7 @@ fn pass(
                     other_component: lookup.study.bodies[hit.body].component,
                     other_triangle: hit.triangle,
                 });
-            } else if let Some(sample) = chord(study, body, triangle, point, sign, false) {
+            } else if let Some(sample) = chord(study, body, triangle, point, sign, false, stop) {
                 report.samples.push(sample);
             }
         }
@@ -418,7 +458,8 @@ fn pass(
 // center, retaining every body even when bounds overlap or centers coincide.
 struct Assembly<'a> {
     study: &'a Study,
-    nodes: Vec<Node>,
+    nodes: &'a [Node],
+    stack: Vec<(usize, f64)>,
     remaining: usize,
 }
 
@@ -441,19 +482,31 @@ struct Hit {
 
 impl<'a> Assembly<'a> {
     fn new(study: &'a Study, stop: &AtomicBool) -> Result<Self, String> {
-        let mut index = Self {
-            study,
-            nodes: Vec::with_capacity(2 * study.bodies.len()),
-            remaining: WORK,
+        check(stop)?;
+        let nodes = match study.sampling.nodes.get() {
+            Some(nodes) => nodes,
+            None => {
+                let mut nodes = Vec::with_capacity(2 * study.bodies.len());
+                let mut ids: Vec<_> = (0..study.bodies.len()).collect();
+                Self::split(&mut nodes, &study.trees, &mut ids, stop)?;
+                study.sampling.nodes.get_or_init(|| nodes)
+            }
         };
-        let mut ids: Vec<_> = (0..study.bodies.len()).collect();
-        index.split(&mut ids, stop)?;
-        Ok(index)
+        Ok(Self {
+            study,
+            nodes,
+            stack: Vec::with_capacity(20),
+            remaining: WORK,
+        })
     }
 
-    fn split(&mut self, ids: &mut [usize], stop: &AtomicBool) -> Result<usize, String> {
+    fn split(
+        nodes: &mut Vec<Node>,
+        trees: &[Bvh],
+        ids: &mut [usize],
+        stop: &AtomicBool,
+    ) -> Result<usize, String> {
         check(stop)?;
-        let trees = &self.study.trees;
         let node = if ids.len() == 1 {
             Node {
                 bounds: trees[ids[0]].bounds(),
@@ -482,8 +535,11 @@ impl<'a> Assembly<'a> {
                 center(i)[axis].total_cmp(&center(j)[axis]).then(i.cmp(&j))
             });
             let (a, b) = ids.split_at_mut(mid);
-            let children = [self.split(a, stop)?, self.split(b, stop)?];
-            let [[a, b], [c, d]] = children.map(|i| self.nodes[i].bounds);
+            let children = [
+                Self::split(nodes, trees, a, stop)?,
+                Self::split(nodes, trees, b, stop)?,
+            ];
+            let [[a, b], [c, d]] = children.map(|i| nodes[i].bounds);
             let bounds = [
                 [0, 1, 2].map(|k| a[k].min(c[k])),
                 [0, 1, 2].map(|k| b[k].max(d[k])),
@@ -493,17 +549,19 @@ impl<'a> Assembly<'a> {
                 kind: Kind::Pair(children),
             }
         };
-        self.nodes.push(node);
-        Ok(self.nodes.len() - 1)
+        nodes.push(node);
+        Ok(nodes.len() - 1)
     }
 
     fn nearest(&mut self, p: P, unique: bool, stop: &AtomicBool) -> Result<Hit, String> {
-        let nodes = &self.nodes;
+        let nodes = self.nodes;
         let gap = |id: usize| {
             let [lo, hi] = nodes[id].bounds;
             length([0, 1, 2].map(|k| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.)))
         };
-        let mut stack = vec![(nodes.len() - 1, 0.)];
+        let stack = &mut self.stack;
+        stack.clear();
+        stack.push((nodes.len() - 1, 0.));
         let mut best = None;
         let mut first = f64::INFINITY;
         let mut second = f64::INFINITY;
@@ -529,9 +587,10 @@ impl<'a> Assembly<'a> {
                         .remaining
                         .checked_sub(faces.len().max(1024))
                         .ok_or(LIMIT)?;
-                    let (triangle, point, distance) = self.study.trees[body]
-                        .nearest(faces, p)
-                        .ok_or("Could not resolve nearest mesh surface.")?;
+                    let hit = self.study.trees[body].nearest_until(faces, p, stop);
+                    check(stop)?;
+                    let (triangle, point, distance) =
+                        hit.ok_or("Could not resolve nearest mesh surface.")?;
                     if distance < first {
                         second = first;
                         first = distance;
@@ -626,6 +685,24 @@ mod tests {
             assert!(local_thickness(&s, [0., 1., 0.]).is_err());
             assert!(local_thickness(&s, [2., 1., 0.125]).is_err());
         }
+    }
+
+    #[test]
+    fn local_cancel_before_and_after_cache_fill_never_publishes_a_partial_hit() {
+        let study = build(vec![plate(), patch(1, 10., 4.)]);
+        let stop = AtomicBool::new(true);
+        let pick = || local_thickness_until(&study, [2., 1., 0.], &stop);
+        assert_eq!(pick().unwrap_err(), "Sampling cancelled.");
+        assert!(study.sampling.nodes.get().is_none());
+        stop.store(false, Ordering::Relaxed);
+        let sample = pick().unwrap();
+        let nodes = study.sampling.nodes.get().unwrap().as_ptr();
+        assert!(study.sampling.signs.get().unwrap()[0].get().is_some());
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(pick().unwrap_err(), "Sampling cancelled.");
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(sample, pick().unwrap());
+        assert_eq!(nodes, study.sampling.nodes.get().unwrap().as_ptr());
     }
 
     #[test]

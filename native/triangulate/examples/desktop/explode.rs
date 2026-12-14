@@ -15,7 +15,7 @@ pub struct PlacementBatch {
 
 pub struct Explosion {
     pub count: usize,
-    batches: Vec<PlacementBatch>,
+    pub(super) batches: Vec<PlacementBatch>,
     offsets: OnceLock<Vec<[f32; 3]>>,
     legacy_offsets: OnceLock<Vec<[f32; 3]>>,
     components: Vec<Option<[[f32; 3]; 2]>>,
