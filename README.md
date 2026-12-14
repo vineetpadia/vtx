@@ -31,7 +31,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Familiar navigation:** SolidWorks-style mouse controls and zoom toward the pointer.
 - **3D models and 2D drawings:** SolidWorks, STEP, STL, OBJ, PLY, glTF/GLB, FBX, 3MF, IFC, and DXF. IGES through an optional extension.
 - **Local viewing:** no model uploads or separate CAD application required. Large STEP files can reuse a [local geometry cache](docs/INSTALL.md#local-step-cache) on subsequent opens.
-- **Windows extras:** background auto-updates and an optional, separately installed [navigable Explorer preview](https://github.com/vineetpadia/vtx/releases/download/preview-v0.2.1/vtx-explorer-preview-windows-x64.zip).
+- **Windows extras:** background auto-updates and an optional, separately installed [navigable Explorer preview](https://github.com/vineetpadia/vtx/releases/download/preview-v0.3.0/vtx-explorer-preview-windows-x64.zip).
 
 Mesh measurements are approximate; SolidWorks appearances and DXF entities have limits. [Format and tool details →](docs/INSTALL.md#open-a-model)
 

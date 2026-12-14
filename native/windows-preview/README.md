@@ -2,7 +2,7 @@
 
 An x64, per-user `IPreviewHandler` for the Preview pane (Alt+P). Double-click file associations stay unchanged. No administrator access or Explorer restart is needed.
 
-[Download the preview package](https://github.com/vineetpadia/vtx/releases/download/preview-v0.2.1/vtx-explorer-preview-windows-x64.zip), extract the whole ZIP, then double-click **Install.cmd**. The default installation registers previews only and preserves the main VTX app's Open-with commands. The main app is installed separately. Advanced/source installations can pass `-RegisterOpenWith` to offer this installation's worker in **Open with → Choose another app** too. Double-click defaults remain unchanged. Optional IGES formats are not advertised.
+[Download the preview package](https://github.com/vineetpadia/vtx/releases/download/preview-v0.3.0/vtx-explorer-preview-windows-x64.zip), extract the whole ZIP, then double-click **Install.cmd**. The default installation registers previews only and preserves the main VTX app's Open-with commands. The main app is installed separately. Advanced/source installations can pass `-RegisterOpenWith` to offer this installation's worker in **Open with → Choose another app** too. Double-click defaults remain unchanged. Optional IGES formats are not advertised.
 
 DXF previews use a navigable 2D view: middle-drag (or left-drag) to pan, wheel to zoom and F to fit. Native support covers common line/curve entities and block inserts. Text, dimension rendering, hatch fills and some layer flags remain incomplete. No external CAD app is launched.
 

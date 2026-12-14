@@ -1,35 +1,20 @@
-VTX 0.2.2 brings body-colored section faces and clearance-based assembly
-explosion to Windows, macOS, and Linux.
+VTX 0.3.0 adds multi-document review, geometry analysis and faster repeat STEP opens on Windows, macOS and Linux.
 
-Windows: download VTX-Setup.exe for automatic updates. Checks start after the
-first view appears, downloads run in the background, and verified packages
-install when the last main-app window closes. Use ... > Check for updates to
-check manually or restart immediately. No GitHub account, GitHub CLI, login,
-or access token is required. Existing v0.2.0 users can run this installer once
-to switch to the public updater, or update using their existing authenticated
-installation. The app does not require Rust,
-Python or .NET. Windows builds remain unsigned.
+### Downloads
 
-- Pure white background, CAD shading/outlines, supported SolidWorks colors,
-  transparency, modeled labels and limited image decal projection.
-- SolidWorks-style middle-button rotation, Ctrl+middle pan, wheel zoom and Fit.
-- Hover/click recognized lines and whole curves; Ctrl-click a second edge for
-  gap, lengths and straight-line angle. Point distance, angle and snapping.
-- Diameter/radius on circular rims and recognized cylindrical walls.
-- Hatched X/Y/Z sections with body colors, flip controls, and a view straight
-  into the cut. Closed meshes retain bores and cavities.
-- Explode slider with a fixed reference body, estimated assembly directions,
-  and an Assemble button.
-- Anchored annotation notes with saved camera, section, and exploded views.
-- DXF linework, curves and nested blocks; Open-with registration and a new icon.
+- **Windows x64:** use `VTX-Setup.exe` for automatic updates. `VTXDesktop-win-Portable.zip` supports updates; `vtx-windows-x64.zip` is for manual updates. Windows builds are unsigned.
+- **macOS:** choose `vtx-macos-arm64.zip` for Apple silicon or `vtx-macos-x64.zip` for Intel. The app is not notarized.
+- **Linux x64:** extract `vtx-linux-x64.tar.gz`.
+- **Windows Explorer preview:** [separate optional download](https://github.com/vineetpadia/vtx/releases/tag/preview-v0.3.0). The desktop installer does not install or replace preview handlers.
 
-SolidWorks values use saved display meshes and are approximate. Exact native
-CAD/BREP topology, some appearances/decals and some edges remain unsupported.
-DXF circles/arcs preserve source-defined geometry. Unknown source units must
-be selected explicitly. Open meshes can produce incomplete section faces.
+### What's new
 
-The main-app installer preserves existing file defaults. It does not install,
-replace or register Explorer preview handlers. Existing previews remain
-independent. Portable archives and third-party notices are also provided.
+- Open up to six tabs, compare two revisions and restore named views. Undo and redo inspection changes per document.
+- Inspect components, hide or isolate them, export assembly quantities, and use the orientation cube and resizable left inspector. Press F11 for focus mode.
+- Measure faces, edges and holes. Confirmed STEP features use source geometry; unsupported measurements identify their mesh approximation. Pin dimensions and export annotated PDF or PNG reviews.
+- Check mesh health, sample wall thickness, inspect potential interference and measure bidirectional surface deviation. These checks are inspection aids, not manufacturing certification.
+- Customize dark mode, controls and display defaults through Settings or `settings.json`.
 
-[Installation and limitations](https://github.com/vineetpadia/vtx/blob/main/docs/INSTALL.md)
+Large STEP files use an optional local geometry cache by default. For confidential models, disable **Settings → Cache large STEP models** before opening them. Use `vtx --clear-step-cache` to remove existing entries. Models are not uploaded.
+
+[Installation, controls, privacy and analysis limitations](https://github.com/vineetpadia/vtx/blob/v0.3.0/docs/INSTALL.md)

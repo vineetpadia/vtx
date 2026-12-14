@@ -1,3 +1,5 @@
+VTX Explorer Preview 0.3.0 uses the updated desktop renderer, with offscreen component culling and local caching for large STEP files. [Cache settings and limitations](https://github.com/vineetpadia/vtx/blob/v0.3.0/docs/INSTALL.md#local-step-cache).
+
 Navigable Windows Explorer previews for 15 extensions: SLDPRT, SLDASM, STEP,
 STP, P21, STL, OBJ, PLY, GLB, GLTF, FBX, 3MF, IFC, IFCZIP, and DXF.
 
