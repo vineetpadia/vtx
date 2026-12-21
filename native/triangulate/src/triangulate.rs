@@ -446,6 +446,8 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
     }
 }
 
+mod full_sphere;
+
 fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                  stats: &mut Stats) -> Result<(), Error>
 {
@@ -465,6 +467,13 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     let surf = get_surface(s, face.face_geometry);
     mark(0);
     let mut surf = surf?;
+    if let Surface::Sphere { location, radius, .. } = &surf {
+        if face.bounds.len() == 1 && full_sphere::is_pole(s, face.bounds[0]) {
+            full_sphere::append(mesh, *location, *radius, face.same_sense);
+            mark(3);
+            return Ok(());
+        }
+    }
 
     // This is the starting point at which we insert new vertices
     let offset = mesh.verts.len();
@@ -744,8 +753,6 @@ fn face_bound(s: &StepFile, b: FaceBound) -> Result<Vec<DVec3>, Error> {
             Ok(d)
         },
         Entity::VertexLoop(v) => {
-            // This is an "edge loop" with a single vertex, which is
-            // used for cones and not really anything else.
             Ok(vec![vertex_point(s, v.loop_vertex)])
         }
         e => panic!("{:?} is not an EdgeLoop", e),
