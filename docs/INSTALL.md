@@ -42,6 +42,8 @@ DXF drawings open in a fitted front view. **Drag to pan**, scroll to zoom, and p
 
 The Windows app includes the new [folded-V icon](../assets/vtx.svg) in its executable, taskbar/window and Open-with registration. The editable SVG and multi-resolution ICO are in `assets/`; `python scripts/build_icon.py` regenerates the PNG/ICO assets with Pillow.
 
+A warning in the bottom corner counts anything that could not be imported; click it for details.
+
 Use **Settings → Model info** (or **I** with no part selected) for model details, including the names and original local paths of unresolved SolidWorks parts.
 
 ### Settings and dark mode
@@ -62,6 +64,7 @@ Use **Edit settings.json** for the built-in JSON editor and **Copy path** to loc
   "viewer.orthographic": false,
   "viewer.showViewCube": true,
   "viewer.background": "theme",
+  "viewer.zUp": false,
   "measurement.snap": true,
   "measurement.inches": false,
   "navigation.rotateSpeed": null,
@@ -74,7 +77,7 @@ Use **Edit settings.json** for the built-in JSON editor and **Copy path** to loc
 }
 ```
 
-Background accepts `"theme"`, `"light"`, or `"dark"`. Navigation `null` uses the detected defaults. Override orbit speed with a number from 0.1 to 5, or the wheel and zoom options with `true` or `false`. File-specific state like hidden parts, annotations and cut position belongs to the review file, not global preferences.
+Set `viewer.zUp` to `true` if new STEP, STL, 3MF, OBJ, PLY and IGES models should open with Z up. VTX 0.3.0 and earlier reject this key, so leave it out if you still use them. Background accepts `"theme"`, `"light"`, or `"dark"`. Navigation `null` uses the detected defaults. Override orbit speed with a number from 0.1 to 5, or the wheel and zoom options with `true` or `false`. File-specific state like hidden parts, annotations and cut position belongs to the review file, not global preferences.
 
 ### Local STEP cache
 
@@ -107,13 +110,16 @@ Analysis runs on a cancellable worker and reuses a spatial index for the active 
 - **Views → Saved views** captures a named orientation, projection, display style, section, explosion and hidden parts. **Save as** writes them to the review file. **Ctrl+Z** undoes inspection and review changes; **Ctrl+Y** or **Ctrl+Shift+Z** redoes them. History is per document, up to 64 edits.
 - **Annotate** supports numbered markers, colored callouts, editing and resolving notes. Use **Save as** for editable reviews. **PDF report** and **Image** export the current viewport with numbered references, a notes legend and pinned measurements. PDF pages are rasterized, not searchable text.
 
-- **Click a component** away from its edges to highlight it in a supported assembly. The **Parts** search matches names and keeps their parent groups visible. Right-click directly on a face for actions without snapping to a nearby edge.
+- The **Parts** search matches names and keeps their parent groups visible. Right-click directly on a face for actions without snapping to a nearby edge.
 - **F** fits the selected part, **I** isolates it, **H** hides it, and **T** toggles temporary transparency. **Shift+H** restores visibility and clears transparency overrides. **Esc** dismisses the menu or clears selection and tools.
 - **N** looks straight at a picked face. The direction comes from the display triangle at the pick, so on curved surfaces it is approximate. Use the orientation cube's faces, edges and corners for standard directions, or drag to orbit.
+- **Orientation:** if a model lies on its side, right-click a face and choose **Set as Top** or **Set as Front**. Right-click the cube, or open **Views → Orientation**, for **Y up**, **Z up**, **Use this view as Front** and **Reset orientation**. This turns the named views, not the geometry: coordinates and section axes stay the model's own. The choice is kept for the file's location in `orientations.json` (`%LOCALAPPDATA%\VTX` on Windows, `~/.local/state/VTX` elsewhere), identified by a hash rather than its name.
+- **Four views** (**4**) shows Top, 3D, Front and Right. The three flat views share one scale and stay aligned. Click a view's label to open it full size. Measure and note placement return to a single view.
+- **Explode** separates whole assemblies first, then subassemblies, then parts. Use the step buttons to jump between them, or drag the slider; the zoom stays fixed while you drag, so press **F** to fit. Assemblies without named levels, and with 160 or more parts, spread out from their center.
 - In **Settings**, use **Copy image** (**Ctrl+Shift+C**) or **Save PNG** (**Ctrl+Shift+S**). The result uses the current camera and viewport resolution without tool panels or annotation overlays.
 - **Settings → Recent files** lists up to eight successfully opened local files. Hover for a full path or select **Clear history**. The list is stored locally and does not copy the models.
 
-In the main app, hover over a recognized edge for an orange preselection highlight, then **left-click** to select it and open the compact Measure card. **Ctrl-click** adds a second edge; Ctrl-click an already selected edge to remove it. Plain-click selects a new edge, and plain-clicking empty space clears the selection. Selected edges use blue and green. One edge shows length (and Ø/R for circles); two edges show their finite minimum gap, individual/total lengths, and the acute angle for two straight lines. Two circles also show center distance. Curved-edge gaps are approximate and use bounded segment searches. Middle-button rotation and Ctrl+middle pan are unchanged; left-drag still pans DXF while Measure is closed.
+**Click anything** with no tool open to see what it is. A card shows the size of the hole, edge or flat face you clicked, then the part's name, overall size, quantity and assembly. Weight appears when the part is a closed solid with known units and up to 300,000 triangles; it assumes steel until you choose another material. **Ctrl-click** a second item for the distance between them, or the angle when they are not parallel. Two holes are measured between centers, with the edge-to-edge distance below. Exact STEP geometry is used where it can be matched; other values are marked **approximate**. Only the clicked part is analyzed, in the background. Plain-click empty space or press **Esc** to clear. Drawings keep the edge selection of the Measure tool, and left-drag still pans them.
 
 **Measure** (**M**) opens Smart measure on a fresh 3D selection. Click two visible faces, rotating the model between clicks as needed. Parallel triangle planes give perpendicular separation; otherwise the result is their acute angle. **Face to face** bypasses nearby edges, and **Point to face** projects the first click onto the infinite plane at the second click. Curved faces use the local display triangle, not an exact CAD surface; this is not minimum clearance between finite faces.
 
@@ -123,7 +129,7 @@ In the main app, hover over a recognized edge for an orange preselection highlig
 
 **Properties** reports overall or selected-component bounds. **Calculate** starts a background mesh analysis. Area is available for open meshes; volume, centroid and mass require a successful closed-mesh check. Set source units for unitless files, then choose a preset or custom density in g/cm³. Mass assumes a uniform material; the preset is not a detected material. Assemblies include hidden parts and count overlapping solids separately. Calculations are limited to 1 million expanded triangles and 128 MiB of buffer readback; self-intersections are not checked.
 
-**Parts → Bill of materials** copies or saves a CSV of the entire assembly. The quantity column groups matching leaf names, not verified part numbers. Unnamed components stay separate.
+**Parts → Bill of materials** copies or saves a CSV of the entire assembly. The quantity column groups matching leaf names, ignoring copy numbers such as "(2)"; it does not verify part numbers. STEP parts use the product names stored in the file. Unnamed components stay separate.
 
 **Measure** also has a selector for **Point distance** (two points and XYZ offsets), **Angle** (three points, with the middle point as vertex), and **Diameter / radius** (circular rim or recognized cylindrical wall). Endpoint, midpoint and circle-center snapping can be toggled for point modes. **Edges** limits selection to recognizable edges. Copy, Clear and per-edge removal are in the Measure inspector. Parts, Explode, Measure, Section and Annotate share the same left panel; use the toolbar to switch tools without resetting a cut. **Esc** clears selections and leaves the tools.
 
@@ -142,3 +148,7 @@ SolidWorks parts retain supported saved part, body, and face RGB colors and opac
 Modeled labels and logos retain supported imported-body appearances. For image decals, Explorer initially keeps the saved SolidWorks image at its original resolution; click the filename to switch to navigable geometry and back to saved appearances. Decals can be incomplete in 3D, and approximate decals do not replace the saved image cache. The no-thumbnail geometry fallback remains available. Its limited projection decoder uses embedded or sibling PNG/JPEG images; keep linked images beside the part.
 
 Keep the parts beside the assembly; existing original local references are also checked. Network references are not followed. Multiple display-state selection, nested or ambiguous component overrides, some feature appearances, material textures, masked/mirrored/fitted or curved decals, and SolidWorks lighting/edge styling remain incomplete. Changing colors in SolidWorks requires saving the source files before reopening them in VTX.
+
+## Command line
+
+VTX can also inspect models without a window. See the [command line guide](CLI.md).

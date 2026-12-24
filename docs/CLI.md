@@ -45,4 +45,10 @@ The first line of output is the `info` summary. A failed command prints `{"ok":f
 
 Single commands exit with status 1 on failure. Large STEP files are cached locally between runs, following the viewer's cache setting.
 
-On Windows, redirect or pipe the output: `vtx info part.step > info.json`.
+## Running it
+
+- **Linux:** `./VTX info part.step` from the extracted folder.
+- **macOS:** `/Applications/VTX.app/Contents/MacOS/VTX info part.step`.
+- **Windows:** VTX is a windowed program, so a terminal does not show its output directly. Pipe it: `VTX.exe info part.step | more`, or in PowerShell `& .\VTX.exe info part.step | Out-String`.
+
+The examples above write `vtx` for whichever of these applies.
