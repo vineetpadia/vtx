@@ -354,6 +354,20 @@ impl Camera {
         }
         self.frame_zoom(scene, bounds, aspect, 8.);
     }
+    /// Fit into the part of the window right of `left` pixels, beside a panel.
+    pub fn frame_beside(&mut self, scene: &Scene, size: [u32; 2], left: u32) {
+        let [width, height] = size;
+        let free = [width.saturating_sub(left), height];
+        // A sliver is not worth fitting to.
+        if left == 0 || free[0] < 200 {
+            self.frame(scene, aspect(size));
+            return;
+        }
+        self.frame(scene, aspect(free));
+        // Zoom is relative to the shape of the whole window.
+        self.zoom *= aspect(free).min(1.) / aspect(size).min(1.);
+        self.pan_by([left as f32 * 0.5, 0.], scene.diameter, size);
+    }
     /// Center a model-space region without changing orientation or projection.
     pub fn fit_bounds(&mut self, scene: &Scene, bounds: [[f32; 3]; 2], aspect: f32) {
         if !aspect.is_finite() || aspect <= 0. || !bounds.iter().flatten().all(|x| x.is_finite()) {
@@ -390,6 +404,47 @@ impl Camera {
 mod tests {
     use super::*;
 
+    fn sample_scene() -> Scene {
+        Scene {
+            explosion: None,
+            parts_review: Default::default(),
+            raster_size: None,
+            curves: Vec::new(),
+            meters_per_unit: None,
+            bounds: [[0.; 3], [100.; 3]],
+            parts: Vec::new(),
+            center: [50.; 3],
+            diameter: 173.205,
+            triangles: 0,
+            points: 0,
+            lines: 0,
+            plan_view: false,
+            issues: 0,
+            notice: None,
+            retain_saved_preview: false,
+            diagnostics: Vec::new(),
+            upload_ms: 0.,
+            gpu_wait_ms: 0.,
+        }
+    }
+
+    #[test]
+    fn a_fit_beside_a_panel_stays_clear_of_it() {
+        let scene = Scene { bounds: [[0.; 3], [100.; 3]], center: [50.; 3], diameter: 173.205, ..sample_scene() };
+        for orthographic in [false, true] {
+            for (size, left) in [([1100, 760], 298), ([1100, 1000], 540), ([700, 760], 298)] {
+                let mut camera = Camera { orthographic, ..Camera::default() };
+                camera.frame_beside(&scene, size, left);
+                let xs: Vec<f32> = (0..8).map(|c| {
+                    let p = [0, 1, 2].map(|a| scene.bounds[(c >> a) & 1][a]);
+                    camera.project(p, &scene, size).unwrap()[0]
+                }).collect();
+                let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+                assert!(lo > left as f32 && hi < size[0] as f32, "{size:?} {left} {lo} {hi}");
+            }
+        }
+    }
+
     #[test]
     fn display_settings_round_trip_and_reject_invalid_limits() {
         assert_eq!(Camera::default().style, DisplayStyle::Original);
@@ -420,27 +475,7 @@ mod tests {
 
     #[test]
     fn fit_bounds_centers_and_frames_rotated_selections() {
-        let scene = Scene {
-            explosion: None,
-            parts_review: Default::default(),
-            raster_size: None,
-            curves: Vec::new(),
-            meters_per_unit: None,
-            bounds: [[0.; 3], [100.; 3]],
-            parts: Vec::new(),
-            center: [50.; 3],
-            diameter: 173.205,
-            triangles: 0,
-            points: 0,
-            lines: 0,
-            plan_view: false,
-            issues: 0,
-            notice: None,
-            retain_saved_preview: false,
-            diagnostics: Vec::new(),
-            upload_ms: 0.,
-            gpu_wait_ms: 0.,
-        };
+        let scene = sample_scene();
         let bounds = [[10., 20., 30.], [20., 28., 36.]];
         for orthographic in [false, true] {
             for size in [[640, 480], [320, 640]] {

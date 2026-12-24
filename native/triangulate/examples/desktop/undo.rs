@@ -323,8 +323,7 @@ mod tests {
             vec![Some([[0.; 3], [0.4; 3]]), Some([[0.6; 3], [1.; 3]])],
             Vec::new(),
             s.center,
-            s.diameter,
-        );
+            s.diameter, &Default::default());
         j.observe(&t, &c, &s, false);
         t.pending = true;
         t.markup.placing = true;

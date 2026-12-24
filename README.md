@@ -21,8 +21,8 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Inspector:** the resizable left panel groups **Parts → Explode** and **Analyze → Properties**. Opening, resizing or closing it keeps the camera fixed. Press **F11** for a distraction-free view, then **F11** or **Esc** to return.
 - **Section:** slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
 - **Four views:** press **4** for Top, 3D, Front and Right together, at one shared scale. Section, explode and selection apply to all four.
-- **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. Use **Assemble** to return them to their original positions.
-- **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
+- **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. In models with subassemblies, whole assemblies separate first, then the parts inside them. Use **Assemble** to return them to their original positions.
+- **Parts:** click a component in the model to see its name, size, quantity and parent assembly, or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
 - **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
 - **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
 - **Capture:** copy a clean viewport image or save a PNG from **Settings**. **Recent files** is in the same panel.
@@ -53,7 +53,7 @@ Openly licensed examples: [model sources and credits](docs/media/SOURCES.md). Vi
 
 ## Controls
 
-Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click an edge to measure; **Ctrl-click** a second to compare. **Esc** clears tools.
+Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click a part to identify it. In a single-part model, or with **Measure** (**M**) open, click an edge to measure and **Ctrl-click** a second to compare. **Esc** clears tools.
 
 [Build from source](docs/DEVELOPMENT.md) · [Benchmarks](docs/BENCHMARKS.md) · [Release notes](docs/RELEASE_NOTES.md) · [Explorer preview setup](native/windows-preview/README.md)
 

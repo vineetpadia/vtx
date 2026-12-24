@@ -28,6 +28,36 @@ pub fn base_name(leaf: &str) -> String {
     }
 }
 
+/// A part's assembled size, and how many parts share its name and size.
+pub fn copies(scene: &Scene, id: usize) -> Option<([f64; 3], usize)> {
+    let mut sizes: BTreeMap<usize, [[f32; 3]; 2]> = BTreeMap::new();
+    for instances in scene.parts.iter().filter_map(|part| part.instances.as_ref()) {
+        for (&component, [low, high]) in instances.components.iter().zip(&instances.bounds) {
+            let bounds = sizes.entry(component).or_insert([*low, *high]);
+            for axis in 0..3 {
+                bounds[0][axis] = bounds[0][axis].min(low[axis]);
+                bounds[1][axis] = bounds[1][axis].max(high[axis]);
+            }
+        }
+    }
+    let size = |[lo, hi]: [[f32; 3]; 2]| [0, 1, 2].map(|i| f64::from(hi[i]) - f64::from(lo[i]));
+    // Rotated copies have the same extents in another order, up to rounding.
+    let sorted = |mut v: [f64; 3]| {
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let labels = &scene.parts_review.labels;
+    let name = |id| labels.get(&id).map(|path| base_name(leaf(path)));
+    let own = size(*sizes.get(&id)?);
+    let (shape, label) = (sorted(own), name(id));
+    let near = f64::from(scene.diameter) * 1e-4;
+    let count = sizes.iter().filter(|&(&other, &bounds)| {
+        other == id || label.is_some() && sorted(size(bounds)).iter().zip(&shape).all(|(a, b)| (a - b).abs() <= near)
+            && name(other) == label
+    }).count();
+    Some((own, count))
+}
+
 /// Union all material regions, then move the box with the requested camera
 /// (the GPU's applied explosion may still be one frame behind).
 pub fn component_bounds(scene: &Scene, id: usize, camera: &super::camera::Camera) -> Option<[[f32; 3]; 2]> {

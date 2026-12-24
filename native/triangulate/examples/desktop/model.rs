@@ -1567,6 +1567,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         builder.placements,
         builder.scene.center,
         builder.scene.diameter,
+        &builder.scene.parts_review.labels,
     );
     Ok(builder.scene)
 }

@@ -230,11 +230,21 @@ pub struct Tools {
     focus_mode: bool,
     last_tools: [bool; 4],
     pub updates_open: bool,
+    /// The model has parts to select.
+    pub assembly: bool,
+    summary: Option<(usize, Summary)>,
     /// Four views replace the canvas; single-view overlays are off.
     pub quad: bool,
     pub quad_action: Option<QuadAction>,
     /// The uncovered canvas in points, once the panels are laid out.
     pub canvas: egui::Rect,
+}
+/// What the status bar says about the selected part, in model units.
+struct Summary {
+    name: String,
+    parent: String,
+    size: [f64; 3],
+    copies: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuadAction {
@@ -299,6 +309,8 @@ impl Default for Tools {
             focus_mode: false,
             last_tools: [false; 4],
             updates_open: false,
+            assembly: false,
+            summary: None,
             quad: false,
             quad_action: None,
             canvas: egui::Rect::NOTHING,
@@ -341,7 +353,10 @@ impl Tools {
     }
 
     pub(super) fn inspect_surface(&self) -> bool {
-        self.page.is_some_and(|p| p != Page::Measure) && !self.markup.placing && !self.section_pick
+        // With no tool open, a click in an assembly asks "what is this part?".
+        // A single body has no parts to tell apart, so its edges stay clickable.
+        self.page.map_or(self.assembly && !self.measure, |p| p != Page::Measure)
+            && !self.markup.placing && !self.section_pick
     }
 
     fn toggle_page(&mut self, page: Page) {
@@ -789,7 +804,8 @@ impl Tools {
             }
             return false;
         }
-        if !scene.is_some_and(|s| s.explosion.is_some()) {
+        self.assembly = scene.is_some_and(|s| s.explosion.is_some());
+        if !self.assembly {
             self.parts_open = false;
         }
         self.sync_page();
@@ -817,6 +833,29 @@ impl Tools {
             self.pane_labels(ctx);
         }
         changed
+    }
+
+    /// Fit the model into the canvas an open panel leaves uncovered.
+    pub fn frame(&self, scene: &Scene, camera: &mut Camera, size: [u32; 2]) {
+        let covered = self.page.is_some() && !self.focused() && !self.quad && self.canvas.is_positive();
+        let left = if covered { (self.canvas.left() * self.pixels_per_point).max(0.) as u32 } else { 0 };
+        camera.frame_beside(scene, size, left);
+    }
+
+    /// Refreshed only when the selection changes: counting copies visits every part.
+    fn summarize(&mut self, scene: &Scene) -> Option<&Summary> {
+        use super::parts::{base_name, copies, leaf};
+        let id = scene.parts_review.state().selected()?;
+        if self.summary.as_ref().is_none_or(|(old, _)| *old != id) {
+            let labels = &scene.parts_review.labels;
+            let path = labels.get(&id).cloned().unwrap_or_else(|| format!("Part {}", id + 1));
+            let name = leaf(&path);
+            let parent = path.trim_end_matches('/').strip_suffix(name).unwrap_or_default();
+            let parent = parent.trim_end_matches('/').replace('/', " › ");
+            let (size, copies) = copies(scene, id)?;
+            self.summary = Some((id, Summary { name: base_name(name), parent, size, copies }));
+        }
+        self.summary.as_ref().map(|(_, summary)| summary)
     }
 
     fn pane_labels(&mut self, ctx: &egui::Context) {
@@ -971,7 +1010,7 @@ impl Tools {
                                 ui.close();
                             }
                             if reframe {
-                                camera.frame(scene, super::camera::aspect(size));
+                                self.frame(scene, camera, size);
                                 changed = true;
                             }
                         });
@@ -1160,15 +1199,35 @@ impl Tools {
                 let label = ui.label(format!("Explode · {} components", explosion.count));
                 let mut percent = camera.explode * 100.;
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.).max(1.);
-                let slider = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"))
+                let slider = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).max_decimals(0).suffix("%"))
                     .labelled_by(label.id);
                 self.dragging_explode = slider.dragged();
                 // A passive percent round-trip must not refit or clear a selection.
                 let mut amount = if slider.changed() { percent / 100. } else { camera.explode };
+                let steps = explosion.steps();
+                if steps.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        for (i, name) in steps.iter().enumerate() {
+                            let step = (i + 1) as f32 / steps.len() as f32;
+                            let active = (camera.explode - step).abs() < 1e-4;
+                            if ui.selectable_label(active, *name)
+                                .on_hover_text(format!("Separate the {} and fit the view", name.to_lowercase()))
+                                .clicked()
+                            {
+                                camera.explode = step;
+                                camera.legacy_explode = false;
+                                amount = step;
+                                self.frame(scene, camera, size);
+                                changed = true;
+                            }
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Assemble").clicked() { amount = 0.; }
                     if ui.button("Fit").clicked() {
-                        camera.frame(scene, super::camera::aspect(size));
+                        self.frame(scene, camera, size);
                         changed = true;
                     }
                 });
@@ -1528,6 +1587,26 @@ impl Tools {
                             }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let selected = if self.notice.is_none() { self.summarize(scene) } else { None };
+                            if let Some(part) = selected {
+                                let [x, y, z] = part.size.map(|v| v * scale);
+                                let mut text = format!("{x:.2} × {y:.2} × {z:.2} {suffix}");
+                                if part.copies > 1 {
+                                    text.push_str(&format!("  ·  {} of these", part.copies));
+                                }
+                                if !part.parent.is_empty() {
+                                    text.push_str(&format!("  ·  in {}", part.parent));
+                                }
+                                let name = egui::Button::new(RichText::new(&part.name).size(12.).strong().color(colors.accent)).frame(false);
+                                let open = ui.add(name).on_hover_text("Show volume, mass and other properties").clicked();
+                                ui.add(egui::Label::new(RichText::new(&text).size(12.).color(colors.muted)).truncate())
+                                    .on_hover_text(text);
+                                if open && self.page != Some(Page::Properties) {
+                                    self.toggle_page(Page::Properties);
+                                    ctx.request_repaint();
+                                }
+                                return;
+                            }
                             ui.add(egui::Label::new(RichText::new(dimensions).size(12.).color(colors.muted)).truncate());
                         });
                     });

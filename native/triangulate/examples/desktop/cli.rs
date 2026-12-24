@@ -52,7 +52,7 @@ VIEW OPTIONS (use the same ones for render and pick)
   --zoom P         frame these parts
   --section A=V    cut across x, y or z, at a coordinate or percentage: x=12.5, z=50%
   --flip           keep the other side of the section
-  --explode N      0 to 1
+  --explode N      0 to 1; assemblies separate first, then their parts
   --style S        original, mono, components, xray
   --ortho          no perspective (always on for named flat views)
 

@@ -1,4 +1,7 @@
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
 
 use crate::three_mf::Instance;
 
@@ -16,7 +19,10 @@ pub struct PlacementBatch {
 pub struct Explosion {
     pub count: usize,
     pub(super) batches: Vec<PlacementBatch>,
-    offsets: OnceLock<Vec<[f32; 3]>>,
+    /// Per stage, how far each component moves by the end of that stage.
+    stages: OnceLock<Vec<Vec<[f32; 3]>>>,
+    /// Assembly path of each component, below any level they all share.
+    paths: Vec<Vec<String>>,
     legacy_offsets: OnceLock<Vec<[f32; 3]>>,
     components: Vec<Option<[[f32; 3]; 2]>>,
     center: [f32; 3],
@@ -30,6 +36,7 @@ impl Explosion {
         batches: Vec<PlacementBatch>,
         center: [f32; 3],
         diameter: f32,
+        labels: &BTreeMap<usize, String>,
     ) -> Option<Self> {
         let count = components.iter().flatten().count();
         if count < 2 {
@@ -38,7 +45,8 @@ impl Explosion {
         Some(Self {
             count,
             batches,
-            offsets: OnceLock::new(),
+            stages: OnceLock::new(),
+            paths: paths(&components, labels),
             legacy_offsets: OnceLock::new(),
             components,
             center,
@@ -53,7 +61,7 @@ impl Explosion {
         }
         if legacy {
             let mut extent = [0.0f32; 3];
-            for offset in self.offsets(true) {
+            for offset in self.legacy() {
                 for axis in 0..3 {
                     extent[axis] = extent[axis].max(offset[axis].abs());
                 }
@@ -64,11 +72,12 @@ impl Explosion {
             }
             return bounds;
         }
-        for (part, offset) in self.components.iter().zip(self.offsets(false)) {
+        for (id, part) in self.components.iter().enumerate() {
             if let Some([low, high]) = part {
+                let offset = self.offset(id, amount, false);
                 for axis in 0..3 {
-                    bounds[0][axis] = bounds[0][axis].min(low[axis] + offset[axis] * amount);
-                    bounds[1][axis] = bounds[1][axis].max(high[axis] + offset[axis] * amount);
+                    bounds[0][axis] = bounds[0][axis].min(low[axis] + offset[axis]);
+                    bounds[1][axis] = bounds[1][axis].max(high[axis] + offset[axis]);
                 }
             }
         }
@@ -83,9 +92,8 @@ impl Explosion {
         self.components.iter().enumerate().filter_map(|(id, bounds)| bounds.map(|_| id))
     }
 
-    fn offsets(&self, legacy: bool) -> &[[f32; 3]] {
-        if legacy {
-            return self.legacy_offsets.get_or_init(|| {
+    fn legacy(&self) -> &[[f32; 3]] {
+        self.legacy_offsets.get_or_init(|| {
                 let mut coincident = std::collections::HashMap::<[i64; 3], usize>::new();
                 self.components
                     .iter()
@@ -113,18 +121,54 @@ impl Explosion {
                         offset
                     })
                     .collect()
-            });
-        }
-        self.offsets
-            .get_or_init(|| {
-                if self.count >= SPREAD_COUNT {
-                    // Stacking hundreds of parts along six lanes loses the shape
-                    // of the assembly. Spread them about its center instead.
-                    self.offsets(true).to_vec()
-                } else {
-                    plan(&self.components, self.center, self.diameter)
-                }
             })
+    }
+
+    /// Whether whole assemblies separate before the parts inside them.
+    fn staged(&self) -> bool {
+        self.steps().len() > 1
+    }
+
+    /// What has fully separated at each equal step of the slider.
+    pub fn steps(&self) -> &'static [&'static str] {
+        match stage_count(&self.paths) {
+            1 => &["Parts"],
+            2 => &["Assemblies", "Parts"],
+            _ => &["Assemblies", "Subassemblies", "Parts"],
+        }
+    }
+
+    fn stages(&self) -> &[Vec<[f32; 3]>] {
+        self.stages.get_or_init(|| {
+            if self.staged() {
+                staged(&self.components, &self.paths, self.center, self.diameter)
+            } else if self.count >= SPREAD_COUNT {
+                // Stacking hundreds of parts along six lanes loses the shape
+                // of the assembly. Spread them about its center instead.
+                vec![self.legacy().to_vec()]
+            } else {
+                vec![plan(&self.components, self.center, self.diameter)]
+            }
+        })
+    }
+
+    /// Where a component is, relative to its assembled position.
+    pub fn offset(&self, component: usize, amount: f32, legacy: bool) -> [f32; 3] {
+        if amount == 0. {
+            return [0.; 3];
+        }
+        if legacy {
+            return self.legacy()[component].map(|v| v * amount);
+        }
+        let stages = self.stages();
+        let mut total = [0.; 3];
+        for (i, stage) in stages.iter().enumerate() {
+            let progress = (amount * stages.len() as f32 - i as f32).clamp(0., 1.);
+            for axis in AXES {
+                total[axis] += stage[component][axis] * progress;
+            }
+        }
+        total
     }
 
     /// How far a component moves along `direction`.
@@ -132,8 +176,8 @@ impl Explosion {
         if amount == 0. {
             0.
         } else {
-            let offset = self.offsets(legacy)[component];
-            AXES.iter().map(|&i| offset[i] * direction[i]).sum::<f32>() * amount
+            let offset = self.offset(component, amount, legacy);
+            AXES.iter().map(|&i| offset[i] * direction[i]).sum::<f32>()
         }
     }
 
@@ -143,7 +187,7 @@ impl Explosion {
         if amount == 0. {
             return [0.; 3];
         }
-        self.offsets(legacy)[component].map(|v| v * amount)
+        self.offset(component, amount, legacy)
     }
 
     pub fn guides(&self, amount: f32, visible: impl Fn(usize) -> bool) -> Vec<([f32; 3], [f32; 3])> {
@@ -153,15 +197,15 @@ impl Explosion {
         }
         self.components
             .iter()
-            .zip(self.offsets(false))
             .enumerate()
-            .filter_map(|(id, (bounds, &offset))| {
+            .filter_map(|(id, bounds)| {
                 let [lo, hi] = bounds.as_ref()?;
+                let offset = self.offset(id, amount, false);
                 if offset == [0.; 3] || !visible(id) {
                     return None;
                 }
                 let start = AXES.map(|i| lo[i] * 0.5 + hi[i] * 0.5);
-                let end = AXES.map(|i| start[i] + offset[i] * amount);
+                let end = AXES.map(|i| start[i] + offset[i]);
                 Some((start, end))
             })
             .collect()
@@ -173,7 +217,7 @@ impl Explosion {
         if *applied == state {
             return;
         }
-        let offsets = self.offsets(legacy);
+        let offsets: Vec<_> = (0..self.components.len()).map(|id| self.offset(id, amount, legacy)).collect();
         for batch in &self.batches {
             let size = wgpu::BufferSize::new(batch.buffer.size()).unwrap();
             let fill = |matrices: &mut [Instance]| {
@@ -182,7 +226,7 @@ impl Explosion {
                 {
                     *matrix = *base;
                     for (row, offset) in matrix.iter_mut().zip(offsets[component]) {
-                        row[3] += offset * amount;
+                        row[3] += offset;
                     }
                 }
             };
@@ -197,6 +241,88 @@ impl Explosion {
         *applied = state;
     }
 }
+
+/// Split labels into levels, dropping leading levels every component shares.
+fn paths(components: &[Option<[[f32; 3]; 2]>], labels: &BTreeMap<usize, String>) -> Vec<Vec<String>> {
+    let mut paths: Vec<Vec<String>> = (0..components.len())
+        .map(|id| {
+            let label = labels.get(&id).map_or("", String::as_str);
+            label.split('/').filter(|s| !s.trim().is_empty()).map(str::to_owned).collect()
+        })
+        .collect();
+    let used: Vec<_> = (0..components.len()).filter(|&id| components[id].is_some()).collect();
+    while let Some(first) = used.first().map(|&id| paths[id].clone()) {
+        if used.iter().any(|&id| paths[id].len() < 2 || paths[id][0] != first[0]) {
+            break;
+        }
+        for &id in &used {
+            paths[id].remove(0);
+        }
+    }
+    paths
+}
+
+/// Two stages of assemblies, then single parts. Shallower models need fewer.
+const MAX_STAGES: usize = 3;
+
+fn stage_count(paths: &[Vec<String>]) -> usize {
+    paths.iter().map(Vec::len).max().unwrap_or(1).clamp(1, MAX_STAGES)
+}
+
+type Box3 = [[f32; 3]; 2];
+
+fn join(a: Box3, b: Box3) -> Box3 {
+    [AXES.map(|i| a[0][i].min(b[0][i])), AXES.map(|i| a[1][i].max(b[1][i]))]
+}
+
+fn middle([lo, hi]: Box3) -> [f32; 3] {
+    AXES.map(|i| lo[i] * 0.5 + hi[i] * 0.5)
+}
+
+fn staged(components: &[Option<Box3>], paths: &[Vec<String>], center: [f32; 3], diameter: f32) -> Vec<Vec<[f32; 3]>> {
+    let count = stage_count(paths);
+    // Everything with the same first `level` names moves as one; a component
+    // placed higher up is a group of its own.
+    let key = |id: usize, level: usize| -> (&[String], usize) {
+        if level < count && paths[id].len() > level { (&paths[id][..level], usize::MAX) } else { (&paths[id][..], id) }
+    };
+    let mut stages = vec![vec![[0.; 3]; components.len()]; count];
+    // Work outward from the parts, so each group is as large as its own
+    // contents will become when the groups around it are placed.
+    let mut current: Vec<Option<Box3>> = components.to_vec();
+    for level in (0..count).rev() {
+        let mut parents: BTreeMap<(&[String], usize), BTreeMap<(&[String], usize), Vec<usize>>> = BTreeMap::new();
+        for id in (0..components.len()).filter(|&id| components[id].is_some()) {
+            let parent = if level == 0 { (&[][..], usize::MAX) } else { key(id, level) };
+            parents.entry(parent).or_default().entry(key(id, level + 1)).or_default().push(id);
+        }
+        for groups in parents.into_values().filter(|groups| groups.len() > 1) {
+            let bounds: Vec<Box3> = groups.values()
+                .map(|ids| ids.iter().filter_map(|&id| current[id]).reduce(join).unwrap()).collect();
+            let whole = bounds.iter().copied().reduce(join).unwrap();
+            let span = AXES.map(|i| whole[1][i] - whole[0][i]);
+            let size = span.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let origin = if level == 0 { center } else { middle(whole) };
+            let moves = if groups.len() <= LANES && size > diameter * 1e-6 {
+                plan(&bounds.iter().copied().map(Some).collect::<Vec<_>>(), middle(whole), size)
+            } else {
+                bounds.iter().map(|&b| { let m = middle(b); AXES.map(|i| (m[i] - origin[i]) * 0.8) }).collect()
+            };
+            for (ids, offset) in groups.values().zip(moves) {
+                for &id in ids {
+                    stages[level][id] = offset;
+                    if let Some(b) = &mut current[id] {
+                        *b = b.map(|p| AXES.map(|i| p[i] + offset[i]));
+                    }
+                }
+            }
+        }
+    }
+    stages
+}
+
+/// Up to this many siblings are placed clear of each other; more spread out.
+const LANES: usize = 24;
 
 type Bounds = [[f64; 3]; 2];
 type Motion = [f64; 3];
@@ -480,10 +606,38 @@ mod tests {
             let p = [i % 6, i / 6 % 6, i / 36].map(|v| v as f32 * 2. - 5.);
             Some([p.map(|v| v - 0.5), p.map(|v| v + 0.5)])
         }).collect();
-        let explosion = Explosion::new(components, Vec::new(), [0.; 3], 19.).unwrap();
+        let explosion = Explosion::new(components, Vec::new(), [0.; 3], 19., &BTreeMap::new()).unwrap();
         let [lo, hi] = explosion.bounds([[-5.5; 3], [5.5; 3]], 1., false);
         let spans = AXES.map(|i| hi[i] - lo[i]);
         assert!(spans.iter().all(|&s| (s - spans[0]).abs() < 1e-3 && s > 20.), "{spans:?}");
+    }
+
+    #[test]
+    fn assemblies_move_whole_before_their_parts() {
+        let unit = |x: f32, y: f32| Some([[x, y, 0.], [x + 1., y + 1., 1.]]);
+        let components = vec![unit(0., 0.), unit(1., 0.), unit(0., 1.), unit(1., 1.), None];
+        let labels: BTreeMap<_, _> = ["Top/Left/Bolt", "Top/Right/Bolt", "Top/Left/Plate", "Top/Right/Plate"]
+            .iter().enumerate().map(|(i, s)| (i, s.to_string())).collect();
+        let e = Explosion::new(components.clone(), Vec::new(), [1., 1., 0.5], 3., &labels).unwrap();
+        // The shared "Top" level is not a step of its own.
+        assert_eq!(e.steps(), ["Assemblies", "Parts"]);
+        for amount in [0.2, 0.5] {
+            assert_eq!(e.offset(0, amount, false), e.offset(2, amount, false));
+            assert_eq!(e.offset(1, amount, false), e.offset(3, amount, false));
+            assert_ne!(e.offset(0, amount, false), e.offset(1, amount, false));
+        }
+        assert_ne!(e.offset(0, 1., false), e.offset(2, 1., false));
+        assert_eq!(e.offset(0, 0., false), [0.; 3]);
+        // No two parts overlap once everything is apart.
+        let moved: Vec<_> = (0..4).map(|id| {
+            let o = e.offset(id, 1., false);
+            components[id].unwrap().map(|p| AXES.map(|i| p[i] + o[i]))
+        }).collect();
+        for a in 0..4 {
+            for b in 0..a {
+                assert!(AXES.iter().any(|&i| moved[a][0][i] >= moved[b][1][i] || moved[b][0][i] >= moved[a][1][i]), "{a} {b}");
+            }
+        }
     }
 
     #[test]

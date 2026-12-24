@@ -676,9 +676,12 @@ impl Viewer {
 
     /// Frame the whole model in view.
     fn frame_scene(&mut self) {
-        let aspect = self.aspect();
+        let size = self.navigation_size();
         if let Some(scene) = &self.scene {
-            self.camera.frame(scene, aspect);
+            match &self.ui {
+                Some(ui) if !self.comparing() => ui.tools.frame(scene, &mut self.camera, size),
+                _ => self.camera.frame(scene, camera::aspect(size)),
+            }
             self.scene_dirty = true;
             self.window.request_redraw();
         }
