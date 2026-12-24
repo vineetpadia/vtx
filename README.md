@@ -14,6 +14,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 
 - **Tabs and comparison:** open up to six models in one window. With two or more tabs, **Compare** offers synchronized side-by-side views, overlay and rendered-image differences. This is a visual check, not a CAD geometry diff.
 - **Review history:** undo or redo camera, section, visibility, annotation and pin edits per document. **Views → Saved views** stores named inspection states.
+- **Click to inspect:** click a hole, edge or face to see its size, along with the part's dimensions, weight and quantity. **Ctrl-click** a second one for the distance or angle between them.
 - **Measure:** click two faces for plane separation or angle, or select points, edges, curves and holes. Pin on-model dimensions from History and save them with **Annotate → Save as**.
 - **Analyze:** inspect mesh health, sample wall thickness, check component clearance and compare surfaces against a second open revision. Export CSV results. See [analysis scope and accuracy](docs/INSTALL.md#analyze-geometry).
 - **STEP measurements:** recognized edges and planar faces use original analytic geometry when the match is unambiguous. Measure identifies the source or fallback used.
@@ -22,7 +23,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Section:** slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
 - **Four views:** press **4** for Top, 3D, Front and Right together, at one shared scale. Section, explode and selection apply to all four.
 - **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. In models with subassemblies, whole assemblies separate first, then the parts inside them. Use **Assemble** to return them to their original positions.
-- **Parts:** click a component in the model to see its name, size, quantity and parent assembly, or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
+- **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
 - **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
 - **Orientation:** if a model lies on its side, right-click a face and choose **Set as Top** or **Set as Front**, or right-click the view cube for Y up and Z up. VTX remembers the choice for each file.
 - **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
@@ -54,7 +55,7 @@ Openly licensed examples: [model sources and credits](docs/media/SOURCES.md). Vi
 
 ## Controls
 
-Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click a part to identify it. In a single-part model, or with **Measure** (**M**) open, click an edge to measure and **Ctrl-click** a second to compare. **Esc** clears tools.
+Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click a hole, edge or face to see its size, and **Ctrl-click** another to measure between them. **M** opens the point and angle tools. **Esc** clears tools.
 
 [Build from source](docs/DEVELOPMENT.md) · [Benchmarks](docs/BENCHMARKS.md) · [Release notes](docs/RELEASE_NOTES.md) · [Explorer preview setup](native/windows-preview/README.md)
 

@@ -899,7 +899,7 @@ impl Job {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Self, String> {
-        Self::launch(scene, device, queue, None)
+        Self::launch(scene, device, queue, None, None)
     }
     /// Snapshot the requested view, not the mutable GPU transforms.
     pub fn start_cached(
@@ -910,13 +910,26 @@ impl Job {
         camera: &Camera,
     ) -> Result<Self, String> {
         let placements = scene.explosion.as_ref().map_or(&[][..], |e| e.batches.as_slice());
-        Self::launch(scene, device, queue, Some((cache, camera, placements)))
+        Self::launch(scene, device, queue, Some((cache, camera, placements)), None)
+    }
+    /// Only one component, which stays quick however large the assembly is.
+    pub fn start_part(
+        scene: &Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &Cache,
+        camera: &Camera,
+        component: usize,
+    ) -> Result<Self, String> {
+        let placements = scene.explosion.as_ref().map_or(&[][..], |e| e.batches.as_slice());
+        Self::launch(scene, device, queue, Some((cache, camera, placements)), Some(component))
     }
     fn launch(
         scene: &Scene,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cached: Option<(&Cache, &Camera, &[PlacementBatch])>,
+        only: Option<usize>,
     ) -> Result<Self, String> {
         if scene.raster_size.is_some() {
             return Err("Saved images contain no selectable model geometry".into());
@@ -931,6 +944,13 @@ impl Job {
         for (part, p) in scene.parts.iter().enumerate() {
             let batches = review.batches(part);
             if p.points || batches.is_some_and(<[_]>::is_empty) {
+                continue;
+            }
+            let own: Option<Vec<_>> = only.map(|id| {
+                let components = p.instances.as_ref().map_or(&[][..], |i| i.components.as_slice());
+                (0..components.len()).filter(|&i| components[i] == id).map(|i| i as u32..i as u32 + 1).collect()
+            });
+            if own.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
             let mut instances = p.instances.as_ref().map(|i| i.transforms.clone());
@@ -984,12 +1004,12 @@ impl Job {
                     instances,
                 },
                 placed,
-                visible: batches.map(|batches| batches.iter().map(|b| b.start..b.end).collect()),
+                visible: own.or_else(|| batches.map(|batches| batches.iter().map(|b| b.start..b.end).collect())),
                 lines: p.lines,
             });
         }
         let cache = cached.map(|(cache, _, _)| cache.0.clone());
-        let curves = scene.curves.clone();
+        let curves = if only.is_none() { scene.curves.clone() } else { Vec::new() };
         let device = device.clone();
         let queue = queue.clone();
         let cancel = Arc::new(AtomicBool::new(false));

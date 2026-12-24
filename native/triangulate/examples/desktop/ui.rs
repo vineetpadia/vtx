@@ -235,13 +235,15 @@ pub struct Tools {
     /// The model has parts to select.
     pub assembly: bool,
     summary: Option<(usize, Summary)>,
+    /// What the last plain clicks found, shown on a card.
+    pub inspect: super::inspect::Inspect,
     /// Four views replace the canvas; single-view overlays are off.
     pub quad: bool,
     pub quad_action: Option<QuadAction>,
     /// The uncovered canvas in points, once the panels are laid out.
     pub canvas: egui::Rect,
 }
-/// What the status bar says about the selected part, in model units.
+/// What the card says about the selected part, in model units.
 struct Summary {
     name: String,
     parent: String,
@@ -314,6 +316,7 @@ impl Default for Tools {
             default_base: super::axes::y_up(),
             assembly: false,
             summary: None,
+            inspect: Default::default(),
             quad: false,
             quad_action: None,
             canvas: egui::Rect::NOTHING,
@@ -374,6 +377,7 @@ impl Tools {
         self.hovered = None;
         match page {
             Page::Measure => {
+                if open { self.inspect.clear(); }
                 if open && self.mode == Mode::Edge && self.selected.is_none() { self.mode = Mode::Smart; }
                 self.message.clear();
             }
@@ -839,6 +843,13 @@ impl Tools {
         }
         let changed = self.finish_view(ctx, scene, camera, size, old_explode, old_explode_layout, changed);
         self.canvas = ctx.available_rect();
+        if let Some(scene) = scene.filter(|_| !self.focused()) {
+            self.inspect.follow(scene.parts_review.state().selected());
+            if self.card_allowed() {
+                if !self.quad { self.paint_inspected(ctx, scene, camera, size); }
+                self.card(ctx, scene);
+            }
+        }
         if self.quad && !self.focused() {
             self.pane_labels(ctx);
         }
@@ -866,6 +877,150 @@ impl Tools {
             self.summary = Some((id, Summary { name: base_name(name), parent, size, copies }));
         }
         self.summary.as_ref().map(|(_, summary)| summary)
+    }
+
+    /// A click asks about the model unless a tool is waiting for one.
+    pub fn idle(&self) -> bool {
+        !self.measure && !self.markup.placing && !(self.section && self.section_pick)
+            && !(self.analyzing() && self.analysis.picking)
+    }
+
+    fn card_allowed(&self) -> bool {
+        self.idle() && !matches!(self.page, Some(Page::Measure | Page::Properties | Page::Analyze))
+    }
+
+    /// Outline what was clicked and draw the dimension between two picks.
+    fn paint_inspected(&self, ctx: &egui::Context, scene: &Scene, camera: &Camera, size: [u32; 2]) {
+        let colors = palette(ctx);
+        let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(self.canvas);
+        let ppp = ctx.pixels_per_point();
+        let place = |p: [f64; 3]| camera.project_f64(p, scene, size).map(|[x, y]| egui::pos2(x as f32 / ppp, y as f32 / ppp));
+        for item in self.inspect.items() {
+            for (_, ends) in edges::visible_segments(item.outline(), camera, scene, size) {
+                let ends = ends.map(|p| egui::pos2(p[0] as f32 / ppp, p[1] as f32 / ppp));
+                // The halo keeps the line readable over the tint of a selected part.
+                painter.line_segment(ends, egui::Stroke::new(5., colors.panel));
+                painter.line_segment(ends, egui::Stroke::new(2.5, colors.accent));
+            }
+        }
+        let Some(relation) = self.inspect.relation() else { return };
+        let [Some(a), Some(b)] = relation.ends.map(place) else { return };
+        painter.line_segment([a, b], egui::Stroke::new(4., colors.panel));
+        painter.line_segment([a, b], egui::Stroke::new(1.5, colors.ink));
+        for p in [a, b] {
+            painter.circle(p, 4., colors.panel, egui::Stroke::new(2., colors.ink));
+        }
+        let (scale, suffix) = self.scale(scene);
+        let text = painter.layout_no_wrap(relation.value.display(scale, suffix), egui::FontId::proportional(14.), colors.panel);
+        let normal = if a.distance(b) > 1. { (b - a).normalized().rot90() } else { egui::vec2(0., 1.) };
+        let up = if normal.y > 0. { -normal } else { normal };
+        let rect = egui::Rect::from_center_size(a.lerp(b, 0.5) + up * 22., text.size() + egui::vec2(16., 8.));
+        painter.rect_filled(rect, 5., colors.ink);
+        painter.galley(rect.min + egui::vec2(8., 4.), text, colors.panel);
+    }
+
+    fn card(&mut self, ctx: &egui::Context, scene: &Scene) {
+        let Some(item) = self.inspect.items().first().cloned() else { return };
+        let (scale, suffix) = self.scale(scene);
+        let colors = palette(ctx);
+        let relation = self.inspect.relation().cloned();
+        let caveat = "From the mesh, approximate";
+        let mut open_properties = false;
+        let shown = egui::Area::new(egui::Id::new("inspect-card"))
+            .fixed_pos(self.canvas.left_bottom() + egui::vec2(16., -16.))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .movable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(colors.panel)
+                    .stroke(egui::Stroke::new(1., colors.border))
+                    .corner_radius(10)
+                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(28) })
+                    .inner_margin(egui::Margin::symmetric(16, 13))
+                    .show(ui, |ui| {
+                        ui.set_width(244.);
+                        ui.spacing_mut().item_spacing = Vec2::new(8., 5.);
+                        let headline = |ui: &mut egui::Ui, label: &str, value: String| {
+                            ui.label(RichText::new(label).color(colors.muted));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&value).size(25.).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if Icon::Copy.button(ui, "Copy") { ui.ctx().copy_text(value.clone()); }
+                                });
+                            });
+                        };
+                        let row = |ui: &mut egui::Ui, label: &str, value: String| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).color(colors.muted));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(value));
+                            });
+                        };
+                        if let Some(relation) = &relation {
+                            headline(ui, relation.label, relation.value.display(scale, suffix));
+                            for (label, value) in &relation.rows {
+                                row(ui, label, value.display(scale, suffix));
+                            }
+                            if !relation.exact {
+                                ui.label(RichText::new(caveat).size(12.).color(colors.muted));
+                            }
+                            return;
+                        }
+                        if let Some((name, lead, rows)) = item.facts() {
+                            headline(ui, name, lead.text(scale, suffix));
+                            for (label, fact) in rows {
+                                row(ui, label, fact.text(scale, suffix));
+                            }
+                            if !item.exact() {
+                                ui.label(RichText::new(caveat).size(12.).color(colors.muted));
+                            }
+                            ui.separator();
+                        }
+                        self.properties.want(scene, item.part);
+                        let meters = scene.meters_per_unit.or(self.source_units);
+                        let volume = self.properties.volume(item.part);
+                        let (name, parent, size, copies) = match self.summarize(scene) {
+                            Some(s) if item.part.is_some() => (s.name.clone(), s.parent.clone(), s.size, s.copies),
+                            _ => {
+                                let size = [0, 1, 2].map(|i| f64::from(scene.bounds[1][i]) - f64::from(scene.bounds[0][i]));
+                                ("Whole part".to_owned(), String::new(), size, 1)
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            let title = egui::Button::new(RichText::new(name).strong().size(14.)).frame(false).truncate();
+                            open_properties = ui.add(title).on_hover_text("More properties").clicked();
+                        });
+                        let [x, y, z] = size.map(|v| v * scale);
+                        ui.label(format!("{x:.2} × {y:.2} × {z:.2} {suffix}"));
+                        if let (Some(volume), Some(meters)) = (volume, meters) {
+                            ui.horizontal(|ui| self.properties.mass_row(ui, volume, meters));
+                        }
+                        let mut place = if copies > 1 { format!("{copies} of these") } else { String::new() };
+                        if !parent.is_empty() {
+                            place.push_str(if place.is_empty() { "In " } else { ", this one in " });
+                            place.push_str(&parent);
+                        }
+                        if !place.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(place).size(12.).color(colors.muted)).wrap());
+                        }
+                        if item.located() && !self.quad {
+                            ui.label(RichText::new("Ctrl-click something else to measure to it").size(12.).color(colors.muted));
+                        }
+                    });
+            });
+        // It is placed by its bottom edge using the size of the last pass, so
+        // lay it out again at once when its contents changed.
+        let id = egui::Id::new("inspect-card-height");
+        let height = shown.response.rect.height();
+        if ctx.data(|d| d.get_temp::<f32>(id)).is_none_or(|old| (old - height).abs() > 0.5) {
+            ctx.data_mut(|d| d.insert_temp(id, height));
+            ctx.request_discard("The card changed height");
+            ctx.request_repaint();
+        }
+        if open_properties {
+            self.toggle_page(Page::Properties);
+            ctx.request_repaint();
+        }
     }
 
     fn pane_labels(&mut self, ctx: &egui::Context) {
@@ -1268,7 +1423,9 @@ impl Tools {
                       Scroll — zoom");
             ui.label("F — fit selection or model\nR — reset view  ·  4 — four views\nE — edges  ·  B — background");
             ui.strong("Inspect");
-            ui.label("Right click — part and face actions\n\
+            ui.label("Click — size and part details\n\
+                      Ctrl + click another — distance or angle\n\
+                      Right click — part and face actions\n\
                       H — hide  ·  Shift+H — show all\n\
                       I — isolate or show model info\n\
                       T — transparency\n\
@@ -1547,6 +1704,7 @@ impl Tools {
     ) -> bool {
         if old_explode != camera.explode || old_explode_layout != camera.legacy_explode {
             self.selection.invalidate();
+            self.inspect.forget_places();
             self.index = None;
             self.index_failed = false;
             self.clear();
@@ -1605,26 +1763,6 @@ impl Tools {
                             }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let selected = if self.notice.is_none() { self.summarize(scene) } else { None };
-                            if let Some(part) = selected {
-                                let [x, y, z] = part.size.map(|v| v * scale);
-                                let mut text = format!("{x:.2} × {y:.2} × {z:.2} {suffix}");
-                                if part.copies > 1 {
-                                    text.push_str(&format!("  ·  {} of these", part.copies));
-                                }
-                                if !part.parent.is_empty() {
-                                    text.push_str(&format!("  ·  in {}", part.parent));
-                                }
-                                let name = egui::Button::new(RichText::new(&part.name).size(12.).strong().color(colors.accent)).frame(false);
-                                let open = ui.add(name).on_hover_text("Show volume, mass and other properties").clicked();
-                                ui.add(egui::Label::new(RichText::new(&text).size(12.).color(colors.muted)).truncate())
-                                    .on_hover_text(text);
-                                if open && self.page != Some(Page::Properties) {
-                                    self.toggle_page(Page::Properties);
-                                    ctx.request_repaint();
-                                }
-                                return;
-                            }
                             ui.add(egui::Label::new(RichText::new(dimensions).size(12.).color(colors.muted)).truncate());
                         });
                     });

@@ -687,6 +687,52 @@ pub fn plane_details(scene: &Scene, hit: Hit) -> Option<(Plane, Option<(f64, f64
     Some((plane, trim_metrics(&p.geometry, face, |v| p.vector(v))))
 }
 
+fn shift(scene: &Scene, component: Option<usize>) -> P {
+    match (component, &scene.explosion) {
+        (Some(id), Some(e)) if e.contains(id) => e.applied_offset(id).map(f64::from),
+        _ => [0.; 3],
+    }
+}
+
+/// The boundary of the confirmed STEP face under a pick, holes included.
+pub fn plane_outline(scene: &Scene, hit: Hit) -> Vec<Vec<P>> {
+    let Some((_, p, face)) = picked_plane(scene, hit) else { return Vec::new() };
+    let shift = shift(scene, hit.component);
+    let place = |v: P| add(p.point(v), shift);
+    p.geometry.boundaries.get(face.edges.clone()).unwrap_or(&[]).iter().filter_map(|edge| {
+        Some(match edge {
+            Edge::Line(i) => p.geometry.lines.get(*i as usize)?.ends.map(place).to_vec(),
+            Edge::Arc(i) => {
+                let arc = p.geometry.arcs.get(*i as usize)?;
+                let u = sub(arc.ends[0], arc.center);
+                let v = cross(unit(arc.axis)?, u);
+                let steps = (arc.sweep.abs() / TAU * 64.).ceil().max(2.) as usize;
+                (0..=steps).map(|n| {
+                    let t = arc.sweep * n as f64 / steps as f64;
+                    place(add(arc.center, add(mul(u, t.cos()), mul(v, t.sin()))))
+                }).collect()
+            }
+        })
+    }).collect()
+}
+
+/// Whether the STEP cylinder with this rim is a shaft (true) or a hole (false).
+pub fn wall_faces_out(scene: &Scene, component: Option<usize>, rim: &super::features::Circle) -> Option<bool> {
+    let part = scene.parts.iter().find(|part| {
+        part.step.is_some() && part.instances.as_ref().and_then(|i| i.components.first().copied()) == component
+    })?;
+    let p = part.step.as_ref()?;
+    let center = sub(rim.center, shift(scene, component));
+    let axis = unit(rim.normal())?;
+    let near = rim.radius * 1e-3;
+    p.geometry.cylinders.iter().find(|c| {
+        let away = sub(center, p.point(c.face.origin));
+        (c.radius - rim.radius).abs() <= near
+            && unit(p.vector(c.face.axis)).is_some_and(|a| length(cross(a, axis)) < 1e-3)
+            && length(sub(away, mul(axis, dot(away, axis)))) <= near
+    }).map(|c| c.outward)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

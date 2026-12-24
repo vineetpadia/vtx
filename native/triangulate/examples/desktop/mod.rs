@@ -5,6 +5,7 @@ mod analysis_view;
 mod clearance;
 mod geometry;
 mod health;
+mod inspect;
 mod heatmap;
 mod sampling;
 mod spatial;
@@ -310,6 +311,24 @@ enum PickKind {
     Menu([u32; 2]),
     /// Select the part under a click in one of the four views.
     Select,
+    /// A plain click: what is here?
+    Inspect(ui::PickContext),
+    /// Whether the edge nearest that click is in sight.
+    InspectEdge(Box<InspectEdge>),
+}
+
+struct InspectEdge {
+    index: features::Index,
+    candidate: edges::Candidate,
+    camera: Camera,
+    hit: Option<picking::Hit>,
+}
+
+/// The clicked part's edges, being analyzed.
+struct Inspecting {
+    job: features::Job,
+    context: ui::PickContext,
+    hit: Option<picking::Hit>,
 }
 
 /// Pointer interaction with the canvas: the hover edge search, surface
@@ -330,6 +349,7 @@ struct Interaction {
     hover_recheck: bool,
     screen_edges: Option<edges::ScreenEdges>,
     feature_job: Option<features::Job>,
+    inspecting: Option<Inspecting>,
 }
 
 impl Interaction {
@@ -361,6 +381,7 @@ impl Interaction {
         self.hover_queue = None;
         self.screen_edges = None;
         self.feature_job = None;
+        self.inspecting = None;
     }
 
     fn reset(&mut self) {
@@ -854,6 +875,11 @@ impl Viewer {
                 serial: self.ui.as_ref().map_or(0, |ui| ui.tools.serial),
                 additive,
             };
+            if self.asks() {
+                self.interaction.inspecting = None;
+                self.interaction.pick = self.begin_pick(at).map(|pending| (pending, PickKind::Inspect(context)));
+                return Ok(());
+            }
             let radius = 10. * self.window.scale_factor();
             let (interaction, camera) = (&mut self.interaction, &self.camera);
             let candidate = match (&self.ui, &self.scene) {
@@ -1006,6 +1032,72 @@ impl Viewer {
         self.window.request_redraw();
     }
 
+    /// Whether a click means "what is this?" rather than input for a tool.
+    fn asks(&self) -> bool {
+        self.ui.as_ref().is_some_and(|ui| ui.tools.idle())
+            && self.scene.as_ref().is_some_and(|s| !s.plan_view && s.raster_size.is_none() && s.triangles > 0)
+    }
+
+    /// Answer with the part and face at once, then look for a nearer edge.
+    fn inspect_hit(&mut self, context: ui::PickContext, hit: Option<picking::Hit>) {
+        let (Some(ui), Some(scene)) = (&mut self.ui, &self.scene) else { return };
+        let tools = &mut ui.tools;
+        let assembly = scene.explosion.is_some();
+        let part = hit.and_then(|h| h.component);
+        if hit.is_none() && (assembly || context.additive) {
+            if !context.additive {
+                tools.inspect.clear();
+                self.scene_dirty |= tools.selection.pick(scene, None, None);
+            }
+            return;
+        }
+        // The first part stays selected while a second one is measured to it.
+        if !context.additive {
+            self.scene_dirty |= tools.selection.pick(scene, hit, None);
+        }
+        if hit.is_some() {
+            tools.inspect.put(inspect::Item::new(scene, part, hit), context.additive);
+        } else {
+            tools.inspect.clear();
+        }
+        let uploader = &self.renderer.uploader;
+        let job = match part.filter(|_| assembly) {
+            Some(id) => features::Job::start_part(scene, &uploader.device, &uploader.queue, &tools.feature_cache, &context.camera, id),
+            None => features::Job::start_cached(scene, &uploader.device, &uploader.queue, &tools.feature_cache, &context.camera),
+        };
+        if let Ok(job) = job {
+            self.interaction.inspecting = Some(Inspecting { job, context, hit });
+        }
+    }
+
+    fn poll_inspect(&mut self) {
+        let Some(result) = self.interaction.inspecting.as_ref().and_then(|i| i.job.poll()) else { return };
+        let Inspecting { context, hit, .. } = self.interaction.inspecting.take().unwrap();
+        let Some(scene) = &self.scene else { return };
+        self.window.request_redraw();
+        let Ok(index) = result else { return };
+        let radius = 10. * self.window.scale_factor();
+        let nearest = edges::ScreenEdges::new(&index, &context.camera, scene, context.size)
+            .nearest(&index, context.at, radius, false, scene, &context.camera);
+        // A moved camera can no longer tell whether the edge was in sight.
+        let still = edges::key(&context.camera, context.size) == edges::key(&self.camera, [self.config.width, self.config.height]);
+        let free = still && self.interaction.pick.is_none();
+        match nearest.filter(|_| free) {
+            Some(candidate) => {
+                let pending = self.begin_pick(candidate.at);
+                let edge = Box::new(InspectEdge { index, candidate, camera: context.camera, hit });
+                self.interaction.pick = pending.map(|pending| (pending, PickKind::InspectEdge(edge)));
+            }
+            None => {
+                let wall = index.wall_at(&context.camera, hit.map(|h| h.point));
+                let Some(ui) = &mut self.ui else { return };
+                let Some(scene) = &self.scene else { return };
+                ui.tools.inspect.refine_last(scene, &index, None, wall);
+                trace(format_args!("inspect wall"));
+            }
+        }
+    }
+
     fn pick_in_quad(&mut self) {
         let (at, menu) = match (self.interaction.menu_at.take(), self.interaction.click.take()) {
             (Some(at), _) => (at, true),
@@ -1069,7 +1161,7 @@ impl Viewer {
             ui.tools.indexing = false;
         }
         if !canvas_pick_enabled(&ui.tools)
-            && !matches!(interaction.pick, Some((_, PickKind::Menu(_) | PickKind::Select)))
+            && !matches!(interaction.pick, Some((_, PickKind::Menu(_) | PickKind::Select | PickKind::Inspect(_) | PickKind::InspectEdge(_))))
             && (interaction.feature_job.is_some() || interaction.pick.is_some() || ui.tools.pending)
         {
             interaction.feature_job = None;
@@ -1171,6 +1263,21 @@ impl Viewer {
                 }
                 PickKind::Select => {
                     self.scene_dirty |= ui.tools.selection.pick(scene, hit, None);
+                }
+                PickKind::Inspect(context) => {
+                    trace(format_args!("inspect part"));
+                    self.inspect_hit(context, hit);
+                }
+                PickKind::InspectEdge(edge) => {
+                    let InspectEdge { index, candidate, camera, hit } = *edge;
+                    let found = edges::visible(&candidate, point, &camera, scene).then(|| index.features[candidate.id].clone());
+                    let wall = index.wall_at(&camera, hit.map(|h| h.point));
+                    if ui.tools.inspect.items().is_empty() && found.is_some() {
+                        // Just outside a single body, but on its edge.
+                        ui.tools.inspect.put(inspect::Item::new(scene, None, None), false);
+                    }
+                    ui.tools.inspect.refine_last(scene, &index, found, wall);
+                    trace(format_args!("inspect edge"));
                 }
                 PickKind::Click(context, candidate) => {
                     if ui.tools.section && ui.tools.section_pick {
@@ -1782,6 +1889,7 @@ impl ApplicationHandler<Event> for App {
                 if !viewer.comparing() {
                     viewer.poll_features();
                     viewer.poll_pick();
+                    viewer.poll_inspect();
                 }
                 if viewer.capture.busy() {
                     let ui = viewer.ui.as_mut().unwrap();
@@ -1802,7 +1910,7 @@ impl ApplicationHandler<Event> for App {
                 // coarse poll would dominate hover latency.
                 deadline = if viewer.interaction.pick.is_some() {
                     Some(Instant::now() + Duration::from_millis(2))
-                } else if viewer.interaction.feature_job.is_some() || viewer.capture.busy() {
+                } else if viewer.interaction.feature_job.is_some() || viewer.interaction.inspecting.is_some() || viewer.capture.busy() {
                     Some(Instant::now() + Duration::from_millis(8))
                 } else {
                     [viewer.ui_repaint, viewer.interaction.hover_due].iter().flatten().min().copied()
@@ -1999,6 +2107,7 @@ impl ApplicationHandler<Event> for App {
                     if let Some(ui) = &mut viewer.ui {
                         if ui.tools.selection.dismiss() { viewer.window.request_redraw(); return; }
                         ui.tools.selection.invalidate();
+                        ui.tools.inspect.clear();
                         if let Some(scene) = &viewer.scene { scene.parts_review.select(scene, None); }
                         ui.tools.analysis.picking = false;
                         ui.tools.measure = false;
@@ -2195,7 +2304,8 @@ impl ApplicationHandler<Event> for App {
                             && viewer.scene.is_some()
                         {
                             viewer.interaction.click = Some((viewer.pixel(end), viewer.modifiers.control_key()));
-                            if let Some(ui) = &mut viewer.ui {
+                            let asks = viewer.asks();
+                            if let Some(ui) = viewer.ui.as_mut().filter(|_| !asks) {
                                 if !ui.tools.measure && !placing_point(&ui.tools) && !ui.tools.inspect_surface() {
                                     if ui.tools.mode != ui::Mode::Edge {
                                         ui.tools.clear();

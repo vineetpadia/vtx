@@ -9,6 +9,7 @@ use super::{
     theme::palette,
     vec3::{add, cross, length, mul, sub, P},
 };
+use egui::Ui;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -222,6 +223,45 @@ impl Properties {
             self.cache.clear();
             self.release_inactive();
         }
+    }
+
+    /// Ask for a part's volume unless it is known, pending, or slow to compute.
+    pub fn want(&mut self, scene: &Scene, key: Selection) {
+        const QUICK: usize = 300_000;
+        self.bind_model(scene);
+        let pending = self.requested.or_else(|| self.job.as_ref().map(|j| j.key));
+        if pending == Some(key) || self.cache.contains_key(&key) {
+            return;
+        }
+        let triangles: usize = scene.parts.iter().filter(|p| !p.lines && !p.points).map(|p| {
+            let copies = match (&p.instances, key) {
+                (Some(i), Some(id)) => i.components.iter().filter(|&&c| c == id).count(),
+                (Some(i), None) => i.count as usize,
+                (None, _) => usize::from(key.is_none()),
+            };
+            p.count as usize / 3 * copies
+        }).sum();
+        if (1..=QUICK).contains(&triangles) {
+            self.requested = Some(key);
+        }
+    }
+
+    /// Model-unit volume, once a wanted part turns out to be a closed solid.
+    pub fn volume(&self, key: Selection) -> Option<f64> {
+        self.cache.get(&key)?.as_ref().ok()?.solid.as_ref().ok().map(|s| s.volume)
+    }
+
+    /// Mass in grams for the chosen material, with a menu to change it.
+    pub fn mass_row(&mut self, ui: &mut Ui, volume: f64, meters: f64) {
+        let density = MATERIALS.get(self.material).map_or_else(|| self.custom.unwrap_or(1.), |m| m.1);
+        let mass = grams(volume, meters, density);
+        ui.strong(if mass >= 1000. { format!("{} kg", number(mass / 1000.)) } else { format!("{} g", number(mass)) });
+        let name = MATERIALS.get(self.material).map_or("Custom", |m| m.0);
+        egui::ComboBox::from_id_salt("card-material").selected_text(name).width(84.).show_ui(ui, |ui| {
+            for (i, &(name, density)) in MATERIALS.iter().enumerate() {
+                ui.selectable_value(&mut self.material, i, format!("{name}   {density:.2} g/cm³"));
+            }
+        });
     }
 
     /// Called after drawing the UI. Completion requests exactly one more frame
