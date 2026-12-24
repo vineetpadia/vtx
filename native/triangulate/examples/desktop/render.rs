@@ -72,6 +72,7 @@ pub struct Renderer {
     pub(super) camera_group: wgpu::BindGroup,
     pub(super) camera_layout: wgpu::BindGroupLayout,
     // viewport.w bits: 1 = selected, 2 = transparency override. Zero uses camera_group.
+    reveal_pipelines: std::cell::OnceCell<RevealPipelines>,
     review_cameras: [std::cell::OnceCell<(wgpu::Buffer, wgpu::BindGroup)>; 3],
     pub(super) identity: wgpu::Buffer,
     composite: wgpu::RenderPipeline,
@@ -147,6 +148,51 @@ impl SectionPipelines {
             mask_obj: pipeline("obj_vertex", "section_mask", &OBJ, front, back, false),
             cap: pipeline("section_quad", "section_cap", &[], test, test, true),
             clear: pipeline("section_quad", "section_clear", &[], clear, clear, false),
+        }
+    }
+}
+
+/// Shows a selected component through whatever covers it. `mark` records the
+/// pixels where it is already visible; `tint` then colors each covered pixel
+/// once, so its own back faces and overlapping layers never build up.
+struct RevealPipelines {
+    mark: wgpu::RenderPipeline,
+    tint: wgpu::RenderPipeline,
+}
+
+impl RevealPipelines {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule) -> Self {
+        use wgpu::{CompareFunction as Compare, StencilOperation as Op};
+        let constants = [("CLIPPING", 1.), ("PROJECTION", 2.)];
+        let options = || wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
+        let pipeline = |label, depth, stencil, write_mask| {
+            let face = wgpu::StencilFaceState { compare: stencil, fail_op: Op::Keep, depth_fail_op: Op::Keep, pass_op: Op::Replace };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: options(), buffers: &MESH },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: false,
+                    depth_compare: depth,
+                    stencil: wgpu::StencilState { front: face, back: face, read_mask: 255, write_mask: 255 },
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("reveal"),
+                    compilation_options: options(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        Self {
+            mark: pipeline("VTX selection mark", Compare::LessEqual, Compare::Always, wgpu::ColorWrites::empty()),
+            tint: pipeline("VTX selection reveal", Compare::Greater, Compare::NotEqual, wgpu::ColorWrites::ALL),
         }
     }
 }
@@ -674,6 +720,7 @@ impl Renderer {
             camera,
             camera_group,
             camera_layout,
+            reveal_pipelines: Default::default(),
             review_cameras: Default::default(),
             identity,
             composite,
@@ -1145,6 +1192,9 @@ impl Renderer {
             }
         }
         drop(pass);
+        if let Some(scene) = scene.filter(|s| s.parts_review.state().selected().is_some()) {
+            self.draw_reveal(encoder, color, depth, scene);
+        }
         let Some(scene) = scene.filter(|s| camera.style == DisplayStyle::XRay || has_transparency(s))
         else {
             return;
@@ -1239,6 +1289,51 @@ impl Renderer {
         pass.set_pipeline(&self.composite);
         pass.set_bind_group(0, &targets.group, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    fn draw_reveal(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, scene: &Scene) {
+        let pipelines = self.reveal_pipelines.get_or_init(|| {
+            RevealPipelines::new(&self.uploader.device, self.format, &self.mesh_layout, &self.mesh_shader)
+        });
+        let review = scene.parts_review.state();
+        let visibility = self.visibility.borrow();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("VTX selection reveal"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
+            }),
+            ..Default::default()
+        });
+        pass.set_stencil_reference(1);
+        pass.set_bind_group(0, &self.camera_group, &[]);
+        for pipeline in [&pipelines.mark, &pipelines.tint] {
+            pass.set_pipeline(pipeline);
+            for (index, part) in scene.parts.iter().enumerate() {
+                let Some(instances) = part.instances.as_ref().filter(|_| !part.points && !part.lines && !part.obj_corners) else { continue };
+                let Some(batches) = visibility.batches(index).or_else(|| review.batches(index)) else { continue };
+                for batch in batches.iter().filter(|batch| batch.highlighted) {
+                    pass.set_bind_group(1, &part.material, &[]);
+                    pass.set_vertex_buffer(0, part.positions.slice(..));
+                    pass.set_vertex_buffer(1, instances.transforms.slice(..));
+                    if let Some(indices) = &part.indices {
+                        let indices = instances.mirrored_indices.as_ref()
+                            .filter(|_| batch.start >= instances.positive_count).unwrap_or(indices);
+                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..part.count, 0, batch.start..batch.end);
+                    } else {
+                        pass.draw(0..part.count, batch.start..batch.end);
+                    }
+                }
+            }
+        }
     }
 
     fn draw_section<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, scene: &'a Scene, camera: &Camera) {

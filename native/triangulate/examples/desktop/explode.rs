@@ -131,7 +131,15 @@ impl Explosion {
             });
         }
         self.offsets
-            .get_or_init(|| plan(&self.components, self.center, self.diameter))
+            .get_or_init(|| {
+                if self.count >= SPREAD_COUNT {
+                    // Stacking hundreds of parts along six lanes loses the shape
+                    // of the assembly. Spread them about its center instead.
+                    self.offsets(true).to_vec()
+                } else {
+                    plan(&self.components, self.center, self.diameter)
+                }
+            })
     }
 
     /// How far a component moves along `direction`.
@@ -154,6 +162,10 @@ impl Explosion {
     }
 
     pub fn guides(&self, amount: f32, visible: impl Fn(usize) -> bool) -> Vec<([f32; 3], [f32; 3])> {
+        // Hundreds of guides hide the parts they are meant to explain.
+        if self.count >= SPREAD_COUNT {
+            return Vec::new();
+        }
         self.components
             .iter()
             .zip(self.offsets(false))
@@ -204,6 +216,8 @@ impl Explosion {
 type Bounds = [[f64; 3]; 2];
 type Motion = [f64; 3];
 const AXES: [usize; 3] = [0, 1, 2];
+/// Assemblies this large spread proportionally instead of clearing every part.
+const SPREAD_COUNT: usize = 160;
 const GAP: f64 = 0.085;
 const EPSILON: f64 = 1e-6;
 
@@ -359,7 +373,7 @@ fn plan(components: &[Option<[[f32; 3]; 2]>], center: [f32; 3], diameter: f32) -
             ordered.push(lane[index]);
         }
     }
-    if ordered.len() < 160 {
+    if ordered.len() < SPREAD_COUNT {
         ordered.sort_by(|a, b| {
             let distance =
                 |part: &Component| part.motion.iter().map(|value| value * value).sum::<f64>();
@@ -473,6 +487,18 @@ mod tests {
         assert_eq!(moves[0], [0.; 3]);
         assert!(moves[1][1] < -1.09);
         assert_eq!([moves[1][0], moves[1][2]], [0.; 2]);
+    }
+
+    #[test]
+    fn large_assemblies_keep_their_shape_when_exploded() {
+        let components: Vec<_> = (0..216).map(|i| {
+            let p = [i % 6, i / 6 % 6, i / 36].map(|v| v as f32 * 2. - 5.);
+            Some([p.map(|v| v - 0.5), p.map(|v| v + 0.5)])
+        }).collect();
+        let explosion = Explosion::new(components, Vec::new(), [0.; 3], 19.).unwrap();
+        let [lo, hi] = explosion.bounds([[-5.5; 3], [5.5; 3]], 1., false);
+        let spans = AXES.map(|i| hi[i] - lo[i]);
+        assert!(spans.iter().all(|&s| (s - spans[0]).abs() < 1e-3 && s > 20.), "{spans:?}");
     }
 
     #[test]

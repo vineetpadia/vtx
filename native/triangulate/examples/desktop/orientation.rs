@@ -115,7 +115,7 @@ struct Face {
 
 fn visible_faces(rotation: &glm::Quat, center: Pos2) -> Vec<Face> {
     let mut faces = Vec::with_capacity(3);
-    for (i, labels) in [["Right", "Left"], ["Bottom", "Top"], ["Back", "Front"]]
+    for (i, labels) in [["Left", "Right"], ["Bottom", "Top"], ["Back", "Front"]]
         .iter()
         .enumerate()
     {
@@ -382,6 +382,15 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn positive_x_is_right_when_front_faces_the_viewer() {
+        let label = |n| visible_faces(&snap(n), Pos2::ZERO)[0].label;
+        assert_eq!(label(glm::Vec3::z()), "Front");
+        assert!(project(&glm::quat_identity(), glm::Vec3::x()).x > 0.);
+        assert_eq!(label(glm::Vec3::x()), "Right");
+        assert_eq!(label(-glm::Vec3::x()), "Left");
+        assert_eq!(label(glm::Vec3::y()), "Top");
     }
     #[test]
     fn face_edge_and_corner_have_distinct_targets() {

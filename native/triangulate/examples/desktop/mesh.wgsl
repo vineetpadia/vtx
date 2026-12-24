@@ -206,6 +206,12 @@ struct TransparentOut {
     return vec4(input.color.rgb, 1.0);
 }
 
+// Flat tint for the selected component where other geometry covers it.
+@fragment fn reveal(input: VertexOut) -> @location(0) vec4<f32> {
+    clip_surface(input.eye);
+    return vec4(0.012, 0.43, 0.81, 0.5);
+}
+
 @fragment fn geometry_normal(input: VertexOut) -> @location(0) vec4<f32> {
     if shaded(input).a < 0.001 { discard; }
     let n = normalize(cross(dpdx(input.eye), dpdy(input.eye)));

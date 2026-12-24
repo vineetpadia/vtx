@@ -479,6 +479,13 @@ impl Panel {
         false
     }
 
+    pub fn show_health(&mut self) {
+        if self.mode != Mode::Health {
+            self.mode = Mode::Health;
+            self.reset_result();
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -607,13 +614,17 @@ impl Panel {
             ui.weak("Surface distance and potential interference, not penetration depth.");
         }
         if self.mode == Mode::Health {
-            ui.label(format!("{} import warnings", scene.issues));
+            if scene.issues > 0 {
+                ui.label(format!("{} import warnings", scene.issues));
+            }
             if !scene.diagnostics.is_empty() {
-                ui.collapsing("Import details", |ui| {
-                    for msg in scene.diagnostics.iter().take(12) {
-                        ui.label(msg);
-                    }
-                });
+                egui::CollapsingHeader::new("Import details")
+                    .default_open(scene.issues > 0)
+                    .show(ui, |ui| {
+                        for msg in scene.diagnostics.iter().take(12) {
+                            ui.label(msg);
+                        }
+                    });
             }
         }
         if self.mode == Mode::Thickness {

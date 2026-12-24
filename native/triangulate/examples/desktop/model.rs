@@ -1400,6 +1400,12 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
             let (mut model, cache) = super::step_cache::load(fs::read(path)?);
             builder.scene.meters_per_unit = model.meters_per_unit;
             builder.scene.issues = model.stats.num_errors + model.stats.num_panics;
+            if builder.scene.issues > 0 {
+                builder.scene.diagnostics.push(format!(
+                    "STEP faces that could not be converted and are missing from this view: {}",
+                    builder.scene.issues
+                ));
+            }
             let mesh = &mut model.mesh;
             // Stream each original range straight into staging, including single-body files.
             let (verts, faces, has_colors) = (&mesh.verts, &mesh.triangles, mesh.has_colors);
@@ -1418,17 +1424,25 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 }
                 let gpu = builder.uploader.get()?;
                 let start = Instant::now();
+                // Trimming can leave construction points that no triangle uses.
+                // They are never drawn, so they must not stretch the bounds.
+                let mut used = vec![false; verts.len()];
+                for face in faces {
+                    for &index in &face.verts {
+                        used[(index - base) as usize] = true;
+                    }
+                }
                 let mut bounds = Ok(([0.; 3], [0.; 3]));
                 let positions = gpu.buffer_with(
                     verts.len() * std::mem::size_of::<Point>(),
                     wgpu::BufferUsages::VERTEX,
                     |mapped| {
                         let out: &mut [Point] = bytemuck::cast_slice_mut(mapped);
-                        bounds = point_bounds_iter(out.iter_mut().zip(verts).map(|(dst, vertex)| {
+                        bounds = point_bounds_iter(out.iter_mut().zip(verts).zip(&used).filter_map(|((dst, vertex), &used)| {
                             let p = &vertex.pos;
                             let point = [p.x as f32, p.y as f32, p.z as f32];
                             *dst = point;
-                            point
+                            used.then_some(point)
                         }));
                     },
                 )?;

@@ -366,6 +366,12 @@ impl Tools {
     pub fn open_settings(&mut self) { self.page = Some(Page::Settings); }
     pub fn open_properties(&mut self) { self.toggle_page(Page::Properties); }
     pub fn open_analysis(&mut self) { self.toggle_page(Page::Analyze); }
+    /// Open the page that explains the import warnings; never toggle it shut.
+    fn show_warnings(&mut self, mesh: bool) {
+        let page = if mesh { Page::Analyze } else { Page::Info };
+        if mesh { self.analysis.show_health(); }
+        if self.page != Some(page) { self.toggle_page(page); }
+    }
     pub fn analysis_open(&self) -> bool {
         self.page == Some(Page::Analyze) && self.bar.compare.is_none()
     }
@@ -908,8 +914,8 @@ impl Tools {
                                 ("Isometric", -0.6f32, 0.4f32),
                                 ("Front", 0., 0.),
                                 ("Back", std::f32::consts::PI, 0.),
-                                ("Left", -std::f32::consts::FRAC_PI_2, 0.),
-                                ("Right", std::f32::consts::FRAC_PI_2, 0.),
+                                ("Left", std::f32::consts::FRAC_PI_2, 0.),
+                                ("Right", -std::f32::consts::FRAC_PI_2, 0.),
                                 ("Top", 0., std::f32::consts::FRAC_PI_2),
                                 ("Bottom", 0., -std::f32::consts::FRAC_PI_2),
                             ];
@@ -1480,7 +1486,20 @@ impl Tools {
                     } else {
                         format!("{:.2} × {:.2} × {:.2} {suffix}", spans[0], spans[1], spans[2])
                     };
-                    ui.add(egui::Label::new(RichText::new(dimensions).size(11.).color(colors.muted)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if scene.issues > 0 {
+                            let text = format!("⚠ {} import warning{}", scene.issues, if scene.issues == 1 { "" } else { "s" });
+                            let button = egui::Button::new(RichText::new(text).size(12.).color(colors.warning))
+                                .frame(false);
+                            if ui.add(button).on_hover_text("Some geometry may be missing. Click for details.").clicked() {
+                                self.show_warnings(scene.triangles > 0);
+                                ctx.request_repaint();
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(dimensions).size(12.).color(colors.muted)).truncate());
+                        });
+                    });
                 });
             if self.page == Some(Page::Properties) { self.properties.overlay(ctx, scene, camera, size); }
             if self.measure || self.hovered.is_some() {

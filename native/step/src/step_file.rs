@@ -136,9 +136,12 @@ impl<'a> StepFile<'a> {
     /// The length unit a STEP file declares, in meters. Units are usually
     /// complex instances such as `( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,
     /// .METRE.) )`, which the entity parser does not map. Returns `None` when no
-    /// unit is declared or when declarations disagree; measurements then ask.
+    /// unit is declared. Files often also declare base units they never measure
+    /// in, so when declarations disagree, use the one assigned to the geometry
+    /// contexts, or `None` if those are missing or mixed; measurements then ask.
     pub fn length_unit(data: &[u8]) -> Option<f64> {
-        let mut found: Option<f64> = None;
+        let same = |a: f64, b: f64| (a - b).abs() <= a * 1e-9;
+        let mut units = std::collections::HashMap::new();
         for at in memmem::find_iter(data, b"LENGTH_UNIT") {
             let after = &data[at + b"LENGTH_UNIT".len()..];
             if after.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
@@ -176,13 +179,31 @@ impl<'a> StepFile<'a> {
             } else {
                 continue;
             };
-            match found {
-                None => found = Some(meters),
-                Some(previous) if (previous - meters).abs() <= previous * 1e-9 => {}
-                Some(_) => return None,
-            }
+            let id = data[..start].strip_suffix(b"=").map_or(&b""[..], |head| {
+                let head = head.trim_ascii_end();
+                &head[head.iter().rposition(|b| !b.is_ascii_digit()).map_or(0, |i| i + 1)..]
+            });
+            units.insert(id, meters);
         }
-        found
+        let first = *units.values().next()?;
+        if units.values().all(|&meters| same(first, meters)) {
+            return Some(first);
+        }
+        const CONTEXT: &[u8] = b"GLOBAL_UNIT_ASSIGNED_CONTEXT";
+        let mut assigned = None;
+        for at in memmem::find_iter(data, CONTEXT) {
+            let after = &data[at + CONTEXT.len()..];
+            let list = &after[..after.iter().position(|&b| b == b')')?];
+            let meters = list.split(|&b| b == b'#').skip(1).find_map(|id| {
+                let digits = id.iter().position(|b| !b.is_ascii_digit()).unwrap_or(id.len());
+                units.get(&id[..digits]).copied()
+            })?;
+            if assigned.is_some_and(|previous| !same(previous, meters)) {
+                return None;
+            }
+            assigned = Some(meters);
+        }
+        assigned
     }
 
     pub fn entity<T: FromEntity<'a>>(&'a self, i: Id<T>) -> Option<&'a T> {
@@ -372,6 +393,11 @@ mod tests {
         assert_eq!(StepFile::length_unit(repeated), Some(0.001));
         let conflicting = b"#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));#2=(CONVERSION_BASED_UNIT('INCH',#3)LENGTH_UNIT()NAMED_UNIT(#4));";
         assert_eq!(StepFile::length_unit(conflicting), None);
+        let context = |ids: &str| [&conflicting[..], format!("#8=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT(({ids}))REPRESENTATION_CONTEXT('','3D'));").as_bytes()].concat();
+        assert_eq!(StepFile::length_unit(&context("#1,#5")), Some(0.001));
+        assert_eq!(StepFile::length_unit(&context("#2,#5")), Some(0.0254));
+        assert_eq!(StepFile::length_unit(&context("#5")), None);
+        assert_eq!(StepFile::length_unit(&[context("#1"), context("#2")].concat()), None);
         assert_eq!(StepFile::length_unit(b"#1=CARTESIAN_POINT('',(0.,0.,0.));"), None);
     }
 }

@@ -56,7 +56,7 @@ fn directory() -> Option<PathBuf> {
 // Fixed-width scalar arrays use native byte order, never Rust struct layouts.
 fn key(input: &[u8]) -> [u8; 32] {
     Sha256::new()
-        .chain_update(concat!("VTX-STEP-1\0", env!("VTX_VERSION"), "\0"))
+        .chain_update(concat!("VTX-STEP-2\0", env!("VTX_VERSION"), "\0"))
         .chain_update([
             cfg!(target_endian = "big") as u8,
             cfg!(feature = "parallel") as u8,
