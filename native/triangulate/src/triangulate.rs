@@ -214,6 +214,7 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
             |(mut mesh, mut stats), (id, placements)| {
                 let v_start = mesh.verts.len();
                 let t_start = mesh.triangles.len();
+                let torus_start = stats.torus_triangles;
                 let style = FaceStyle { capture, colors: &colors, inherited: surface_color(&colors, id.0) };
                 let name = match &s[*id] {
                     Entity::ManifoldSolidBrep(b) => {
@@ -242,6 +243,8 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
                 // Copy the untransformed body for each later placement, then
                 // transform the original in place for the first one.
                 let (v_end, t_end) = (mesh.verts.len(), mesh.triangles.len());
+                let copies = placements.len().saturating_sub(1);
+                stats.torus_triangles += (stats.torus_triangles - torus_start) * copies;
                 for placement in (1..placements.len()).chain([0]) {
                     let (mat, inherited, node) = placements[placement];
                     let (vertices, triangles) = if placement == 0 {
@@ -278,8 +281,10 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
 
     let (mesh, stats) = {
         #[cfg(feature = "rayon")]
-        { mesh_fold.reduce(empty,
-                |a, b| (Mesh::combine(a.0, b.0), Stats::combine(a.1, b.1))) }
+        { mesh_fold.reduce(empty, |(a, left), (b, right)| {
+            let mut stats = Stats::combine(left, right);
+            (merge_mesh(a, b, &mut stats), stats)
+        }) }
         #[cfg(not(feature = "rayon"))]
         {
             mesh_fold
@@ -291,6 +296,8 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
     info!("num_errors: {}", stats.num_errors);
     info!("num_panics: {}", stats.num_panics);
     if let Some(times) = stats.face_times {
+        eprintln!("STEP merge_worker_ms={:.2} torus_triangles={} triangles={}",
+            stats.merge_time.as_secs_f64() * 1000., stats.torus_triangles, mesh.triangles.len());
         let [surface, contours, projection, cdt] = times.map(|time| time.as_secs_f64() * 1000.0);
         eprintln!("Face phases (summed worker ms): surface={surface:.2}, contours={contours:.2}, projection={projection:.2}, cdt={cdt:.2}");
     }
@@ -455,6 +462,14 @@ fn closed_shell(s: &StepFile, c: ClosedShell, mesh: &mut Mesh, stats: &mut Stats
     mesh_shell_faces(s, &cs.cfs_faces, mesh, stats, style.with_item(c.0));
 }
 
+#[cfg(feature = "rayon")]
+fn merge_mesh(a: Mesh, b: Mesh, stats: &mut Stats) -> Mesh {
+    let start = stats.face_times.as_ref().map(|_| std::time::Instant::now());
+    let mesh = Mesh::combine(a, b);
+    if let Some(start) = start { stats.merge_time += start.elapsed(); }
+    mesh
+}
+
 fn mesh_shell_faces(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut Stats, style: FaceStyle) {
     // Small shells already run in parallel with one another. Split large
     // shells so that an expensive solid cannot leave the rest of the pool idle.
@@ -468,7 +483,7 @@ fn mesh_shell_faces(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut S
             (part, counts)
         }).collect();
         for (part, counts) in chunks {
-            *mesh = Mesh::combine(std::mem::take(mesh), part);
+            *mesh = merge_mesh(std::mem::take(mesh), part, stats);
             *stats = Stats::combine(std::mem::take(stats), counts);
         }
     } else {
@@ -612,8 +627,9 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     if projected.is_err() { mark(2); }
     let mut pts = projected?;
     let bonus_points = pts.len();
-    surf.add_steiner_points(&mut pts, &mut mesh.verts);
+    let sampled = surf.add_steiner_points(&mut pts, &mut mesh.verts);
     mark(2);
+    sampled?;
     if mesh.verts[v_start..].iter().any(|v| {
         v.pos.iter().any(|&coordinate| !(coordinate as f32).is_finite())
     }) || pts.iter().any(|point| !point.0.is_finite() || !point.1.is_finite()) {
@@ -639,6 +655,7 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
     mark(3);
     match result {
         Ok(t) => {
+            let first = mesh.triangles.len();
             for (a, b, c) in t.triangles() {
                 let a = (a + offset) as u32;
                 let b = (b + offset) as u32;
@@ -650,6 +667,9 @@ fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
                         U32Vec3::new(a, c, b)
                     }
                 });
+            }
+            if matches!(surf, Surface::Torus { .. }) {
+                stats.torus_triangles += mesh.triangles.len() - first;
             }
         },
         Err(e) => {

@@ -2,7 +2,7 @@
 //! bytes, never a path or timestamp, identify the model. No GPU or UI state.
 use bytemuck::{bytes_of, bytes_of_mut, Pod};
 use nalgebra_glm::{DMat4, DVec3, U32Vec3};
-use sha2::{Digest, Sha256};
+use blake3::Hasher;
 use std::{
     collections::HashSet,
     convert::TryFrom,
@@ -66,14 +66,14 @@ fn directory() -> Option<PathBuf> {
 // Bump this tag on changes to either the codec or STEP import semantics.
 // Fixed-width scalar arrays use native byte order, never Rust struct layouts.
 fn key(input: &[u8]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(concat!("VTX-STEP-4\0", env!("VTX_VERSION"), "\0"))
-        .chain_update([
+    Hasher::new()
+        .update(concat!("VTX-STEP-6\0", env!("VTX_VERSION"), "\0").as_bytes())
+        .update(&[
             cfg!(target_endian = "big") as u8,
             cfg!(feature = "parallel") as u8,
             cfg!(debug_assertions) as u8,
         ])
-        .chain_update(input)
+        .update(input)
         .finalize()
         .into()
 }
@@ -91,15 +91,18 @@ pub(super) fn load(input: Vec<u8>) -> (Triangulated, Option<Entry>) {
         && std::env::var_os("VTX_DISABLE_STEP_CACHE").is_none()
     {
         if let Some(root) = directory() {
+            let hash_start = std::time::Instant::now();
+            let key = key(&input);
+            let hash_ms = hash_start.elapsed().as_secs_f64() * 1000.;
             let entry = Entry {
                 root,
-                key: key(&input),
+                key,
                 limit: MAX_ENTRY.min(input.len().saturating_mul(64)),
             };
             let cached = entry.read();
             if std::env::var_os("STEPFLASH_PROFILE").is_some() {
                 eprintln!(
-                    "STEP cache_hit={} lookup_ms={:.2}",
+                    "STEP cache_hit={} lookup_ms={:.2} key_hash_ms={hash_ms:.2}",
                     cached.is_some(),
                     start.elapsed().as_secs_f64() * 1000.
                 );
@@ -188,8 +191,8 @@ pub fn clear() -> io::Result<()> {
 
 impl Entry {
     fn path(&self) -> PathBuf {
-        let hash: sha2::digest::Output<Sha256> = self.key.into();
-        self.root.join(format!("{hash:x}.vtxstep"))
+        let hash = blake3::Hash::from(self.key).to_hex();
+        self.root.join(format!("{hash}.vtxstep"))
     }
 
     fn read(&self) -> Option<Triangulated> {
@@ -208,7 +211,8 @@ impl Entry {
         let stream = Checked {
             file,
             remaining: size.checked_sub(32)?,
-            hash: Sha256::new(),
+            hash_time: profile_time(),
+            hash: Hasher::new(),
         };
         let mut r = Decoder {
             reader: BufReader::with_capacity(BUFFER, stream),
@@ -224,7 +228,8 @@ impl Entry {
         let mut stream = r.reader.into_inner();
         let mut digest = [0; 32];
         stream.file.read_exact(&mut digest).ok()?;
-        (stream.file.read(&mut [0]).ok()? == 0 && stream.hash.finalize()[..] == digest)
+        let actual = stream.digest("read");
+        (stream.file.read(&mut [0]).ok()? == 0 && actual == digest)
             .then_some(model)
     }
 
@@ -261,13 +266,15 @@ impl Entry {
             let stream = Checked {
                 file,
                 remaining: self.limit - 32,
-                hash: Sha256::new(),
+                hash_time: profile_time(),
+                hash: Hasher::new(),
             };
             let mut w = BufWriter::with_capacity(BUFFER, stream);
             w.write_all(&self.key)?;
             encode(&mut w, &mut model)?;
             let mut stream = w.into_inner().map_err(|e| e.into_error())?;
-            stream.file.write_all(&stream.hash.finalize())?;
+            let digest = stream.digest("write");
+            stream.file.write_all(&digest)?;
             let size = (self.limit - stream.remaining) as u64;
             if stream.file.metadata()?.len() != size {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -288,13 +295,37 @@ impl Entry {
 struct Checked {
     file: File,
     remaining: usize,
-    hash: Sha256,
+    hash: Hasher,
+    hash_time: Option<std::time::Duration>,
+}
+
+fn profile_time() -> Option<std::time::Duration> {
+    std::env::var_os("STEPFLASH_PROFILE").map(|_| std::time::Duration::ZERO)
+}
+
+impl Checked {
+    fn update(&mut self, bytes: &[u8]) {
+        let start = self.hash_time.map(|_| std::time::Instant::now());
+        self.hash.update(bytes);
+        if let Some(start) = start {
+            *self.hash_time.as_mut().unwrap() += start.elapsed();
+        }
+    }
+
+    fn digest(&mut self, phase: &str) -> [u8; 32] {
+        let start = std::time::Instant::now();
+        let digest = self.hash.finalize().into();
+        if let Some(time) = self.hash_time {
+            eprintln!("STEP {phase}_hash_ms={:.2}", (time + start.elapsed()).as_secs_f64() * 1000.);
+        }
+        digest
+    }
 }
 impl Read for Checked {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let limit = self.remaining.min(buf.len());
         let n = self.file.read(&mut buf[..limit])?;
-        self.hash.update(&buf[..n]);
+        self.update(&buf[..n]);
         self.remaining -= n;
         Ok(n)
     }
@@ -305,7 +336,7 @@ impl Write for Checked {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let n = self.file.write(buf)?;
-        self.hash.update(&buf[..n]);
+        self.update(&buf[..n]);
         self.remaining -= n;
         Ok(n)
     }
@@ -825,8 +856,8 @@ mod tests {
         {
             let mut bad = bytes[..bytes.len() - 32].to_vec();
             bad[offset..offset + value.len()].copy_from_slice(value);
-            let digest = Sha256::digest(&bad);
-            bad.extend_from_slice(&digest);
+            let digest = blake3::hash(&bad);
+            bad.extend_from_slice(digest.as_bytes());
             fs::write(&path, bad)?;
             assert!(e.read().is_none());
         }

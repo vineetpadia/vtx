@@ -2507,7 +2507,10 @@ pub fn run() -> Result<()> {
         Some("--check") => {
             let path = arg("Usage: vtx --check MODEL [SCREENSHOT.png]")?;
             let screenshot = args.next();
-            return render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
+            let result = render::check(Path::new(&path), screenshot.as_deref().map(Path::new));
+            // Keep writes outside frame timings but let a second check hit the cache.
+            step_cache::finish_writes();
+            return result;
         }
         Some("--bench-open") => {
             return render::bench_open(&args.map(PathBuf::from).collect::<Vec<_>>());

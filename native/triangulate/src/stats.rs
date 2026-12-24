@@ -4,6 +4,8 @@ pub struct Stats {
     pub num_faces: usize,
     pub num_errors: usize,
     pub num_panics: usize,
+    pub(crate) torus_triangles: usize,
+    pub(crate) merge_time: std::time::Duration,
     pub(crate) face_times: Option<[std::time::Duration; 4]>,
 }
 
@@ -20,6 +22,8 @@ impl Stats {
     pub fn combine(mut a: Self, b: Self) -> Self {
         a.num_shells += b.num_shells;
         a.num_faces += b.num_faces;
+        a.torus_triangles += b.torus_triangles;
+        a.merge_time += b.merge_time;
         a.num_errors += b.num_errors;
         a.num_panics += b.num_panics;
         if let Some(times) = b.face_times {

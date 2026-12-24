@@ -13,6 +13,9 @@ pub enum Error {
     #[error("Non-finite position while tessellating a face")]
     InvalidFacePosition,
 
+    #[error("Toroidal face exceeds the interior sampling budget")]
+    SamplingLimit,
+
     #[error("Could not lower point to 2D for triangulation")]
     CouldNotLower,
 

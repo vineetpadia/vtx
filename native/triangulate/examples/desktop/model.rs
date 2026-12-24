@@ -1530,6 +1530,10 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                     },
                 )?;
             }
+            if std::env::var_os("STEPFLASH_PROFILE").is_some() {
+                eprintln!("STEP gpu_upload_ms={:.2} vertices={} triangles={}",
+                    builder.scene.upload_ms, verts.len(), faces.len());
+            }
             if let Some(cache) = cache {
                 cache.save_async(model);
             }

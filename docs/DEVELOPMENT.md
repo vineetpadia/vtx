@@ -28,7 +28,9 @@ Remove-Item Env:VTX_TAB_STRESS
 
 The first command requires Pillow for image comparisons. Add `--before PATH_TO_PREVIOUS_DEVELOPER_BUILD --budget-pct 25` for an optional timing budget. The second command exercises 100 open, switch and close cycles on an invisible GPU window and reports process private memory, not VRAM. Without `VTX_TAB_STRESS`, the ignored test checks tab isolation, compare modes, undo and hot session restoration instead.
 
-Use `vtx --ui-check ASSEMBLY.step OUTPUT.png culling` to compare a zoomed render and pick with and without frustum rejection. `feature-cache` checks isolation, explode and restored feature identity. Both require a suitable assembly. Set `STEPFLASH_PROFILE=1` to log STEP cache hits and lookup times. Bump the `VTX-STEP-` codec tag in `step_cache.rs` when import semantics or binary layout change.
+Use `vtx --ui-check ASSEMBLY.step OUTPUT.png culling` to compare a zoomed render and pick with and without frustum rejection. `feature-cache` checks isolation, explode and restored feature identity. Both require a suitable assembly. Bump the `VTX-STEP-` codec tag in `step_cache.rs` when import semantics or binary layout change.
+
+Run `STEPFLASH_PROFILE=1 vtx --check ASSEMBLY.step output.png` twice to compare a STEP cache miss and hit (use a fresh absolute `XDG_CACHE_HOME` on Linux). `--check` waits for the background writer **after** timing the first frame. `lookup_ms` includes the BLAKE3 source key (`key_hash_ms`) and, on a hit, decoding and checksum verification (`read_hash_ms`). `write_hash_ms` measures the background checksum. `VTX_DISABLE_STEP_CACHE=1` bypasses both reads and writes. `merge_worker_ms` sums parallel mesh combines, not wall time. `torus_triangles` counts emitted triangles including repeated placements; neither phase runs on a hit. `gpu_upload_ms` measures CPU-side buffer preparation and staging, not GPU completion.
 
 VTX uses Metal on Mac, Vulkan on Linux, and Vulkan with a Direct3D 12 fallback on Windows. `WGPU_BACKEND=dx12` selects Direct3D 12 on Windows. For GPU checks and diagnostic timings, use `vtx --check MODEL [SCREENSHOT.png]`.
 

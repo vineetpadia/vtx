@@ -462,6 +462,25 @@ On the same Core i9-12900K and `Raspberry Pi 3.STEP`, 16 alternating fresh-proce
 
 In a separate paired run against the prior STEPFlash build, the mesh stage fell from 94.40 ms to 75.27 ms. The exact oriented triangle hash matched upstream Foxtrot and the prior build. Both continued to report 14 counted tessellation errors. These runs used a warm OS file cache and excluded browser display. [Foxtrot comparison](../native_tessellation_foxtrot.csv) · [Prior STEPFlash comparison](../native_tessellation_before.csv)
 
+## Voron desktop STEP cache and toroidal sampling
+
+`Voron_2.4r2_Assembly.step` (241,522,213 bytes), Linux, Core i9-9900K, RTX 3070 Vulkan, Rust 1.99.1. Release builds used `parallel,desktop` and `STEPFLASH_PROFILE=1`. Each round rotated the order of three builds. Each build ran `vtx --check` in two fresh processes, first with an empty STEP cache and then reusing the resulting entry. The OS file cache was warm. First-frame times include GPU initialization and completion, not PNG encoding or waiting for the background writer. [Raw timings](../voron_step_profile.csv) also include a single cache-disabled check per build.
+
+The baseline is the desktop loader at `3cd6635` with instrumentation, not the older Foxtrot CLI comparison. BLAKE3 replaces SHA-256 for both source identification and the entry checksum. The last build also replaces the 32 × 32 torus grid with staggered rings. It splits a 0.02 model-unit chord error budget between the minor circle and the outermost major circle. This limits interior sampling intervals, not the error of arbitrary trimmed triangles. Boundary sampling is unchanged.
+
+| Median ms, three completed pairs | SHA-256 | BLAKE3 only | BLAKE3 + adaptive |
+|---|---:|---:|---:|
+| First frame, miss | 8341 | 7490 | 6757 |
+| First frame, hit | 3329 | 1110 | 928 |
+| Source hash, hit | 1096 | 71 | 71 |
+| Entry hash, read / write | 1257 / 1255 | 77 / 78 | 59 / 62 |
+| Mesh merge, summed worker time | 1636 | 1535 | 1210 |
+| GPU staging, miss / hit | 291 / 287 | 293 / 294 | 255 / 258 |
+
+The completed pairs each reported 953 face issues. Four other pairs were retried: one baseline and two BLAKE3-only imports encountered out-of-range indices during upload, and another baseline run reported 955 issues and did not complete a cache-hit pair. The cause is unresolved. Treat these as timings of successful loads, not a reliability comparison.
+
+Including repeated placements, toroidal triangles fell from 1,305,414 to 312,718 (−76.0%); total triangles fell from 6,429,080 to 5,436,384 (−15.4%). The 1920 × 1440 `--preview` RGB images matched exactly for the hash change. With adaptive sampling 3,581 pixels changed (0.13%, mean absolute channel difference 0.0073/255). All three builds had identical miss and hit images at `--check` resolution.
+
 ## Indexed STEP transport
 
 The native STEP viewer carries authored RGB surface colors on the indexed mesh. Face styles take precedence over inherited shell, solid, and representation styles. On the Raspberry Pi 3 sample, the colored stream contains 27 RGB values and the same 327,175 oriented triangles as the previous stream. Geometry and face-style precedence were also checked on a small AP214 fixture.

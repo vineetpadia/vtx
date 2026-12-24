@@ -6,6 +6,8 @@ use glm::{DVec2, DVec3, DVec4, DMat4};
 use nurbs::{AbstractSurface, NDBSplineSurface, SampledSurface};
 use crate::{Error, mesh::Vertex};
 
+mod torus;
+
 // Represents a surface in 3D space, with a function to project a 3D point
 // on the surface down to a 2D space.
 #[derive(Debug, Clone)]
@@ -332,14 +334,17 @@ impl Surface {
     }
 
     pub fn add_steiner_points(&self, pts: &mut Vec<(f64, f64)>,
-                                     verts: &mut Vec<Vertex>)
+                                     verts: &mut Vec<Vertex>) -> Result<(), Error>
     {
-        let (xmin, xmax, ymin, ymax) = Self::bbox(&pts);
-        let num_pts = match self {
-            Surface::Sphere { .. }   => 6,
-            Surface::Torus { .. } => 32,
-            _ => 0,
-        };
+        match self {
+            Surface::Torus { major_radius, minor_radius, .. } => {
+                return torus::sample(self, *major_radius, *minor_radius, pts, verts);
+            }
+            Surface::Sphere { .. } => (),
+            _ => return Ok(()),
+        }
+        let (xmin, xmax, ymin, ymax) = Self::bbox(pts);
+        let num_pts = 6;
 
         for x in 0..num_pts {
             let x_frac = (x as f64 + 1.0) / (num_pts as f64 + 1.0);
@@ -358,5 +363,6 @@ impl Surface {
                 }
             }
         }
+        Ok(())
     }
 }
