@@ -67,6 +67,8 @@ pub struct Face {
 pub struct Cylinder {
     pub face: Face,
     pub radius: f64,
+    /// Material lies inside, as on a shaft. False for the wall of a hole.
+    pub outward: bool,
 }
 #[derive(Default)]
 pub struct Geometry {
@@ -246,6 +248,7 @@ impl Geometry {
                                 g.cylinders.push(Cylinder {
                                     face,
                                     radius: c.radius.0 .0 .0,
+                                    outward: f.same_sense,
                                 });
                                 continue;
                             }

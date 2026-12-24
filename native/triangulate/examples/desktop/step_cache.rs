@@ -30,6 +30,17 @@ const MAX_STORE: u64 = 1536 * MIB as u64;
 const MAX_BODIES: usize = 16_384;
 const BUFFER: usize = 256 * 1024;
 
+static WRITERS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Finish pending writes. A short command would otherwise exit before the
+/// cache is complete, and every later command would import the model again.
+pub fn finish_writes() {
+    let writers = WRITERS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
+    for writer in writers {
+        let _ = writer.join();
+    }
+}
+
 fn directory() -> Option<PathBuf> {
     #[cfg(windows)]
     let root = {
@@ -56,7 +67,7 @@ fn directory() -> Option<PathBuf> {
 // Fixed-width scalar arrays use native byte order, never Rust struct layouts.
 fn key(input: &[u8]) -> [u8; 32] {
     Sha256::new()
-        .chain_update(concat!("VTX-STEP-2\0", env!("VTX_VERSION"), "\0"))
+        .chain_update(concat!("VTX-STEP-4\0", env!("VTX_VERSION"), "\0"))
         .chain_update([
             cfg!(target_endian = "big") as u8,
             cfg!(feature = "parallel") as u8,
@@ -220,7 +231,7 @@ impl Entry {
     // Hand ownership to the writer only after upload. No second copy of the
     // mesh, no unbounded queue and no serialization or disk writes on startup.
     pub(super) fn save_async(self, model: Triangulated) {
-        let _ = std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("VTX STEP cache".into())
             .spawn(move || {
                 let result = self.save(model);
@@ -228,6 +239,10 @@ impl Entry {
                     eprintln!("STEP cache write: {result:?}");
                 }
             });
+        if let (Ok(writer), Ok(mut writers)) = (writer, WRITERS.lock()) {
+            writers.retain(|w| !w.is_finished());
+            writers.push(writer);
+        }
     }
 
     fn save(&self, mut model: Triangulated) -> io::Result<()> {
@@ -416,6 +431,7 @@ fn encode_geometry(w: &mut impl Write, g: &Geometry) -> io::Result<()> {
     }
     for c in &g.cylinders {
         w.write_all(bytes_of(&c.radius))?;
+        counts(w, &[usize::from(c.outward)])?;
     }
     Ok(())
 }
@@ -549,7 +565,6 @@ impl Decoder {
                 let prev = mesh.bodies.last()?;
                 if prev.entity != entity
                     || prev.placement + 1 != placement
-                    || prev.name != name
                     || prev.vertices.len() != n
                     || prev.triangles.len() != m
                 {
@@ -645,10 +660,11 @@ impl Decoder {
                 })
         };
         let planes = self.items(np, 60, face)?;
-        let mut cylinders = self.items(nc, 68, |r| {
+        let mut cylinders = self.items(nc, 72, |r| {
             Some(Cylinder {
                 face: face(r)?,
                 radius: 0.,
+                outward: false,
             })
         })?;
         for c in &mut cylinders {
@@ -656,6 +672,11 @@ impl Decoder {
             if !positive(c.radius) {
                 return None;
             }
+            c.outward = match self.get::<u32>()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
         }
         // Each boundary range occurs exactly once across the two face lists.
         let mut p = planes.iter().peekable();

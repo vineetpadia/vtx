@@ -734,6 +734,10 @@ impl Renderer {
         })
     }
 
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
     pub fn depth(&self, width: u32, height: u32) -> wgpu::TextureView {
         self.uploader
             .device
@@ -1112,10 +1116,9 @@ impl Renderer {
         self.uploader.queue.write_buffer(&self.camera, 0, bytemuck::cast_slice(&uniform));
         if let Some(scene) = scene {
             let review = scene.parts_review.state();
-            let selected = review.selected();
+            let highlight = review.has_highlight();
             let transparent = review.visible_transparency();
-            let needed = [selected.is_some(), transparent,
-                transparent && selected.is_some_and(|id| review.transparent(id))];
+            let needed = [highlight, transparent, transparent && highlight];
             for (index, &needed) in needed.iter().enumerate() {
                 if !needed {
                     continue;
@@ -1192,7 +1195,7 @@ impl Renderer {
             }
         }
         drop(pass);
-        if let Some(scene) = scene.filter(|s| s.parts_review.state().selected().is_some()) {
+        if let Some(scene) = scene.filter(|s| s.parts_review.state().has_highlight()) {
             self.draw_reveal(encoder, color, depth, scene);
         }
         let Some(scene) = scene.filter(|s| camera.style == DisplayStyle::XRay || has_transparency(s))
@@ -1375,7 +1378,7 @@ impl Renderer {
                 [lo.min(a), hi.max(b)]
             });
             if crosses([lo + shift, hi + shift], camera.clip[3]) {
-                self.draw_section_body(pass, pipelines, &body, review.selected() == Some(id));
+                self.draw_section_body(pass, pipelines, &body, review.highlighted(id));
             }
         }
     }

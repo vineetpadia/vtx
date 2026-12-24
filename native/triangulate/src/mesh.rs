@@ -23,7 +23,7 @@ pub struct Mesh {
 
 pub struct PlacedBody {
     pub entity: usize,
-    /// The solid's STEP label.
+    /// Slash-separated product path, or the solid's own label outside an assembly.
     pub name: String,
     pub placement: usize,
     /// Present only for callers opting into STEP measurement metadata.

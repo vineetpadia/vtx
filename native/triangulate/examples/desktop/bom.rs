@@ -75,7 +75,7 @@ fn rows(ids: impl Iterator<Item = usize>, labels: &BTreeMap<usize, String>) -> S
             .get(&id)
             .and_then(|path| path.rsplit('/').find(|s| !s.is_empty()));
         if let Some(name) = leaf.filter(|s| !s.trim().is_empty()) {
-            *named.entry(name).or_insert(0usize) += 1;
+            *named.entry(super::parts::base_name(name)).or_insert(0usize) += 1;
         } else {
             unnamed.push(id);
         }

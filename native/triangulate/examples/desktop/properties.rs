@@ -17,16 +17,16 @@ use std::{
     },
 };
 
-type Selection = Option<usize>;
-type Outcome = Result<Report, String>;
+pub(super) type Selection = Option<usize>;
+pub(super) type Outcome = Result<Report, String>;
 
-type Cache = BTreeMap<Selection, Outcome>;
+pub(super) type Cache = BTreeMap<Selection, Outcome>;
 const MAX_REPORTS: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
-struct Report {
-    area: f64,
-    solid: Result<Solid, &'static str>,
+pub(super) struct Report {
+    pub area: f64,
+    pub solid: Result<Solid, &'static str>,
 }
 
 fn remember(cache: &mut Cache, key: Selection, result: Outcome) {
@@ -39,7 +39,7 @@ fn remember(cache: &mut Cache, key: Selection, result: Outcome) {
     cache.insert(key, result);
 }
 
-fn measure(bodies: Vec<Body>, stop: &AtomicBool, cache: &mut Cache) -> Outcome {
+pub(super) fn measure(bodies: Vec<Body>, stop: &AtomicBool, cache: &mut Cache) -> Outcome {
     let (mut area, mut volume) = (0., 0.);
     let mut moment = [0.; 3];
     let mut invalid = None;
@@ -174,7 +174,7 @@ pub struct Properties {
     custom: Option<f64>,
 }
 
-const MATERIALS: &[(&str, f64)] = &[
+pub(super) const MATERIALS: &[(&str, f64)] = &[
     ("Steel", 7.85),
     ("Aluminum", 2.70),
     ("Copper", 8.96),
@@ -199,7 +199,7 @@ fn number(x: f64) -> String {
     }
 }
 
-fn grams(volume: f64, meters_per_unit: f64, density: f64) -> f64 {
+pub(super) fn grams(volume: f64, meters_per_unit: f64, density: f64) -> f64 {
     volume * (100. * meters_per_unit).powi(3) * density
 }
 

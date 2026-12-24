@@ -95,7 +95,7 @@ impl Selection {
                                     .cloned()
                                     .unwrap_or_else(|| format!("Part {}", id + 1));
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(&label).strong())
+                                    egui::Label::new(egui::RichText::new(parts::leaf(&label)).strong())
                                         .truncate(),
                                 )
                                 .on_hover_text(label);
@@ -161,7 +161,7 @@ impl Selection {
             (Restore, _) => parts.show_all(scene),
             (CopyName, Some(id)) => {
                 if let Some(name) = parts.labels.get(&id) {
-                    ctx.copy_text(name.clone());
+                    ctx.copy_text(super::parts::leaf(name).to_owned());
                 }
                 false
             }

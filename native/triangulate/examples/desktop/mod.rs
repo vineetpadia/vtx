@@ -24,6 +24,7 @@ mod pin_cache;
 mod properties;
 mod gizmo;
 mod capture;
+mod cli;
 mod orientation;
 mod recent;
 mod selection;
@@ -43,6 +44,7 @@ mod markup;
 mod navigation;
 mod parts;
 mod picking;
+mod quad;
 mod readback;
 mod render;
 mod saved_image;
@@ -69,7 +71,7 @@ fn placing_point(tools: &ui::Tools) -> bool {
 
 /// Point measurement picks surfaces, so it shows no edge hover.
 fn hover_allowed(tools: &ui::Tools) -> bool {
-    !tools.focused() && tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
+    !tools.focused() && !tools.quad && tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
         && (!tools.measure || tools.smart_edges() || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter))
 }
 
@@ -82,6 +84,7 @@ enum Shortcut {
     Edges,
     Background,
     Details,
+    FourViews,
     Frame,
     Fit,
 }
@@ -100,6 +103,7 @@ fn shortcut(key: &str, modifiers: ModifiersState) -> Option<Shortcut> {
         "e" => Shortcut::Edges,
         "b" => Shortcut::Background,
         "i" => Shortcut::Details,
+        "4" => Shortcut::FourViews,
         "f" => Shortcut::Frame,
         "r" => Shortcut::Fit,
         _ => return None,
@@ -303,6 +307,8 @@ enum PickKind {
     /// A canvas click, with the edge it may select.
     Click(ui::PickContext, Option<edges::Candidate>),
     Menu([u32; 2]),
+    /// Select the part under a click in one of the four views.
+    Select,
 }
 
 /// Pointer interaction with the canvas: the hover edge search, surface
@@ -428,6 +434,7 @@ struct Viewer {
     name: String,
     scene_dirty: bool,
     picker: Option<picking::Picker>,
+    quad: Option<quad::Quad>,
     interaction: Interaction,
     #[cfg(windows)]
     embedded: Option<embedded::EmbeddedPreview>,
@@ -545,6 +552,7 @@ impl Viewer {
             name: "Open a model".into(),
             scene_dirty: true,
             picker: None,
+            quad: None,
             interaction: Interaction::default(),
             #[cfg(windows)]
             embedded,
@@ -712,8 +720,11 @@ impl Viewer {
         let placing = self.ui.as_ref().map(|ui| (ui.tools.markup.placing, ui.tools.section && ui.tools.section_pick));
         let (aspect, surface_size) = (self.aspect(), self.size());
         self.observe();
+        self.update_quad();
+        // Framing commands fit the pane that shows the document camera.
+        let view_size = self.navigation_size();
         let ui_frame = match &mut self.ui {
-            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, surface_size, &self.name)),
+            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, view_size, &self.name)),
             None => None,
         };
         if let (Some(ui),Some(scene)) = (&mut self.ui,&self.scene) {
@@ -756,6 +767,18 @@ impl Viewer {
                 compare.draw(&self.renderer, &view, surface_size, scene, other, &self.camera, &bar.options);
                 self.scene_dirty = false;
             }
+        } else if let (Some(quad), Some(scene)) = (&mut self.quad, &self.scene) {
+            if let Some(ui) = self.ui.as_ref() {
+                let (c, ppp) = (ui.tools.canvas, ui.ctx.pixels_per_point());
+                let edge = |v: f32, max: u32| ((v * ppp).round().max(0.) as u32).min(max);
+                let [x0, x1] = [c.left(), c.right()].map(|v| edge(v, surface_size[0]));
+                let [y0, y1] = [c.top(), c.bottom()].map(|v| edge(v, surface_size[1]));
+                quad.set_canvas([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]);
+            }
+            if std::mem::take(&mut self.scene_dirty) {
+                quad.invalidate();
+            }
+            quad.draw(&self.renderer, &mut encoder, &view, surface_size, scene, &self.camera);
         } else if self.scene_dirty || !self.renderer.present_cached(&mut encoder, &view) {
             self.renderer.draw(
                 &mut encoder,
@@ -804,6 +827,10 @@ impl Viewer {
             ui.finish(&self.window, frame);
         }
         if self.comparing() { return Ok(()); }
+        if self.quad.is_some() {
+            self.pick_in_quad();
+            return Ok(());
+        }
         // egui's hit regions reflect the current pointer only after this
         // frame. Recheck a move once, without scheduling an idle hover loop.
         if std::mem::take(&mut self.interaction.hover_recheck) {
@@ -905,6 +932,71 @@ impl Viewer {
         }
     }
 
+    /// Enter or leave the four views as the tools ask. Tools that work on
+    /// one projected view return to it.
+    fn update_quad(&mut self) {
+        let comparing = self.comparing();
+        let Some(ui) = &mut self.ui else { return };
+        let tools = &mut ui.tools;
+        let possible = !comparing && self.scene.as_ref().is_some_and(|s| !s.plan_view && s.raster_size.is_none());
+        let action = tools.quad_action.take();
+        let open = self.quad.is_some();
+        let wanted = possible && if open {
+            action.is_none() && !tools.measure && !placing_point(tools) && !tools.analysis.picking
+        } else {
+            action == Some(ui::QuadAction::Toggle)
+        };
+        if let (Some(ui::QuadAction::Open(pane)), Some(quad)) = (action, &self.quad) {
+            self.camera = quad.camera(pane, &self.camera);
+        }
+        if wanted != open {
+            let renderer = &self.renderer;
+            self.quad = wanted.then(|| quad::Quad::new(&renderer.uploader.device, renderer.format()));
+            if wanted {
+                tools.measure = false;
+                tools.cancel_pending();
+            }
+            self.interaction.cancel_pick();
+            self.interaction.cancel_hover(Some(tools));
+            self.dragging = None;
+            self.scene_dirty = true;
+        }
+        tools.quad = wanted;
+    }
+
+    /// Run `change` on the camera of the pane under the pointer.
+    fn navigate(&mut self, pane: Option<usize>, change: impl FnOnce(&mut Camera, usize)) {
+        match (&mut self.quad, pane) {
+            (Some(quad), Some(pane)) => {
+                let mut camera = quad.camera(pane, &self.camera);
+                change(&mut camera, pane);
+                quad.moved(pane, camera, &mut self.camera);
+            }
+            (Some(_), None) => return,
+            (None, _) => {
+                change(&mut self.camera, quad::FREE);
+                self.scene_dirty = true;
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn pick_in_quad(&mut self) {
+        let (at, menu) = match (self.interaction.menu_at.take(), self.interaction.click.take()) {
+            (Some(at), _) => (at, true),
+            (None, Some((at, _))) => (at, false),
+            _ => return,
+        };
+        let (Some(quad), Some(scene)) = (&self.quad, &self.scene) else { return };
+        let Some((pane, local)) = quad.at(at.map(|v| v as f32)) else { return };
+        // The picker reads whichever camera was drawn last.
+        quad.render(&self.renderer, scene, &self.camera, pane, false);
+        let renderer = &self.renderer;
+        let picker = self.picker.get_or_insert_with(|| picking::Picker::new(renderer));
+        let pending = picker.begin(renderer, scene, quad.pane_size(), local.map(|v| v as u32));
+        self.interaction.pick = Some((pending, if menu { PickKind::Menu(at) } else { PickKind::Select }));
+    }
+
     fn show_error(&self, name: &str, error: &str) {
         eprintln!("VTX: {}: {}", name, error);
         let message = error.lines().next().unwrap_or("Unable to open model");
@@ -952,7 +1044,7 @@ impl Viewer {
             ui.tools.indexing = false;
         }
         if !canvas_pick_enabled(&ui.tools)
-            && !matches!(interaction.pick, Some((_, PickKind::Menu(_))))
+            && !matches!(interaction.pick, Some((_, PickKind::Menu(_) | PickKind::Select)))
             && (interaction.feature_job.is_some() || interaction.pick.is_some() || ui.tools.pending)
         {
             interaction.feature_job = None;
@@ -1051,6 +1143,9 @@ impl Viewer {
                 PickKind::Menu(at) => {
                     let pos = egui::pos2(at[0] as f32, at[1] as f32) / ui.ctx.pixels_per_point();
                     self.scene_dirty |= ui.tools.selection.pick(scene, hit, Some(pos));
+                }
+                PickKind::Select => {
+                    self.scene_dirty |= ui.tools.selection.pick(scene, hit, None);
                 }
                 PickKind::Click(context, candidate) => {
                     if ui.tools.section && ui.tools.section_pick {
@@ -1548,6 +1643,7 @@ impl ApplicationHandler<Event> for App {
                     viewer.camera.fit(&scene, viewer.aspect());
                 }
                 viewer.scene = Some(scene);
+                if let Some(quad) = &mut viewer.quad { quad.reset(); }
                 viewer.first_frame = Some(loaded.started);
                 // A hidden Windows child receives no WM_PAINT. Present its
                 // first complete scene explicitly, then reveal it over the
@@ -1966,6 +2062,11 @@ impl ApplicationHandler<Event> for App {
                                 .set_description(&details)
                                 .show();
                         }
+                    } else if shortcut == Shortcut::FourViews {
+                        if let Some(ui) = &mut viewer.ui {
+                            ui.tools.quad_action = Some(ui::QuadAction::Toggle);
+                            viewer.window.request_redraw();
+                        }
                     } else if shortcut == Shortcut::Frame {
                         viewer.frame_scene();
                     } else if shortcut == Shortcut::Fit {
@@ -2017,6 +2118,22 @@ impl ApplicationHandler<Event> for App {
                             viewer.window.request_redraw();
                         }
                     }
+                }
+                if state.is_pressed() {
+                    if let (Some(quad), Some(p)) = (&mut viewer.quad, viewer.cursor) {
+                        if let Some((pane, _)) = quad.at([p.x as f32, p.y as f32]) { quad.active = pane; }
+                    }
+                }
+                if button == MouseButton::Left && viewer.quad.is_some() {
+                    if state.is_pressed() {
+                        viewer.interaction.press = viewer.cursor;
+                    } else if let (Some(start), Some(end)) = (viewer.interaction.press.take(), viewer.cursor) {
+                        if (start.x - end.x).hypot(start.y - end.y) < 5. && viewer.interaction.pick.is_none() {
+                            viewer.interaction.click = Some((viewer.pixel(end), false));
+                            viewer.window.request_redraw();
+                        }
+                    }
+                    return;
                 }
                 if button == MouseButton::Left && viewer.ui.is_some() {
                     if state == ElementState::Pressed {
@@ -2114,31 +2231,27 @@ impl ApplicationHandler<Event> for App {
                     .replace(position)
                     .filter(|_| viewer.dragging.is_some())
                 {
-                    if let Some(scene) = viewer.scene.as_ref() {
+                    let scene = viewer.scene.as_ref().map(|s| (s.diameter, s.plan_view));
+                    if let Some((diameter, plan_view)) = scene {
                         let size = viewer.navigation_size();
                         let delta = [
                             (position.x - previous.x) as f32,
                             (position.y - previous.y) as f32,
                         ];
-                        match navigation::drag(viewer.dragging, viewer.modifiers, scene.plan_view) {
-                            Some(navigation::Drag::Orbit) => {
-                                viewer.camera.orbit(delta, viewer.navigation.rotate_speed)
+                        let Some(drag) = navigation::drag(viewer.dragging, viewer.modifiers, plan_view) else { return };
+                        let speed = viewer.navigation.rotate_speed;
+                        let pane = viewer.quad.as_ref().map(|quad| quad.active);
+                        viewer.navigate(pane, |camera, pane| match drag {
+                            navigation::Drag::Zoom => camera.zoom_at(-delta[1] * 0.01, None, diameter, size),
+                            // Turning a drawing view would break its name; slide it instead.
+                            navigation::Drag::Orbit | navigation::Drag::Roll if pane != quad::FREE => {
+                                camera.pan_by(delta, diameter, size)
                             }
-                            Some(navigation::Drag::Pan) => viewer.camera.pan_by(delta, scene.diameter, size),
-                            Some(navigation::Drag::Zoom) => viewer.camera.zoom_at(
-                                -delta[1] * 0.01,
-                                None,
-                                scene.diameter,
-                                size,
-                            ),
-                            Some(navigation::Drag::Roll) => {
-                                viewer.camera.roll(delta[0], viewer.navigation.rotate_speed)
-                            }
-                            None => return,
-                        }
+                            navigation::Drag::Orbit => camera.orbit(delta, speed),
+                            navigation::Drag::Pan => camera.pan_by(delta, diameter, size),
+                            navigation::Drag::Roll => camera.roll(delta[0], speed),
+                        });
                     }
-                    viewer.scene_dirty = true;
-                    viewer.window.request_redraw();
                 }
                 viewer.queue_hover(std::time::Duration::ZERO, false);
             }
@@ -2147,23 +2260,19 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
                 };
-                if let Some(scene) = &viewer.scene {
+                if let Some(diameter) = viewer.scene.as_ref().map(|s| s.diameter) {
                     let size = viewer.navigation_size();
-                    let anchor = if viewer.navigation.zoom_about_center { None } else {
+                    let pointer = viewer.cursor.map(|p| [p.x as f32, p.y as f32]);
+                    let pane = viewer.quad.as_ref().zip(pointer).and_then(|(quad, p)| quad.at(p));
+                    let anchor = if viewer.navigation.zoom_about_center { None } else if viewer.quad.is_some() {
+                        pane.map(|(_, local)| local)
+                    } else {
                         let offset = (viewer.config.width - size[0]) as f32;
-                        viewer.cursor.map(|p| {
-                            let x=p.x as f32;
-                            [if x>=offset {x-offset} else {x}, p.y as f32]
-                        })
+                        pointer.map(|[x, y]| [if x >= offset { x - offset } else { x }, y])
                     };
-                    viewer.camera.zoom_at(
-                        viewer.navigation.wheel_exponent(lines),
-                        anchor,
-                        scene.diameter,
-                        size,
-                    );
+                    let exponent = viewer.navigation.wheel_exponent(lines);
+                    viewer.navigate(pane.map(|(pane, _)| pane), |camera, _| camera.zoom_at(exponent, anchor, diameter, size));
                 }
-                viewer.scene_dirty = true;
                 // Zoom is anchored at the pointer, so the edge under it usually
                 // stays under it. The frame rechecks rather than drops the
                 // highlight; search again once the wheel settles, not every notch.
@@ -2224,6 +2333,10 @@ pub fn run() -> Result<()> {
             step_cache::clear()?;
             println!("Cleared local STEP cache");
             return Ok(());
+        }
+        Some(command) if cli::handles(command) => {
+            let command = command.to_owned();
+            std::process::exit(cli::run(&command, args));
         }
         Some("--version") => {
             println!("VTX {}", updates::VERSION);
@@ -2286,6 +2399,10 @@ pub fn run() -> Result<()> {
                 let preview = embedded::EmbeddedPreview::new(parent, args.next().map(PathBuf::from))?;
                 (Some(PathBuf::from(model)), None, Some(preview))
             }
+        }
+        // Never open a window for a mistyped option.
+        Some(flag) if flag.starts_with('-') && !Path::new(flag).exists() => {
+            return Err(format!("Unknown option {flag}. Run vtx --help").into());
         }
         _ => (first.map(PathBuf::from), None, None),
     };

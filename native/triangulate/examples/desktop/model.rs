@@ -1505,7 +1505,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                 let components = builder.reserve_components(mesh.bodies.len());
                 for (body, id) in mesh.bodies.iter().zip(components) {
                     if !body.name.trim().is_empty() {
-                        builder.scene.parts_review.labels.insert(id, body.name.replace('/', "∕"));
+                        builder.scene.parts_review.labels.insert(id, body.name.clone());
                     }
                     upload(
                         &mut builder,

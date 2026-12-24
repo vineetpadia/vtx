@@ -8,7 +8,6 @@ use super::{
     ui_gpu::Painter,
 };
 use egui::{Color32, RichText, Vec2};
-use nalgebra_glm as glm;
 use winit::{event::WindowEvent, window::Window};
 
 /// How near, in logical pixels, a click must be to an edge to select it.
@@ -231,6 +230,17 @@ pub struct Tools {
     focus_mode: bool,
     last_tools: [bool; 4],
     pub updates_open: bool,
+    /// Four views replace the canvas; single-view overlays are off.
+    pub quad: bool,
+    pub quad_action: Option<QuadAction>,
+    /// The uncovered canvas in points, once the panels are laid out.
+    pub canvas: egui::Rect,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuadAction {
+    Toggle,
+    /// Continue in one pane, at full size.
+    Open(usize),
 }
 impl Default for Tools {
     fn default() -> Self {
@@ -289,6 +299,9 @@ impl Default for Tools {
             focus_mode: false,
             last_tools: [false; 4],
             updates_open: false,
+            quad: false,
+            quad_action: None,
+            canvas: egui::Rect::NOTHING,
         }
     }
 }
@@ -798,7 +811,31 @@ impl Tools {
                 ctx.request_repaint();
             }
         }
-        self.finish_view(ctx, scene, camera, size, old_explode, old_explode_layout, changed)
+        let changed = self.finish_view(ctx, scene, camera, size, old_explode, old_explode_layout, changed);
+        self.canvas = ctx.available_rect();
+        if self.quad && !self.focused() {
+            self.pane_labels(ctx);
+        }
+        changed
+    }
+
+    fn pane_labels(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let c = self.canvas;
+        let canvas = [c.left(), c.top(), c.width(), c.height()].map(|v| (v * ppp).round().max(0.) as u32);
+        for (i, [x, y, ..]) in IntoIterator::into_iter(super::quad::panes(canvas)).enumerate() {
+            let name = super::quad::PANES[i];
+            egui::Area::new(egui::Id::new(("view_pane", i)))
+                .fixed_pos(egui::pos2(x as f32 / ppp + 8., y as f32 / ppp + 8.))
+                .movable(false)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    let label = egui::Button::new(RichText::new(name).size(13.)).fill(palette(ctx).panel);
+                    if ui.add(label).on_hover_text("Open this view full size").clicked() {
+                        self.quad_action = Some(QuadAction::Open(i));
+                    }
+                });
+        }
     }
 
     fn workspace(
@@ -910,26 +947,22 @@ impl Tools {
                                 ui.close();
                             }
                             ui.separator();
-                            let views = [
-                                ("Isometric", -0.6f32, 0.4f32),
-                                ("Front", 0., 0.),
-                                ("Back", std::f32::consts::PI, 0.),
-                                ("Left", std::f32::consts::FRAC_PI_2, 0.),
-                                ("Right", -std::f32::consts::FRAC_PI_2, 0.),
-                                ("Top", 0., std::f32::consts::FRAC_PI_2),
-                                ("Bottom", 0., -std::f32::consts::FRAC_PI_2),
-                            ];
                             let mut reframe = false;
-                            for (label, yaw, pitch) in views {
+                            for (label, _, _) in super::camera::VIEWS {
                                 if ui.button(label).clicked() {
-                                    camera.rotation =
-                                        glm::quat_angle_axis(pitch, &glm::vec3(1., 0., 0.))
-                                            * glm::quat_angle_axis(yaw, &glm::vec3(0., 1., 0.));
+                                    camera.rotation = super::camera::view_rotation(label).unwrap();
                                     reframe = true;
                                     ui.close();
                                 }
                             }
                             ui.separator();
+                            if !scene.plan_view {
+                                let button = egui::Button::new("Four views").shortcut_text("4").selected(self.quad);
+                                if ui.add(button).on_hover_text("Top, 3D, front and right together").clicked() {
+                                    self.quad_action = Some(QuadAction::Toggle);
+                                    ui.close();
+                                }
+                            }
                             reframe |= ui.checkbox(&mut camera.orthographic, "Orthographic").changed();
                             changed |= ui.checkbox(&mut camera.edges, "Edges").changed();
                             changed |= camera.style_controls(ui);
@@ -1010,10 +1043,10 @@ impl Tools {
                     });
                 });
         }
-        if let Some(scene) = scene {
+        if let Some(scene) = scene.filter(|_| !self.quad) {
             self.markup.overlay(ctx, scene, camera, size);
         }
-        if let Some(scene) = scene.filter(|s| s.raster_size.is_none()) {
+        if let Some(scene) = scene.filter(|s| s.raster_size.is_none() && !self.quad) {
             if self.page == Some(Page::Section) && self.section && !self.section_pick && !scene.plan_view {
                 let normal = self.section_direction();
                 changed |= super::gizmo::show(ctx, scene, camera, size, normal, &mut self.position, self.flip);
@@ -1140,9 +1173,7 @@ impl Tools {
                     }
                 });
                 if camera.explode != amount {
-                    let previous = explosion.framing_scale(scene.diameter, camera.explode);
-                    let next = explosion.framing_scale(scene.diameter, amount);
-                    camera.zoom = (camera.zoom * previous / next).clamp(0.05, 30.);
+                    // Hold the scale: zooming out here makes the parts seem to shrink.
                     camera.explode = amount;
                     camera.legacy_explode = false;
                 }
@@ -1158,7 +1189,7 @@ impl Tools {
                       Shift + middle drag — zoom\n\
                       Alt + middle drag — roll\n\
                       Scroll — zoom");
-            ui.label("F — fit selection or model\nR — reset view\nE — edges  ·  B — background");
+            ui.label("F — fit selection or model\nR — reset view  ·  4 — four views\nE — edges  ·  B — background");
             ui.strong("Inspect");
             ui.label("Right click — part and face actions\n\
                       H — hide  ·  Shift+H — show all\n\
@@ -1501,6 +1532,7 @@ impl Tools {
                         });
                     });
                 });
+            if self.quad { return changed; }
             if self.page == Some(Page::Properties) { self.properties.overlay(ctx, scene, camera, size); }
             if self.measure || self.hovered.is_some() {
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1877,6 +1909,7 @@ mod tests {
         }
     }
     use super::*;
+    use nalgebra_glm as glm;
     #[test]
     fn a_redraw_event_does_not_schedule_another_redraw() {
         assert!(!schedule_repaint(&WindowEvent::RedrawRequested, true));

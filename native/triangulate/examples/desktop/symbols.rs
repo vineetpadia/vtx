@@ -7,6 +7,7 @@ pub enum Icon {
     Measure(Mode),
     Settings,
     Options,
+    Closed,
     Gap,
     Copy,
     Clear,
@@ -113,6 +114,10 @@ impl Icon {
             Self::Options => {
                 line(5., 8., 10., 13.);
                 line(10., 13., 15., 8.);
+            }
+            Self::Closed => {
+                line(8., 5., 13., 10.);
+                line(13., 10., 8., 15.);
             }
             Self::Copy => {
                 p.rect_stroke(

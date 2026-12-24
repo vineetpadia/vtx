@@ -59,6 +59,23 @@ pub struct Camera {
     pub explode: f32,
     pub legacy_explode: bool,
 }
+/// Named views as (name, yaw, pitch). Front looks along -Z with +Y up.
+pub const VIEWS: [(&str, f32, f32); 7] = {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    [
+        ("Isometric", -0.6, 0.4),
+        ("Front", 0., 0.),
+        ("Back", PI, 0.),
+        ("Left", FRAC_PI_2, 0.),
+        ("Right", -FRAC_PI_2, 0.),
+        ("Top", 0., FRAC_PI_2),
+        ("Bottom", 0., -FRAC_PI_2),
+    ]
+};
+pub fn view_rotation(name: &str) -> Option<glm::Quat> {
+    let (_, yaw, pitch) = VIEWS.iter().find(|(label, _, _)| label.eq_ignore_ascii_case(name))?;
+    Some(glm::quat_angle_axis(*pitch, &glm::vec3(1., 0., 0.)) * glm::quat_angle_axis(*yaw, &glm::vec3(0., 1., 0.)))
+}
 /// Width over height of a viewport in pixels.
 pub fn aspect(size: [u32; 2]) -> f32 {
     size[0] as f32 / size[1].max(1) as f32

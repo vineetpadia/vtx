@@ -83,21 +83,6 @@ impl Explosion {
         self.components.iter().enumerate().filter_map(|(id, bounds)| bounds.map(|_| id))
     }
 
-    pub fn framing_scale(&self, diameter: f32, amount: f32) -> f32 {
-        if amount == 0. {
-            return 1.;
-        }
-        let bounds = self.bounds([[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]], amount, false);
-        let span = std::array::from_fn::<_, 3, _>(|axis| {
-            (f64::from(bounds[1][axis]) - f64::from(bounds[0][axis])) / f64::from(diameter)
-        });
-        span.iter()
-            .map(|value| value * value)
-            .sum::<f64>()
-            .sqrt()
-            .max(1.) as f32
-    }
-
     fn offsets(&self, legacy: bool) -> &[[f32; 3]] {
         if legacy {
             return self.legacy_offsets.get_or_init(|| {

@@ -4,7 +4,29 @@ use std::{
     ops::Range,
 };
 
-use super::model::{Instances, Scene};
+use super::{model::{Instances, Scene}, symbols::Icon};
+
+/// The last level of a slash-separated component path.
+pub fn leaf(path: &str) -> &str {
+    path.rsplit('/').find(|s| !s.trim().is_empty()).unwrap_or(path)
+}
+
+/// A leaf name without the "(2)" that CAD programs add to copies.
+pub fn base_name(leaf: &str) -> String {
+    let strip = |mut s: &str| {
+        while let Some((head, tail)) = s.trim_end().rsplit_once(" (") {
+            let number = tail.strip_suffix(')').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !number || head.trim().is_empty() { break; }
+            s = head;
+        }
+        s.trim_end().to_owned()
+    };
+    // The copy number belongs to the product, ahead of any body label.
+    match leaf.split_once(" · ") {
+        Some((product, body)) => format!("{} · {body}", strip(product)),
+        None => strip(leaf),
+    }
+}
 
 /// Union all material regions, then move the box with the requested camera
 /// (the GPU's applied explosion may still be one frame behind).
@@ -64,6 +86,8 @@ pub struct State {
     transparent: BTreeSet<usize>,
     visible_transparency: bool,
     selected: Option<usize>,
+    /// Components emphasized with the selection, such as command-line matches.
+    marked: BTreeSet<usize>,
     visibility_revision: u64,
     transparency_revision: u64,
     batches: Vec<Option<Vec<Batch>>>,
@@ -94,6 +118,14 @@ impl State {
         self.selected
     }
 
+    pub fn highlighted(&self, id: usize) -> bool {
+        self.selected == Some(id) || self.marked.contains(&id)
+    }
+
+    pub fn has_highlight(&self) -> bool {
+        self.selected.is_some() || !self.marked.is_empty()
+    }
+
     pub fn batches(&self, part: usize) -> Option<&[Batch]> {
         self.batches.get(part)?.as_deref()
     }
@@ -119,7 +151,7 @@ impl State {
     fn update_batches(&mut self, scene: &Scene) {
         self.batches.clear();
         self.visible_transparency = self.transparent.iter().any(|&id| self.visible(id));
-        if !self.has_hidden() && !self.has_transparency() && self.selected.is_none() {
+        if !self.has_hidden() && !self.has_transparency() && !self.has_highlight() {
             return;
         }
         self.batches = scene
@@ -173,6 +205,12 @@ impl Parts {
         state.selected = selected;
         state.update_batches(scene);
         true
+    }
+
+    pub fn mark(&self, scene: &Scene, ids: &[usize]) {
+        let mut state = self.state.borrow_mut();
+        state.marked = ids.iter().copied().collect();
+        state.update_batches(scene);
     }
 
     pub fn toggle_transparent(&self, scene: &Scene, id: usize) -> bool {
@@ -257,7 +295,7 @@ fn visible_batches(
             continue;
         }
         let start = index as u32;
-        let highlighted = state.selected == Some(id);
+        let highlighted = state.highlighted(id);
         let transparent = state.transparent(id);
         if let Some(batch) = batches.last_mut().filter(|batch| {
             batch.end == start && start != positive_count
@@ -308,6 +346,8 @@ enum PanelAction {
     Group(usize),
 }
 
+const OUTLINE_ROWS: usize = 80;
+
 impl Panel {
     fn load(&mut self, scene: &Scene) {
         self.load_rows(scene.explosion.as_ref().unwrap().component_ids(), &scene.parts_review.labels);
@@ -350,6 +390,10 @@ impl Panel {
         }
         self.end_groups(&mut groups, 0, order.len());
         self.path_order = order;
+        // A long tree opens as an outline of its top-level assemblies.
+        if self.rows.len() > OUTLINE_ROWS {
+            self.collapsed = (0..self.rows.len()).filter(|&i| self.rows[i].component.is_none()).collect();
+        }
         self.needs_layout = true;
     }
 
@@ -498,13 +542,12 @@ impl Panel {
                                 ui.horizontal(|ui| {
                                     ui.add_space(row.depth.min(8) as f32 * 11.);
                                     if row.component.is_none() && !searching {
-                                        let icon = if self.collapsed.contains(&index) { "▸" } else { "▾" };
-                                        let toggle = egui::Button::new(icon).frame(false).min_size(egui::vec2(18., 18.));
-                                        if ui.add(toggle).on_hover_text("Toggle subassembly").clicked() {
+                                        let icon = if self.collapsed.contains(&index) { Icon::Closed } else { Icon::Options };
+                                        if icon.button(ui, "Toggle subassembly") {
                                             action = Some(PanelAction::Group(index));
                                         }
                                     } else {
-                                        ui.add_space(18.);
+                                        ui.add_space(24.);
                                     }
                                     let mut visible = self.hidden_prefix.is_empty()
                                         || self.hidden_prefix[row.descendants.end] == self.hidden_prefix[row.descendants.start];
@@ -595,6 +638,18 @@ mod tests {
         assert_eq!(panel.reveal_selection(Some(2)), Some(3));
         assert!(panel.search.is_empty());
         assert_eq!(panel.shown, [0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn copy_numbers_are_dropped_but_real_names_are_kept() {
+        for (name, base) in [
+            ("M3x8 SHCS (164)", "M3x8 SHCS"), ("Clip (1) (12)", "Clip"), ("Pulley (2) · Body1", "Pulley · Body1"),
+            ("Foam Tape (3mm)", "Foam Tape (3mm)"), ("(2)", "(2)"), ("Plate", "Plate"),
+        ] {
+            assert_eq!(base_name(name), base);
+        }
+        assert_eq!(leaf("Gantry/B Drive/Shim"), "Shim");
+        assert_eq!(leaf("Shim/"), "Shim");
     }
 
     #[test]

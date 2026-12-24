@@ -225,6 +225,9 @@ impl Viewer {
                 return ui.tools.bar.options.view_size(self.size());
             }
         }
+        if let Some(quad) = &self.quad {
+            return quad.pane_size();
+        }
         self.size()
     }
     fn end_compare(&mut self) {
@@ -470,6 +473,7 @@ impl App {
                     v.window.set_title(&format!("VTX  ·  {}", v.name));
                     self.current_file = Some(doc.path);
                     v.scene = Some(doc.scene);
+                    if let Some(quad) = &mut v.quad { quad.reset(); }
                     v.camera = doc.camera;
                     v.journal = doc.journal;
                     doc.tools.recent = mem::take(&mut ui.tools.recent);

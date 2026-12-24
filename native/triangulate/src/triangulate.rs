@@ -59,13 +59,13 @@ fn representation_items<'a>(entity: &'a Entity<'a>) -> Option<&'a [Representatio
 
 /// `TransformStack` is a mapping of representations to transformed children.
 type TransformStack<'a> =
-    HashMap<Representation<'a>, Vec<(Representation<'a>, DMat4)>>;
+    HashMap<Representation<'a>, Vec<(Representation<'a>, DMat4, usize)>>;
 fn build_transform_stack<'a>(s: &'a StepFile, flip: bool) -> TransformStack<'a> {
     // Store a map of parent -> (child, transform)
     let mut transform_stack: HashMap<_, Vec<_>> = HashMap::new();
-    for r in s.0.iter()
-        .filter_map(|e|
-            RepresentationRelationshipWithTransformation_::try_from_entity(e))
+    for (entity, r) in s.0.iter().enumerate()
+        .filter_map(|(i, e)|
+            Some((i, RepresentationRelationshipWithTransformation_::try_from_entity(e)?)))
     {
         let (a, b) = if flip {
             (r.rep_2, r.rep_1)
@@ -79,7 +79,7 @@ fn build_transform_stack<'a>(s: &'a StepFile, flip: bool) -> TransformStack<'a> 
 
         transform_stack.entry(b)
             .or_default()
-            .push((a, mat));
+            .push((a, mat, entity));
     }
     transform_stack
 }
@@ -119,8 +119,9 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
         roots = transform_stack_roots(&transform_stack);
     }
     let mut todo: Vec<_> = roots.into_iter()
-        .map(|v| (v, DMat4::identity(), None))
+        .map(|v| (v, DMat4::identity(), None, 0))
         .collect();
+    let mut occurrences = assembly::Occurrences::new(s);
     if todo.len() > 1 {
         warn!("Transformation stack has more than one root!");
     }
@@ -136,14 +137,16 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
     }
 
     let mut to_mesh: HashMap<Id<_>, Vec<_>> = HashMap::new();
-    while let Some((id, mat, inherited)) = todo.pop() {
+    while let Some((id, mat, inherited, node)) = todo.pop() {
         let color = surface_color(&colors, id.0).or(inherited);
         for child in shape_rep_relationship.get(&id).unwrap_or(&vec![]) {
-            todo.push((*child, mat, color));
+            todo.push((*child, mat, color, node));
         }
         if let Some(children) = transform_stack.get(&id) {
-            for (child, next_mat) in children {
-                todo.push((*child, mat * next_mat, color));
+            let nodes = occurrences.enter(node, children.iter()
+                .map(|(child, _, entity)| (*entity, transform_stack.contains_key(child))));
+            for ((child, next_mat, _), node) in children.iter().zip(nodes) {
+                todo.push((*child, mat * next_mat, color, node));
             }
         } else {
             // Bind this transform to the RepresentationItem, which is
@@ -157,8 +160,10 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
                 match &s[*m] {
                     Entity::ManifoldSolidBrep(_)
                     | Entity::BrepWithVoids(_)
-                    | Entity::ShellBasedSurfaceModel(_) =>
-                        to_mesh.entry(*m).or_default().push((mat, color)),
+                    | Entity::ShellBasedSurfaceModel(_) => {
+                        occurrences.add_solid(node);
+                        to_mesh.entry(*m).or_default().push((mat, color, node));
+                    },
                     Entity::Axis2Placement3d(_) => (),
                     e => warn!("Skipping {:?}", e),
                 }
@@ -179,7 +184,7 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
                 }
             )
             .map(|(i, _e)| Id::new(i))
-            .for_each(|i| to_mesh.entry(i).or_default().push((DMat4::identity(), None)));
+            .for_each(|i| to_mesh.entry(i).or_default().push((DMat4::identity(), None, 0)));
         if !colors.is_empty() {
             for (id, entity) in s.0.iter().enumerate() {
                 let Some(items) = representation_items(entity) else { continue };
@@ -238,7 +243,7 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
                 // transform the original in place for the first one.
                 let (v_end, t_end) = (mesh.verts.len(), mesh.triangles.len());
                 for placement in (1..placements.len()).chain([0]) {
-                    let (mat, inherited) = placements[placement];
+                    let (mat, inherited, node) = placements[placement];
                     let (vertices, triangles) = if placement == 0 {
                         (v_start..v_end, t_start..t_end)
                     } else {
@@ -261,7 +266,7 @@ fn triangulate_inner(s: &StepFile, capture: bool) -> (Mesh, Stats) {
                     }
                     if t_start != t_end {
                         mesh.bodies.push(mesh::PlacedBody {
-                            entity: id.0, name: step::step_file::decode_label(name), placement, vertices, triangles,
+                            entity: id.0, name: occurrences.label(node, name), placement, vertices, triangles,
                             analytic: source.as_ref().map(|g| std::sync::Arc::new(Placement {
                                 geometry: g.clone(), matrix: mat,
                             })),
@@ -511,6 +516,7 @@ fn mesh_face_range(s: &StepFile, faces: &[Face], mesh: &mut Mesh, stats: &mut St
     }
 }
 
+mod assembly;
 mod full_sphere;
 
 fn advanced_face(s: &StepFile, f: AdvancedFace, mesh: &mut Mesh,
