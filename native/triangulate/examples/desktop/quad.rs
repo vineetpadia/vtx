@@ -1,7 +1,7 @@
 //! Four linked views in one window: Top and 3D above Front and Right. The three
 //! orthographic views share one scale and target, so they line up like a drawing.
 use super::{
-    camera::{aspect, view_rotation, Camera},
+    camera::{aspect, Camera},
     model::Scene,
     parts,
     render::Renderer,
@@ -22,7 +22,7 @@ pub fn panes([x, y, w, h]: [u32; 4]) -> [[u32; 4]; 4] {
 }
 
 pub fn pane_camera(pane: usize, main: &Camera, pan: [f32; 3], zoom: f32) -> Camera {
-    match view_rotation(PANES[pane]) {
+    match main.view(PANES[pane]) {
         Some(rotation) if pane != FREE => Camera { rotation, orthographic: true, pan, zoom, ..main.clone() },
         _ => main.clone(),
     }
@@ -38,6 +38,10 @@ pub fn fit(scene: &Scene, main: &Camera, bounds: [[f32; 3]; 2], aspect: f32) -> 
     IntoIterator::into_iter(framings)
         .reduce(|a, b| if b.1 < a.1 { b } else { a })
         .unwrap()
+}
+
+fn seen(main: &Camera) -> ([f32; 3], f32, [f32; 4]) {
+    (main.pan, main.zoom, main.base.coords.into())
 }
 
 struct Targets {
@@ -57,7 +61,7 @@ pub struct Quad {
     zoom: f32,
     /// The document framing last seen; a change made elsewhere (Fit, Zoom to
     /// selection, Undo) also reframes the drawing views.
-    seen: Option<([f32; 3], f32)>,
+    seen: Option<([f32; 3], f32, [f32; 4])>,
     stale: [bool; 4],
     /// The pane a drag started in keeps it, even across a divider.
     pub active: usize,
@@ -142,7 +146,7 @@ impl Quad {
     /// Take back a camera moved in one pane, and redraw only what it affects.
     pub fn moved(&mut self, pane: usize, camera: Camera, main: &mut Camera) {
         if pane == FREE {
-            self.seen = Some((camera.pan, camera.zoom));
+            self.seen = Some(seen(&camera));
             *main = camera;
             self.stale[FREE] = true;
         } else {
@@ -154,7 +158,7 @@ impl Quad {
     }
 
     fn reframe(&mut self, scene: &Scene, main: &Camera) {
-        if self.seen == Some((main.pan, main.zoom)) {
+        if self.seen == Some(seen(main)) {
             return;
         }
         let selected = scene.parts_review.state().selected();
@@ -164,7 +168,7 @@ impl Quad {
             .and_then(|id| parts::component_bounds(scene, id, main))
             .unwrap_or_else(|| scene.exploded_bounds(main.explode, main.legacy_explode));
         (self.pan, self.zoom) = fit(scene, main, bounds, aspect(self.pane_size()));
-        self.seen = Some((main.pan, main.zoom));
+        self.seen = Some(seen(main));
         self.invalidate();
     }
 

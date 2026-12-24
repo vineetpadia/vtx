@@ -110,6 +110,8 @@ impl Panel {
             .response
             .on_hover_text("Default display style for new models");
         ui.checkbox(&mut prefs.cube, "Orientation cube");
+        ui.checkbox(&mut prefs.z_up, "New models are Z up")
+            .on_hover_text("For STEP, STL, 3MF, OBJ, PLY and IGES. Change one model from Views, Orientation.");
         ui.checkbox(&mut prefs.edges, "Edge outlines");
         ui.checkbox(&mut prefs.orthographic, "Orthographic projection");
         heading(ui, "Measurements");

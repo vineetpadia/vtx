@@ -1,4 +1,5 @@
 mod analysis;
+mod axes;
 mod analysis_csv;
 mod analysis_view;
 mod clearance;
@@ -435,6 +436,8 @@ struct Viewer {
     scene_dirty: bool,
     picker: Option<picking::Picker>,
     quad: Option<quad::Quad>,
+    /// The orientation on disk for the current file.
+    saved_base: nalgebra_glm::Quat,
     interaction: Interaction,
     #[cfg(windows)]
     embedded: Option<embedded::EmbeddedPreview>,
@@ -553,6 +556,7 @@ impl Viewer {
             scene_dirty: true,
             picker: None,
             quad: None,
+            saved_base: axes::y_up(),
             interaction: Interaction::default(),
             #[cfg(windows)]
             embedded,
@@ -724,6 +728,7 @@ impl Viewer {
         let (aspect, surface_size) = (self.aspect(), self.size());
         self.observe();
         self.update_quad();
+        self.save_orientation();
         // Framing commands fit the pane that shows the document camera.
         let view_size = self.navigation_size();
         let ui_frame = match &mut self.ui {
@@ -933,6 +938,23 @@ impl Viewer {
                 self.window.request_redraw();
             }
         }
+    }
+
+    /// Also catches undo and redo, so the next open matches what was last seen.
+    fn save_orientation(&mut self) {
+        if self.camera.base == self.saved_base || self.comparing() {
+            return;
+        }
+        self.saved_base = self.camera.base;
+        let Some(ui) = &mut self.ui else { return };
+        let Some(path) = ui.tools.markup.model_path() else { return };
+        let [top, front] = axes::describe(&self.camera.base);
+        let text = match axes::save(path, &self.camera.base, ui.tools.default_base) {
+            Err(error) => format!("Could not remember this orientation: {error}"),
+            Ok(()) if top.contains(',') || front.contains(',') => "Custom orientation, remembered for this file".into(),
+            Ok(()) => format!("Top is {top}, Front is {front}, remembered for this file"),
+        };
+        ui.tools.notice = Some((text, Instant::now() + Duration::from_secs(5)));
     }
 
     /// Enter or leave the four views as the tools ask. Tools that work on
@@ -1597,6 +1619,12 @@ impl ApplicationHandler<Event> for App {
                     viewer.camera.legacy_explode = false;
                 }
                 viewer.interaction.reset();
+                let z_up = viewer.ui.as_ref().is_some_and(|ui| ui.tools.preferences.store.prefs().z_up);
+                let default_base = axes::default_for(&loaded.path, z_up);
+                if reload.is_none() {
+                    viewer.camera.base = axes::load(&loaded.path, default_base);
+                }
+                viewer.saved_base = viewer.camera.base;
                 if let Some(ui) = &mut viewer.ui {
                     let parts_open = ui.tools.parts_open;
                     let markup = same_revision.then(|| std::mem::take(&mut ui.tools.markup));
@@ -1610,6 +1638,7 @@ impl ApplicationHandler<Event> for App {
                         if prefs.remember_files { recent.remember(&loaded.path); }
                     }
                     ui.tools = ui::Tools::default();
+                    ui.tools.default_base = default_base;
                     ui.tools.apply_units(prefs);
                     if let Some((mut measurements, source, inches)) = history {
                         measurements.clear_current();

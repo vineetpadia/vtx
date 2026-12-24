@@ -137,11 +137,16 @@ impl Drop for Recent {
 }
 
 fn history_path() -> Option<PathBuf> {
+    state_file("recent.json")
+}
+
+/// A file for remembered state, separate from the user's settings.
+pub fn state_file(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     #[cfg(not(windows))]
     let root = PathBuf::from(std::env::var_os("HOME")?).join(".local/state");
-    local_path(&root.join("VTX/recent.json"))
+    local_path(&root.join("VTX").join(name))
 }
 
 // Lexical only: never canonicalize, stat or otherwise probe a model, even on hover.
@@ -162,7 +167,7 @@ fn local_path(path: &Path) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
-fn key(path: &Path) -> PathBuf {
+pub fn key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();

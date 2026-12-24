@@ -173,6 +173,7 @@ impl Workspace {
             let stamp = markup::stamp(&path);
             let scene = model::load(&path, &uploader)?;
             let mut camera = Camera::default();
+            camera.base = super::axes::load(&path, camera.base);
             camera.fit(&scene, viewer.aspect());
             let mut tools = ui::Tools::default();
             tools.markup.set_model(path.clone(), stamp);
@@ -475,6 +476,7 @@ impl App {
                     v.scene = Some(doc.scene);
                     if let Some(quad) = &mut v.quad { quad.reset(); }
                     v.camera = doc.camera;
+                    v.saved_base = v.camera.base;
                     v.journal = doc.journal;
                     doc.tools.recent = mem::take(&mut ui.tools.recent);
                     doc.tools.preferences = mem::take(&mut ui.tools.preferences);

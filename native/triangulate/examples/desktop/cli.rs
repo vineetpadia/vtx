@@ -2,6 +2,7 @@
 //! object per line; `session` keeps the model loaded between commands.
 use super::{
     analysis::Study,
+    axes,
     camera::{aspect, view_rotation, Camera, DisplayStyle},
     clearance,
     geometry::{Body, Snapshot},
@@ -54,11 +55,13 @@ VIEW OPTIONS (use the same ones for render and pick)
   --flip           keep the other side of the section
   --explode N      0 to 1; assemblies separate first, then their parts
   --style S        original, mono, components, xray
+  --up AXIS        which model axis points up: y, z, -x ...
   --ortho          no perspective (always on for named flat views)
 
 P is a part number, a part or assembly name, or part of a name; separate
 several with commas. Names are paths: Gantry/B Drive/M5 1mm Shim.
-Lengths are in the unit each result reports. Front is +Z, right is +X, top is +Y.
+Lengths are in the unit each result reports. info reports which model axes are
+top and front: as last set in the viewer for this file, else +Y and +Z.
 
 SESSION
   vtx session model.step <<'EOF'
@@ -180,8 +183,8 @@ fn split(line: &str) -> std::result::Result<Vec<String>, String> {
     Ok(words)
 }
 
-const VIEWING: [&str; 11] = [
-    "--view", "--size", "--select", "--isolate", "--hide", "--zoom", "--section", "--flip", "--explode", "--style", "--ortho",
+const VIEWING: [&str; 12] = [
+    "--view", "--size", "--select", "--isolate", "--hide", "--zoom", "--section", "--flip", "--explode", "--style", "--ortho", "--up",
 ];
 
 #[derive(Default, Debug)]
@@ -281,6 +284,7 @@ struct Session {
     cylinders: OnceCell<Vec<Cylinder>>,
     painter: RefCell<Option<(egui::Context, Painter)>>,
     load_ms: f64,
+    base: glm::Quat,
 }
 
 fn round(v: f64) -> f64 {
@@ -329,6 +333,7 @@ impl Session {
         }
         Ok(Self {
             path: path.to_owned(),
+            base: axes::load(path, axes::default_for(path, super::settings::Store::load().prefs().z_up)),
             renderer,
             scene,
             parts,
@@ -479,6 +484,8 @@ impl Session {
             "triangles": scene.triangles,
             "import_warnings": scene.issues,
             "load_ms": round(self.load_ms),
+            "top": axes::describe(&self.base)[0],
+            "front": axes::describe(&self.base)[1],
         });
         if self.parts.len() > 1 {
             value["largest"] = largest.iter().take(8).map(|&i| self.describe(i)).collect();
@@ -665,6 +672,11 @@ impl Session {
         let scene = &self.scene;
         let size = options.size()?;
         let mut camera = Camera { light_background: true, orthographic: options.has("--ortho"), ..Camera::default() };
+        camera.base = match options.get("--up") {
+            Some(name) => axes::with_top(&axes::y_up(), axes::axis(name)
+                .ok_or_else(|| format!("--up needs x, y, z, -x, -y or -z, found {name}"))?),
+            None => self.base,
+        };
         camera.style = match options.get("--style") {
             None | Some("original") => DisplayStyle::Original,
             Some("mono") => DisplayStyle::Monochrome,
@@ -675,7 +687,7 @@ impl Session {
         let view = options.get("--view").map(str::to_lowercase);
         let rotation = match view.as_deref() {
             None | Some("quad" | "iso") => None,
-            Some(name) => Some(view_rotation(name)
+            Some(name) => Some(view_rotation(name).map(|rotation| rotation * camera.base)
                 .ok_or_else(|| format!("Unknown view {name}. Use quad, iso, front, back, left, right, top or bottom"))?),
         };
         if let Some(amount) = options.number("--explode")? {

@@ -1,5 +1,5 @@
 //! Orthographic view cube. Rendering and hit testing use the same nine regions per face.
-use super::{camera::Camera, model::Scene};
+use super::{axes::Change, camera::Camera, model::Scene};
 use egui::{vec2, Align2, Color32, FontId, Mesh, Painter, Pos2, Sense, Stroke, Vec2};
 use nalgebra_glm as glm;
 
@@ -8,7 +8,7 @@ const CUT: f32 = 0.53;
 const AMBER: Color32 = Color32::from_rgb(246, 187, 117);
 const SIZE: f32 = 144.;
 
-pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
+pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<Change> {
     let screen = ctx.screen_rect();
     let canvas = ctx.available_rect();
     if scene.plan_view
@@ -17,10 +17,11 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
         || canvas.width() < SIZE + 24.
         || canvas.height() < SIZE + 32.
     {
-        return;
+        return None;
     }
     let size = Vec2::splat(SIZE);
     // The inspector may grow under the cube. Never let its hit area cover a panel.
+    let mut change = None;
     let pos = canvas.right_top() + vec2(-18. - SIZE, 6.);
     egui::Area::new(egui::Id::new("orientation_cube"))
         .fixed_pos(pos)
@@ -48,7 +49,9 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
                 camera.orbit([d.x, d.y], 2.);
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            let mut faces = visible_faces(&camera.rotation, center);
+            // The cube shows the viewer's directions; only the axes are the model's.
+            let turned = |camera: &Camera| camera.rotation * glm::quat_conjugate(&camera.base);
+            let mut faces = visible_faces(&turned(camera), center);
             let mut hover = pointer
                 .filter(|_| !on_fit && !response.dragged())
                 .and_then(|p| pick(&faces, p));
@@ -61,15 +64,16 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
             }
             if response.clicked() && (pointer.is_none() || on_fit || hover.is_some()) {
                 if let Some(direction) = hover.take() {
-                    camera.rotation = snap(direction);
-                    faces = visible_faces(&camera.rotation, center);
+                    camera.rotation = snap(direction) * camera.base;
+                    faces = visible_faces(&turned(camera), center);
                 }
                 camera.frame(scene, screen.width() / screen.height());
             }
             paint_cube(
                 &painter,
                 center,
-                &camera.rotation,
+                &turned(camera),
+                &camera.base,
                 &faces,
                 hover,
                 camera.light_background,
@@ -79,10 +83,35 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) {
                 fit,
                 response.has_focus() || (on_fit && response.hovered()),
             );
+            response.context_menu(|ui| change = menu(ui, camera));
             if on_fit {
                 response.on_hover_text("Fit model");
             }
         });
+    change
+}
+
+/// Choices shared by the Views menu and the cube.
+pub fn menu(ui: &mut egui::Ui, camera: &Camera) -> Option<Change> {
+    use super::axes;
+    let mut change = None;
+    for (label, target, choice) in [("Y up", axes::y_up(), Change::YUp), ("Z up", axes::z_up(), Change::ZUp)] {
+        if ui.selectable_label(axes::same(&camera.base, &target), label).clicked() {
+            change = Some(choice);
+        }
+    }
+    if ui.button("Use this view as Front").clicked() {
+        change = Some(Change::ThisView);
+    }
+    if ui.button("Reset orientation").clicked() {
+        change = Some(Change::Reset);
+    }
+    ui.separator();
+    ui.weak("Or right-click a face:\nSet as Top, Set as Front");
+    if change.is_some() {
+        ui.close();
+    }
+    change
 }
 
 // Match the Views menu: identity is Front, positive pitch is Top.
@@ -210,6 +239,7 @@ fn paint_cube(
     painter: &Painter,
     center: Pos2,
     rotation: &glm::Quat,
+    base: &glm::Quat,
     faces: &[Face],
     hover: Option<glm::Vec3>,
     light: bool,
@@ -245,10 +275,10 @@ fn paint_cube(
         }
         face.label(painter);
     }
-    axes(painter, center, rotation, light);
+    axes(painter, center, rotation, base, light);
 }
 
-fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, light: bool) {
+fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, base: &glm::Quat, light: bool) {
     let colors = if light {
         [[197, 83, 81], [56, 150, 88], [92, 102, 195]]
     } else {
@@ -256,8 +286,12 @@ fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, light: bool) {
     };
     let basis = [glm::Vec3::x(), glm::Vec3::y(), glm::Vec3::z()];
     let depth = basis.map(|axis| glm::quat_rotate_vec3(rotation, &axis).z);
-    for (i, &axis) in basis.iter().enumerate() {
-        let d = project(rotation, axis);
+    for (name, axis) in basis.iter().enumerate() {
+        // Follow a cube edge when the model axis is parallel to one.
+        let model = glm::quat_rotate_vec3(base, axis);
+        let along = (0..3).find(|&i| model[i].abs() > 0.9999);
+        let i = along.unwrap_or(0);
+        let d = project(rotation, if along.is_some() { basis[i] } else { model });
         if d.length() < 0.2 {
             continue;
         }
@@ -274,11 +308,16 @@ fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, light: bool) {
             };
             origin[side] = 1.;
         }
-        let start = center + project(rotation, origin) * HALF;
-        let end = start + d * (HALF * 2.);
-        let dir = d.normalized();
+        let mut start = center + project(rotation, origin) * HALF;
+        let mut end = start + d * (HALF * 2.);
+        if along.is_none() {
+            (start, end) = (center, center + d * (HALF * 1.6));
+        } else if model[i] < 0. {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let dir = (end - start).normalized();
         let side = dir.rot90() * 3.5;
-        let [r, g, b] = colors[i];
+        let [r, g, b] = colors[name];
         let color = Color32::from_rgb(r, g, b);
         painter.line_segment([start, end], Stroke::new(2.5, color));
         let mut tip = Mesh::default();
@@ -290,7 +329,7 @@ fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, light: bool) {
         painter.text(
             end + dir * 13.,
             Align2::CENTER_CENTER,
-            ["x", "y", "z"][i],
+            ["x", "y", "z"][name],
             FontId::proportional(12.),
             color,
         );
@@ -365,6 +404,7 @@ mod tests {
                     &ctx.debug_painter(),
                     center,
                     &q,
+                    &glm::quat_identity(),
                     &faces,
                     Some(glm::vec3(1., 1., 1.)),
                     true,

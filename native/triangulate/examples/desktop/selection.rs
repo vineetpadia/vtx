@@ -11,6 +11,9 @@ pub enum Action {
     Restore,
     Normal,
     Section,
+    /// Stand the model on the opposite side, or turn this face to the viewer.
+    Top,
+    Front,
     CopyName,
 }
 
@@ -19,6 +22,7 @@ pub struct Selection {
     face: Option<Hit>,
     menu: Option<Pos2>,
     pub action: Option<Action>,
+    pub orient: Option<super::axes::Change>,
 }
 
 impl Selection {
@@ -68,7 +72,7 @@ impl Selection {
                 .fixed_pos(pos)
                 .movable(false)
                 .order(egui::Order::Foreground)
-                .default_size(egui::vec2(205., 290.))
+                .default_size(egui::vec2(205., 350.))
                 .fade_in(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
@@ -123,6 +127,8 @@ impl Selection {
                                 }
                                 item(ui, "Normal to face", "N", Normal);
                                 item(ui, "Section through face", "", Section);
+                                item(ui, "Set as Top", "", Top);
+                                item(ui, "Set as Front", "", Front);
                             }
                             if state.has_hidden() || state.has_transparency() {
                                 ui.separator();
@@ -163,6 +169,11 @@ impl Selection {
                 if let Some(name) = parts.labels.get(&id) {
                     ctx.copy_text(super::parts::leaf(name).to_owned());
                 }
+                false
+            }
+            (Top | Front, _) => {
+                self.orient = self.face.and_then(|hit| hit.normal)
+                    .map(if action == Top { super::axes::Change::Top } else { super::axes::Change::Front });
                 false
             }
             (Normal | Section, _) => {

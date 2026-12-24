@@ -47,6 +47,8 @@ impl SectionVolume {
 #[derive(Clone)]
 pub struct Camera {
     pub rotation: glm::Quat,
+    /// Which way the model stands; see `axes`. Named views are relative to it.
+    pub base: glm::Quat,
     pub zoom: f32,
     pub edges: bool,
     pub light_background: bool,
@@ -89,6 +91,7 @@ impl Default for Camera {
         let classic = std::env::var("VTX_VIEW_STYLE").is_ok_and(|s| s == "classic");
         Self {
             rotation: initial_rotation(),
+            base: glm::quat_identity(),
             zoom: 1.,
             edges: !classic,
             light_background: !classic,
@@ -300,18 +303,24 @@ impl Camera {
         self.rotation = glm::quat_normalize(&(delta * self.rotation));
         self.pan = self.to_world(screen_pan).into();
     }
+    /// The rotation of a named view for this model.
+    pub fn view(&self, name: &str) -> Option<glm::Quat> {
+        view_rotation(name).map(|rotation| rotation * self.base)
+    }
     pub fn look_at_plane(&mut self, normal: [f32; 3], flipped: bool) {
         let sign = if flipped { -1. } else { 1. };
         let n = glm::vec3(normal[0] * sign, normal[1] * sign, normal[2] * sign);
+        let n = glm::quat_rotate_vec3(&self.base, &n);
         let z = glm::vec3(0., 0., 1.);
         let dot = glm::dot(&n, &z).clamp(-1., 1.);
-        self.rotation = if dot > 0.999999 {
+        let turn = if dot > 0.999999 {
             glm::quat_identity()
         } else if dot < -0.999999 {
             glm::quat_angle_axis(std::f32::consts::PI, &glm::vec3(0., 1., 0.))
         } else {
             glm::quat_angle_axis(dot.acos(), &glm::normalize(&glm::cross(&n, &z)))
         };
+        self.rotation = turn * self.base;
     }
     pub fn zoom_at(
         &mut self,
@@ -338,7 +347,7 @@ impl Camera {
         self.rotation = if scene.plan_view {
             glm::quat_identity()
         } else {
-            initial_rotation()
+            initial_rotation() * self.base
         };
         self.frame(scene, aspect);
     }

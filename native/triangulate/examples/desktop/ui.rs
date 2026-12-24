@@ -230,6 +230,8 @@ pub struct Tools {
     focus_mode: bool,
     last_tools: [bool; 4],
     pub updates_open: bool,
+    /// How this file stands before anyone chooses otherwise.
+    pub default_base: nalgebra_glm::Quat,
     /// The model has parts to select.
     pub assembly: bool,
     summary: Option<(usize, Summary)>,
@@ -309,6 +311,7 @@ impl Default for Tools {
             focus_mode: false,
             last_tools: [false; 4],
             updates_open: false,
+            default_base: super::axes::y_up(),
             assembly: false,
             summary: None,
             quad: false,
@@ -821,6 +824,13 @@ impl Tools {
         if let Some(scene) = scene.filter(|s| s.raster_size.is_none()) {
             let (redraw, plane) = self.selection.run(ctx, scene, camera, super::camera::aspect(size));
             changed |= redraw;
+            if let Some(change) = self.selection.orient.take() {
+                camera.base = super::axes::apply(change, &camera.base, &camera.rotation, self.default_base);
+                camera.rotation = camera.view("Isometric").unwrap();
+                self.frame(scene, camera, size);
+                changed = true;
+                ctx.request_repaint();
+            }
             if let Some(plane) = plane {
                 self.cancel_pending();
                 self.apply_plane(plane, scene, camera);
@@ -989,10 +999,17 @@ impl Tools {
                             let mut reframe = false;
                             for (label, _, _) in super::camera::VIEWS {
                                 if ui.button(label).clicked() {
-                                    camera.rotation = super::camera::view_rotation(label).unwrap();
+                                    camera.rotation = camera.view(label).unwrap();
                                     reframe = true;
                                     ui.close();
                                 }
+                            }
+                            if !scene.plan_view {
+                                ui.menu_button("Orientation", |ui| {
+                                    if let Some(change) = super::orientation::menu(ui, camera) {
+                                        self.selection.orient = Some(change);
+                                    }
+                                });
                             }
                             ui.separator();
                             if !scene.plan_view {
@@ -1092,7 +1109,8 @@ impl Tools {
             }
             let before = (camera.rotation, camera.zoom, camera.pan);
             if self.preferences.store.prefs().cube {
-                super::orientation::show(ctx, camera, scene);
+                let change = super::orientation::show(ctx, camera, scene);
+                self.selection.orient = change.or(self.selection.orient);
             }
             changed |= before != (camera.rotation, camera.zoom, camera.pan);
         }

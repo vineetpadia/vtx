@@ -24,6 +24,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. In models with subassemblies, whole assemblies separate first, then the parts inside them. Use **Assemble** to return them to their original positions.
 - **Parts:** click a component in the model to see its name, size, quantity and parent assembly, or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
 - **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
+- **Orientation:** if a model lies on its side, right-click a face and choose **Set as Top** or **Set as Front**, or right-click the view cube for Y up and Z up. VTX remembers the choice for each file.
 - **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
 - **Capture:** copy a clean viewport image or save a PNG from **Settings**. **Recent files** is in the same panel.
 - **Annotate:** add numbered pins, choose colors and callout shapes, and resolve or reopen notes. Save an editable `.vtx-markup.json` review, or export a PDF or annotated PNG.

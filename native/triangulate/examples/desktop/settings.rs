@@ -27,6 +27,9 @@ pub struct Preferences {
     pub orthographic: bool,
     #[serde(rename = "viewer.showViewCube")]
     pub cube: bool,
+    /// Written only when on: older versions reject settings they do not know.
+    #[serde(rename = "viewer.zUp", skip_serializing_if = "std::ops::Not::not")]
+    pub z_up: bool,
     #[serde(rename = "viewer.background")]
     pub background: Background,
     #[serde(rename = "measurement.snap")]
@@ -57,6 +60,7 @@ impl Default for Preferences {
             edges: true,
             orthographic: false,
             cube: true,
+            z_up: false,
             background: Background::Theme,
             snap: true,
             inches: false,

@@ -34,6 +34,7 @@ impl View {
         let old = &self.camera;
         let (on, axis, _, flip, normal) = self.section;
         if old.style != camera.style
+            || old.base != camera.base
             || old.edges != camera.edges
             || old.orthographic != camera.orthographic
             || old.legacy_explode != camera.legacy_explode

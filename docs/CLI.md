@@ -37,7 +37,7 @@ The first line of output is the `info` summary. A failed command prints `{"ok":f
 ## What the numbers mean
 
 - **Units:** every result has a `unit`. It is `mm` when the file declares its units, otherwise `model units`.
-- **Axes:** front is +Z, right is +X, top is +Y, whatever the author intended.
+- **Orientation:** `info` reports which model axes are `top` and `front`. These follow what was set in the viewer for that file, otherwise +Y and +Z, or +Z and -Y with **New models are Z up** in Settings. If a render shows the model on its side, add `--up z`. Coordinates always use the model's own axes.
 - **Parts:** numbers match the viewer. Names are assembly paths, such as `Gantry/B Drive/M5 1mm Shim`. A part or assembly name selects everything it matches.
 - **`holes`** reads STEP geometry, not the mesh. It lists complete cylinders only: fillets, partial arcs and countersink cones are left out, and a counterbored hole appears as two rows. `depth` is the length of the cylindrical wall.
 - **`distance` and `props`** use the display mesh, so curved surfaces are approximate. `props` assumes steel unless you pass `--density`.
