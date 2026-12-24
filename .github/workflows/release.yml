@@ -8,7 +8,7 @@ on:
       version:
         description: 'Release version (for example v0.1.0)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.3.0'
 
 permissions:
   contents: read
@@ -88,7 +88,7 @@ jobs:
       - name: Build desktop app
         run: >-
           cargo build --manifest-path native/Cargo.toml --locked --release
-          --target '${{ matrix.target }}' -p triangulate --features parallel,desktop --example vtx
+          --target '${{ matrix.target }}' -p triangulate --features parallel,packaged-desktop --example vtx
       - name: Verify real Windows update lifecycle
         if: runner.os == 'Windows'
         run: >-
@@ -98,7 +98,7 @@ jobs:
       - name: Collect dependency notices
         run: >-
           cargo metadata --manifest-path native/Cargo.toml --locked --format-version 1
-          --features triangulate/parallel,triangulate/desktop --filter-platform '${{ matrix.target }}'
+          --features triangulate/parallel,triangulate/packaged-desktop --filter-platform '${{ matrix.target }}'
           > dependencies.json
       - name: Package non-Windows download
         if: runner.os != 'Windows'

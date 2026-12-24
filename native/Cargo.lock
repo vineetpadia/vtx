@@ -3587,7 +3587,6 @@ dependencies = [
  "ifc-lite-processing",
  "image",
  "libdeflater",
- "libloading",
  "log",
  "memchr",
  "memmap2",

@@ -1,6 +1,6 @@
 # Benchmarks and technical notes
 
-VTX is a local 3D viewer. The standalone app opens STL, OBJ, PLY, glTF, GLB, FBX, STEP, 3MF, IFC, and SolidWorks display meshes and renders them directly on the GPU. An optional native extension adds IGES.
+VTX is a local 3D viewer. The standalone app opens STL, OBJ, PLY, glTF, GLB, FBX, STEP, 3MF, IFC, and SolidWorks display meshes and renders them directly on the GPU. Experimental builds open IGES, Parasolid and BREP through the standalone CAD importer, which converts them to GLB.
 
 ## Local SolidWorks and Explorer comparison, November 7, 2026
 
@@ -53,7 +53,7 @@ On Windows, run `native\target\release\examples\vtx.exe`. VTX uses Metal on macO
 
 Drop a model into the window, pass its path on the command line, or press **Ctrl+O** (**⌘O** on macOS). Drag to orbit, scroll to zoom, and press **R** to reset the camera. Press **I** for model details and import diagnostics. Keep glTF companion buffers and images relative to the model file. For textured OBJ, keep the MTL and images in the model folder or its subfolders. The viewer displays PLY vertex colors, STEP colors, supported SolidWorks saved RGB appearances, and OBJ, glTF, 3MF, and FBX colors and PNG/JPEG textures. It displays other imported meshes with geometric shading. See [SolidWorks appearance coverage](INSTALL.md#open-a-model) for remaining limitations.
 
-When VTX launches with a model, the import worker starts during GPU initialization and waits when it first needs the renderer. On Windows, IGES waits before loading the optional Open CASCADE DLLs because concurrent DLL loading increased startup time in the benchmark.
+When VTX launches with a model, the import worker starts during GPU initialization and waits when it first needs the renderer.
 
 Texture decoding can also start before the renderer is ready. VTX decodes one image at a time, checks its dimensions against the selected GPU, and uploads it before decoding another. Image decoding retains its 256 MiB allocation limit. OBJ prepares referenced textures before uploading geometry so that the first image can overlap GPU setup.
 
@@ -334,24 +334,7 @@ All worker counts produced the same 13,240 oriented triangles after sorting for 
 
 ## IGES
 
-The standalone viewer opens `.igs` and `.iges` through a native extension built against the [Open CASCADE Technology SDK](https://github.com/Open-Cascade-SAS/OCCT/releases). Install the SDK for your platform and use the matching C++ toolchain. The Windows build was tested with OCCT 7.9.3.
-
-```sh
-cmake -S native/iges_bridge -B native/target/iges_bridge -DCMAKE_PREFIX_PATH="/path/to/occt" -DCMAKE_BUILD_TYPE=Release
-cmake --build native/target/iges_bridge --config Release
-cmake --install native/target/iges_bridge --config Release --prefix "$PWD/native/target/release/examples"
-```
-
-On Windows, put the matching OCCT runtime DLLs and their dependencies beside the VTX executable. On Linux and macOS, the extension uses the SDK library path and can also find shared libraries placed beside it. The extension loads on the first IGES import. Set `VTX_IGES_DEFLECTION` to change the default linear deflection of 0.25. The importer includes free surfaces alongside solids, applies placements and face winding, and sends indexed triangles directly to the GPU. It displays surfaces with geometric shading. Wire-only geometry is outside this path.
-
-`STEPFLASH_PROFILE=1` reports library startup, read, shape transfer, meshing, and indexed extraction. The 38.5 MB Raspberry Pi export and the mixed solid/free-surface fixture matched direct OCCT output from the same SDK byte for byte, including triangle order and winding.
-
-| Median dependency startup through indexed mesh | Python worker | Standalone VTX |
-|---|---:|---:|
-| Mixed solid and free surface, 14 triangles | 425.35 ms | 29.34 ms |
-| Raspberry Pi, 130,285 triangles | 12.68 s | 10.06 s |
-
-The Core i9-12900K trials used the same files, deflection, and OCCT version 7.9.3 with a warm file cache. Each path used its own OCCT binary distribution. The medians cover 12 alternating fresh processes per path for the small file and five for the Pi. They exclude serialization and rendering. Pi mesh extraction fell from 1,184 ms to 5.6 ms. Shape transfer remains the largest stage. On the Pi, median peak working set was 611 MiB for the Python worker and 1,430 MiB for the native SDK path.
+The standalone viewer converts `.igs` and `.iges` with the [standalone CAD importer](../native/cad-importer/README.md) and displays the cached GLB.
 
 For IGES in the browser, install `cadquery-ocp==7.7.2` in the Python environment running VTX. The browser viewer exposes the linear meshing deflection and streams the indexed geometry through its worker.
 

@@ -22,7 +22,6 @@ pub struct Segment {
 pub struct Scene {
     pub segments: Vec<Segment>,
     pub curves: Vec<Curve>,
-    pub entities: usize,
     pub diagnostics: Vec<String>,
     pub issues: usize,
 }
@@ -638,7 +637,6 @@ pub fn load(path: &Path) -> Result<Scene> {
                 sweep: c.sweep,
             })
             .collect(),
-        entities: builder.entities,
         diagnostics,
         issues,
     })

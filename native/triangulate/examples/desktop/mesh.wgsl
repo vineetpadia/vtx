@@ -1,11 +1,15 @@
 override CLIPPING: bool = false;
 override PROJECTION: u32 = 0u;
+override PAINT: bool = false;
+override XRAY: bool = false;
 struct Camera {
     framing: vec4<f32>,
     rotation: vec4<f32>,
     view: vec4<f32>,
     viewport: vec4<f32>,
     clip_plane: vec4<f32>,
+    box_min: vec4<f32>, // w: slab thickness
+    box_max: vec4<f32>, // w: 0 plane, 1 slab, 2 box
 }
 
 struct Material {
@@ -43,9 +47,10 @@ fn project(world: vec3<f32>) -> VertexOut {
     let near = 0.05;
     let far = 100.0;
     var out: VertexOut;
-    out.clip = vec4(p.x * 1.85 / camera.view.x, p.y * 1.85,
-        far * (d - near) / (far - near) * 0.25, d * 0.25);
-    if PROJECTION==1u || (PROJECTION==2u && camera.viewport.z>0.5) {out.clip=vec4(p.x*1.85/camera.view.x,p.y*1.85,d/far,1.0);}
+    let ortho = PROJECTION == 1u || (PROJECTION == 2u && camera.viewport.z > 0.5);
+    let w = select(d * 0.25, 1.0, ortho);
+    let depth = select(far * (d - near) / (far - near) * 0.25, d / far, ortho);
+    out.clip = vec4(p.x * 1.85 / camera.view.x, p.y * 1.85, depth, w);
     out.eye = p;
     return out;
 }
@@ -58,7 +63,7 @@ fn base_material_color() -> vec4<f32> {
 }
 
 fn highlighted(color: vec3<f32>) -> vec3<f32> {
-    if camera.viewport.w > 0.5 {
+    if (u32(camera.viewport.w) & 1u) != 0u {
         return mix(color, vec3(0.012, 0.43, 0.81), 0.73);
     }
     return color;
@@ -78,7 +83,7 @@ fn mesh_line_vertex(a:vec3<f32>, b:vec3<f32>, ink:vec4<f32>, i:u32) -> VertexOut
     let cap=corner.x*2.0-1.0;
     out.clip=vec4(out.clip.xy+(normal*corner.y+tangent*cap)*2.5/size*out.clip.w,out.clip.zw);
     var color=ink.rgb;
-    if ink.a<0.5 {color=select(vec3(0.88,0.93,0.96),vec3(0.08,0.12,0.16),camera.view.z>0.5);}
+    if PAINT || ink.a<0.5 {color=select(vec3(0.88,0.93,0.96),vec3(0.08,0.12,0.16),camera.view.z>0.5);}
     else if camera.view.z>0.5 && dot(color,vec3(0.299,0.587,0.114))>0.65 {color*=0.55;}
     out.color=vec4(linear(color),1.0);
     out.uv=vec2(corner.x*line_length+cap*1.25,corner.y*1.25);
@@ -127,6 +132,23 @@ fn mesh_obj_vertex(corner: vec2<u32>) -> VertexOut {
     return out;
 }
 
+// Only styled draws bind the per-instance stream. Picking and normal
+// passes keep the original vertex format and the same alpha tests.
+fn painted(input: VertexOut, ink: vec4<f32>) -> VertexOut {
+    var out = input;
+    out.color = vec4(linear(ink.rgb), input.color.a);
+    return out;
+}
+@vertex fn painted_vertex(
+    @location(0) p: vec3<f32>, @location(1) x: vec4<f32>, @location(2) y: vec4<f32>,
+    @location(3) z: vec4<f32>, @builtin(vertex_index) i: u32, @location(6) ink: vec4<f32>,
+) -> VertexOut {
+    return painted(mesh_vertex(p, x, y, z, i), ink);
+}
+@vertex fn painted_obj(@location(0) c: vec2<u32>, @location(6) ink: vec4<f32>) -> VertexOut {
+    return painted(mesh_obj_vertex(c), ink);
+}
+
 fn shaded(input: VertexOut) -> vec4<f32> {
     clip_surface(input.eye);
     let n = normalize(cross(dpdx(input.eye), dpdy(input.eye)));
@@ -152,7 +174,8 @@ fn shaded(input: VertexOut) -> vec4<f32> {
         }
     }
     if color.a < material.flags.w { discard; }
-    return vec4(highlighted(color.rgb) * select(light, 1.0, material.flags.x > 1.5), color.a);
+    let rgb = select(color.rgb, input.color.rgb, PAINT);
+    return vec4(highlighted(rgb) * select(light, 1.0, material.flags.x > 1.5), color.a);
 }
 
 @fragment fn surface(input: VertexOut) -> @location(0) vec4<f32> {
@@ -166,7 +189,9 @@ struct TransparentOut {
 
 @fragment fn transparent_surface(input: VertexOut) -> TransparentOut {
     let color = shaded(input);
-    let alpha = clamp(color.a, 0.0, 1.0);
+    // Review transparency is independent of selection and material alpha.
+    let opacity = select(1.0, 0.28, (u32(camera.viewport.w) & 2u) != 0u);
+    let alpha = clamp(color.a, 0.0, 1.0) * opacity * select(1.0, 0.22, XRAY);
     // Weighted blended OIT: all layers contribute without triangle sorting.
     // Opaque depth still hides surfaces behind solid geometry.
     let weight = max(0.01, alpha * 8.0 + 0.01);
@@ -181,6 +206,12 @@ struct TransparentOut {
     return vec4(input.color.rgb, 1.0);
 }
 
+// Flat tint for the selected component where other geometry covers it.
+@fragment fn reveal(input: VertexOut) -> @location(0) vec4<f32> {
+    clip_surface(input.eye);
+    return vec4(0.012, 0.43, 0.81, 0.5);
+}
+
 @fragment fn geometry_normal(input: VertexOut) -> @location(0) vec4<f32> {
     if shaded(input).a < 0.001 { discard; }
     let n = normalize(cross(dpdx(input.eye), dpdy(input.eye)));
@@ -191,8 +222,19 @@ fn world_point(eye:vec3<f32>)->vec3<f32>{
     let p=eye/camera.framing.w;let q=vec4(-camera.rotation.xyz,camera.rotation.w);
     return p+2.0*cross(q.xyz,cross(q.xyz,p)+q.w*p)+camera.framing.xyz;
 }
-fn clip_surface(eye:vec3<f32>){
-    if CLIPPING && dot(camera.clip_plane.xyz,camera.clip_plane.xyz)>0.5 && dot(camera.clip_plane.xyz,world_point(eye))>camera.clip_plane.w {discard;}
+fn clip_surface(eye: vec3<f32>) {
+    if CLIPPING && dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.5 {
+        let p = world_point(eye);
+        let along = dot(camera.clip_plane.xyz, p);
+        if along > camera.clip_plane.w { discard; }
+        if camera.box_max.w == 1.0 && camera.clip_plane.w - along > camera.box_min.w { discard; }
+        if camera.box_max.w == 2.0 {
+            // Fitted limits often coincide with entire flat faces. Allow for
+            // roundoff in the interpolated eye -> world reconstruction.
+            let tolerance = 1e-6 * (vec3(length(eye) / camera.framing.w) + abs(p));
+            if any(p < camera.box_min.xyz - tolerance) || any(p > camera.box_max.xyz + tolerance) { discard; }
+        }
+    }
 }
 
 @fragment fn section_mask(input: VertexOut) -> @location(0) vec4<f32> {

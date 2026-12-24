@@ -1,7 +1,6 @@
 use clap::{Arg, App};
 
-use triangulate::triangulate::triangulate;
-use step::step_file::StepFile;
+use triangulate::triangulate::triangulate_step;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -22,24 +21,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = matches.value_of("input")
         .expect("Could not get input file");
 
-    let start = std::time::SystemTime::now();
+    let start = std::time::Instant::now();
     let data = std::fs::read(input)?;
-    let flat = StepFile::strip_flatten(&data);
-    let entities = StepFile::parse(&flat);
-    let end = std::time::SystemTime::now();
-    let since_the_epoch = end.duration_since(start)
-        .expect("Time went backwards");
-    println!("Loaded + parsed in {:?}", since_the_epoch);
-
-    let start = std::time::SystemTime::now();
-    let tri = triangulate(&entities);
-    let end = std::time::SystemTime::now();
-    let since_the_epoch = end.duration_since(start)
-        .expect("Time went backwards");
-    println!("Triangulated in {:?}", since_the_epoch);
+    let read = start.elapsed();
+    let result = triangulate_step(data);
+    let [flatten, parse, mesh] = result.phases;
+    println!("Loaded + parsed in {:?}", read + flatten + parse);
+    println!("Triangulated in {:?}", mesh);
 
     if let Some(o) = matches.value_of("output") {
-        tri.0.save_stl(o)?;
+        result.mesh.save_stl(o)?;
     }
 
     Ok(())

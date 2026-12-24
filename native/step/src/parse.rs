@@ -41,7 +41,7 @@ pub(crate) trait Parse<'a> {
 }
 
 impl Parse<'_> for f64 {
-    fn parse(s: &str) -> IResult<Self> {
+    fn parse(s: &str) -> IResult<'_, Self> {
         match fast_float::parse_partial::<f64, _>(s) {
             Err(_) => nom_err(s, ErrorKind::Float),
             Ok((x, n)) => Ok((&s[n..], x)),
@@ -50,7 +50,7 @@ impl Parse<'_> for f64 {
 }
 
 impl Parse<'_> for i64 {
-    fn parse(s: &str) -> IResult<Self> {
+    fn parse(s: &str) -> IResult<'_, Self> {
         map_res(tuple((opt(char('-')), digit1)),
             |(sign, digits)| -> Result<i64, <i64 as std::str::FromStr>::Err> {
                 let num = str::parse::<i64>(digits)?;
@@ -131,7 +131,7 @@ impl<'a> Parse<'a> for bool {
     }
 }
 impl<'a, T> Parse<'a> for Id<T> {
-    fn parse(s: &str) -> IResult<Self> {
+    fn parse(s: &'a str) -> IResult<'a, Self> {
         alt((
             map_res(
                 preceded(char('#'), digit1),
@@ -158,7 +158,7 @@ impl<'a, T: ParseFromChunks<'a>> Parse<'a> for T {
 // optionally followed by a comma
 pub struct Derived;
 impl<'a> Parse<'a> for Derived {
-    fn parse(s: &str) -> IResult<Self> {
+    fn parse(s: &'a str) -> IResult<'a, Self> {
         map(char('*'), |_| Derived)(s)
     }
 }
@@ -190,7 +190,7 @@ pub(crate) fn param_from_chunks<'a, T: Parse<'a>>(
     Ok((check_str(s, i, strs), out))
 }
 
-pub(crate) fn parse_enum_tag(s: &str) -> IResult<&str> {
+pub(crate) fn parse_enum_tag(s: &str) -> IResult<'_, &str> {
     delimited(char('.'),
               nom::bytes::complete::take_while(
                   |c: char| c == '_' ||
@@ -201,23 +201,23 @@ pub(crate) fn parse_enum_tag(s: &str) -> IResult<&str> {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-pub(crate) fn split_entity_decl(s: &[u8]) -> IResult<Id<()>> {
+pub(crate) fn split_entity_decl(s: &[u8]) -> IResult<'_, Id<()>> {
     let s = std::str::from_utf8(s).map_err(|_| nom::Err::Error(Error::new("", ErrorKind::Escaped)))?;
     Id::<()>::parse(s)
 }
 
-pub(crate) fn decode_entity(s: &str) -> IResult<Entity> {
+pub(crate) fn decode_entity(s: &str) -> IResult<'_, Entity<'_>> {
     preceded(char('='), Entity::parse)(s)
 }
 
 #[cfg(test)]
-fn parse_entity_decl(s: &[u8]) -> IResult<(usize, Entity)> {
+fn parse_entity_decl(s: &[u8]) -> IResult<'_, (usize, Entity<'_>)> {
     let (body, id) = split_entity_decl(s)?;
     let (rest, entity) = decode_entity(body)?;
     Ok((rest, (id.0, entity)))
 }
 
-pub(crate) fn parse_complex_mapping(s: &str) -> IResult<Entity> {
+pub(crate) fn parse_complex_mapping(s: &str) -> IResult<'_, Entity<'_>> {
     // We'll maintain a map from sub-entity name to its argument string, then
     // use this map to figure out the tree and construct it.
     let mut subentities: HashMap<&str, &str> = HashMap::new();

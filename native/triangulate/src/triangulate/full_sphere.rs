@@ -18,7 +18,6 @@ pub(super) fn append(mesh: &mut Mesh, center: DVec3, radius: f64, outward: bool)
     let mut vertex = |unit: DVec3| {
         mesh.verts.push(mesh::Vertex {
             pos: center + unit * radius,
-            norm: if outward { unit } else { -unit },
             color: DVec3::zeros(),
         });
     };

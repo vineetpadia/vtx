@@ -251,6 +251,8 @@ pub struct Model {
     pub positions: Vec<Point>,
     pub colors: Option<Vec<Color>>,
     pub triangles: Vec<Triangle>,
+    // Only compare emits the splat warning, including in desktop-feature builds.
+    #[cfg_attr(feature = "desktop", allow(dead_code))]
     pub gaussian: bool,
 }
 

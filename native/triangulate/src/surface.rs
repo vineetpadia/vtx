@@ -256,8 +256,6 @@ impl Surface {
         for v in verts {
             // Project to the 2D subspace for triangulation
             let proj = self.lower(v.pos)?;
-            // Update the surface normal
-            v.norm = self.normal(v.pos, proj);
             pts.push((proj.x, proj.y));
         }
         // If this is a BSpline surface, calculate an aspect ratio based on the
@@ -355,61 +353,10 @@ impl Surface {
                     pts.push((u, v));
                     verts.push(Vertex {
                         pos,
-                        norm: self.normal(pos, uv),
                         color: DVec3::new(0.0, 0.0, 0.0),
                     });
                 }
             }
-        }
-    }
-
-    fn surf_normal<const N: usize>(uv: DVec2, surf: &SampledSurface<N>) -> DVec3
-        where NDBSplineSurface<N>: AbstractSurface
-    {
-        // Calculate first order derivs, then cross them to get normal
-        let derivs = surf.surf.derivs::<1>(uv);
-        let n = derivs[1][0].cross(&derivs[0][1]);
-        n.normalize()
-    }
-
-    // Calculate the surface normal, using either the 3D or 2D position
-    pub fn normal(&self, p: DVec3, uv: DVec2) -> DVec3 {
-        match self {
-            Surface::Plane { normal, .. } => *normal,
-            Surface::Cone { mat, mat_i, angle, .. } => {
-                // Project into CONE SPACE
-                let pos = mat_i * DVec4::new(p.x, p.y, p.z, 1.0);
-                let xy = if pos.xy().norm() > std::f64::EPSILON {
-                    pos.xy().normalize()
-                } else {
-                    return DVec3::zeros();
-                };
-                let normal = DVec4::new(xy.x * angle.cos(),
-                                        xy.y * angle.cos(), -angle.sin(), 0.0);
-                // Deproject back into world space
-                (mat * normal).xyz()
-            }
-            Surface::Sphere { location, .. } => (p - location).normalize(),
-            Surface::Cylinder { mat, mat_i, .. } => {
-                // Project the point onto the axis
-                let proj = mat_i * DVec4::new(p.x, p.y, p.z, 1.0);
-
-                // Then the normal is just pointing along that direction
-                // (same hack as below)
-                let norm = DVec3::new(proj.x, proj.y, 0.0).normalize();
-                (mat * norm.to_homogeneous()).xyz()
-            },
-            Surface::BSpline(surf) => Self::surf_normal(uv, surf),
-            Surface::NURBS(surf) => Self::surf_normal(uv, surf),
-            Surface::Torus { mat, mat_i, major_radius, .. } => {
-                let p = (*mat_i * DVec4::new(p.x, p.y, p.z, 1.0)).xyz();
-                let major_angle = p.y.atan2(p.z);
-
-                let z = DVec3::new(0.0, major_angle.sin(), major_angle.cos()) * *major_radius;
-                let norm = (p - z).normalize();
-
-                (mat * norm.to_homogeneous()).xyz()
-            },
         }
     }
 }

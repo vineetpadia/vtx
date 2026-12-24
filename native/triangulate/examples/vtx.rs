@@ -5,7 +5,6 @@ mod dxf_drawing;
 mod fbx_mesh;
 mod gltf_mesh;
 mod ifc_mesh;
-mod iges;
 mod obj;
 mod ply;
 mod solidworks;

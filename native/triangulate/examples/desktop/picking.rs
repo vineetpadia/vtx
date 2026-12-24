@@ -1,57 +1,100 @@
 //! On-demand, asynchronous surface picking. No CPU mesh copy or startup index.
-use super::{model::Scene, render::Renderer, Result};
-use std::convert::TryInto;
-pub struct Pending {
-    buffer: wgpu::Buffer,
-    receive: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+use super::{
+    model::Scene,
+    render::{Renderer, DEPTH, LINE, MESH, OBJ},
+    Result,
+};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub point: [f32; 3],
+    pub component: Option<usize>,
+    pub normal: Option<[f32; 3]>,
 }
+
+// Two RGBA32Uint pixels: world point + one-based part, world normal + instance.
+// Keep IDs integer throughout, including for draws with nonzero firstInstance.
+struct PixelPair {
+    point: [f32; 3],
+    part: u32,
+    normal: [f32; 3],
+    instance: u32,
+}
+
+pub struct Pending(super::readback::Readback);
 impl Pending {
+    fn poll_pixels(&self, device: &wgpu::Device) -> Result<Option<Option<PixelPair>>> {
+        Ok(self.0.try_take(device)?.map(|bytes| {
+            let [x, y, z, part, nx, ny, nz, instance]: [u32; 8] = bytemuck::pod_read_unaligned(&bytes);
+            let pair = PixelPair {
+                point: [x, y, z].map(f32::from_bits),
+                part,
+                normal: [nx, ny, nz].map(f32::from_bits),
+                instance,
+            };
+            (pair.part != 0 && pair.point.iter().all(|v| v.is_finite())).then_some(pair)
+        }))
+    }
+
+    #[cfg(any(test, not(feature = "packaged-desktop")))]
     pub fn poll(&self, device: &wgpu::Device) -> Result<Option<Option<[f32; 3]>>> {
-        device.poll(wgpu::PollType::Poll)?;
-        match self.receive.try_recv() {
-            Ok(status) => {
-                status?;
-                let view = self.buffer.slice(..).get_mapped_range();
-                let values: Vec<f32> = view[..16]
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect();
-                let point = (values[3] > 0.5 && values[..3].iter().all(|v| v.is_finite()))
-                    .then(|| [values[0], values[1], values[2]]);
-                drop(view);
-                self.buffer.unmap();
-                Ok(Some(point))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.poll_pixels(device)?.map(|hit| hit.map(|p| p.point)))
+    }
+
+    /// Like `poll`, consumes the result once ready. Use the scene passed to `begin`.
+    pub fn poll_hit(&self, device: &wgpu::Device, scene: &Scene) -> Result<Option<Option<Hit>>> {
+        Ok(self.poll_pixels(device)?.map(|hit| {
+            hit.map(|p| {
+                let component = scene.parts.get((p.part - 1) as usize)
+                    .and_then(|part| part.instances.as_ref())
+                    .and_then(|instances| instances.components.get(p.instance as usize))
+                    .copied();
+                let normal = (p.normal != [0.; 3] && p.normal.iter().all(|v| v.is_finite()))
+                    .then_some(p.normal);
+                Hit { point: p.point, component, normal }
+            })
+        }))
     }
 }
+struct PartBindings {
+    capacity: usize,
+    group: wgpu::BindGroup,
+}
+
 pub struct Picker {
     triangles: wgpu::RenderPipeline,
     points: wgpu::RenderPipeline,
     obj: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    settings: wgpu::BindGroupLayout,
+    pointer: wgpu::Buffer,
+    stride: u32,
+    bindings: Mutex<Option<PartBindings>>,
+    targets: [wgpu::Texture; 2],
+    views: [wgpu::TextureView; 2],
     image: wgpu::Texture,
     depth: wgpu::TextureView,
 }
 impl Picker {
     pub fn new(renderer: &Renderer) -> Self {
         let device = &renderer.uploader.device;
+        let uniform = |binding, visibility, has_dynamic_offset, size| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset,
+                min_binding_size: wgpu::BufferSize::new(size),
+            },
+            count: None,
+        };
         let settings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("VTX pick position"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            label: Some("VTX pick settings"),
+            entries: &[
+                uniform(0, wgpu::ShaderStages::VERTEX, false, 16),
+                uniform(1, wgpu::ShaderStages::FRAGMENT, true, 4),
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("VTX surface pick"),
@@ -91,7 +134,7 @@ impl Picker {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24PlusStencil8,
+                    format: DEPTH,
                     depth_write_enabled: true,
                     depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: Default::default(),
@@ -105,99 +148,112 @@ impl Picker {
                         constants: &[("CLIPPING", 1.), ("PROJECTION", 2.)],
                         ..Default::default()
                     },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
+                    targets: &[0, 1].map(|_| Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba32Uint,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    })),
                 }),
                 multiview: None,
                 cache: None,
             })
         };
-        let mesh = [
-            wgpu::VertexBufferLayout {
-                array_stride: 12,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3],
-            },
-            wgpu::VertexBufferLayout {
-                array_stride: 48,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![1=>Float32x4,2=>Float32x4,3=>Float32x4],
-            },
-        ];
         let triangles = pipeline(
             "pick_vertex",
             "pick_surface",
             wgpu::PrimitiveTopology::TriangleList,
-            &mesh,
+            &MESH,
         );
         let points = pipeline(
             "pick_vertex",
             "pick_point",
             wgpu::PrimitiveTopology::PointList,
-            &mesh,
+            &MESH,
         );
         let obj = pipeline(
             "pick_obj",
             "pick_surface",
             wgpu::PrimitiveTopology::TriangleList,
-            &[wgpu::VertexBufferLayout {
-                array_stride: 8,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0=>Uint32x2],
-            }],
+            &OBJ,
         );
         let lines = pipeline(
             "pick_line",
             "pick_stroke",
             wgpu::PrimitiveTopology::TriangleList,
-            &[wgpu::VertexBufferLayout {
-                array_stride: 28,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3,4=>Float32x3,5=>Unorm8x4],
-            }],
+            &LINE,
         );
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &settings,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
-        let image = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = |width, usage| device.create_texture(&wgpu::TextureDescriptor {
             label: Some("VTX one-pixel surface pick"),
             size: wgpu::Extent3d {
-                width: 1,
+                width,
                 height: 1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: usage | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
+        let targets = [0, 1].map(|_| texture(1, wgpu::TextureUsages::RENDER_ATTACHMENT));
         Self {
             triangles,
             points,
             obj,
             lines,
-            uniform,
-            group,
-            image,
+            settings,
+            pointer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("VTX pick pointer"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            stride: 4u32.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment),
+            bindings: Mutex::new(None),
+            views: targets.each_ref().map(|t| t.create_view(&Default::default())),
+            targets,
+            image: texture(2, wgpu::TextureUsages::COPY_DST),
             depth: renderer.depth(1, 1),
         }
     }
+
+    // IDs depend only on part order, so a smaller or replacement scene can reuse the prefix.
+    fn part_bindings(&self, device: &wgpu::Device, capacity: usize) -> PartBindings {
+        let ids = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VTX pick parts"),
+            size: capacity as u64 * u64::from(self.stride),
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let mut data = ids.slice(..).get_mapped_range_mut();
+            for (index, slot) in data.chunks_exact_mut(self.stride as usize).enumerate() {
+                slot[..4].copy_from_slice(&(index as u32 + 1).to_ne_bytes());
+            }
+        }
+        ids.unmap();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("VTX pick settings"),
+            layout: &self.settings,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.pointer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &ids,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(4),
+                    }),
+                },
+            ],
+        });
+        PartBindings { capacity, group }
+    }
+
     pub fn begin(
         &self,
         renderer: &Renderer,
@@ -207,30 +263,34 @@ impl Picker {
     ) -> Pending {
         let device = &renderer.uploader.device;
         let queue = &renderer.uploader.queue;
-        queue.write_buffer(
-            &self.uniform,
-            0,
-            bytemuck::cast_slice(&[
-                (at[0] as f32 + 0.5) / size[0] as f32 * 2. - 1.,
-                1. - (at[1] as f32 + 0.5) / size[1] as f32 * 2.,
-                size[0] as f32,
-                size[1] as f32,
-            ]),
-        );
+        // Keep pointer writes ordered with their submissions even for concurrent callers.
+        // Readback::texture submits before returning; pending maps never hold this lock.
+        let mut cache = self.bindings.lock().unwrap();
+        let count = scene.parts.len().max(1);
+        if cache.as_ref().is_none_or(|entry| entry.capacity < count) {
+            *cache = Some(self.part_bindings(device, count));
+        }
+        let group = &cache.as_ref().unwrap().group;
+        let position = [
+            (at[0] as f32 + 0.5) / size[0] as f32 * 2. - 1.,
+            1. - (at[1] as f32 + 0.5) / size[1] as f32 * 2.,
+            size[0] as f32,
+            size[1] as f32,
+        ];
+        queue.write_buffer(&self.pointer, 0, bytemuck::bytes_of(&position));
         let mut encoder = device.create_command_encoder(&Default::default());
-        let view = self.image.create_view(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("VTX surface query"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                color_attachments: &self.views.each_ref().map(|view| Some(wgpu::RenderPassColorAttachment {
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                })),
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(wgpu::Operations {
@@ -242,14 +302,17 @@ impl Picker {
                 ..Default::default()
             });
             pass.set_bind_group(0, &renderer.camera_group, &[]);
-            pass.set_bind_group(2, &self.group, &[]);
             let review = scene.parts_review.state();
+            let frame = renderer.visibility.borrow();
+            let visibility = frame.matches(scene).then_some(&*frame);
             for (part_index, part) in scene.parts.iter().enumerate() {
-                let batches = review.batches(part_index);
+                let batches = visibility.and_then(|v| v.batches(part_index))
+                    .or_else(|| review.batches(part_index));
                 if batches.is_some_and(<[_]>::is_empty) {
                     continue;
                 }
                 pass.set_bind_group(1, &part.material, &[]);
+                pass.set_bind_group(2, group, &[part_index as u32 * self.stride]);
                 pass.set_vertex_buffer(0, part.positions.slice(..));
                 pass.set_pipeline(if part.lines {
                     &self.lines
@@ -287,36 +350,13 @@ impl Picker {
                 }
             }
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("VTX picked point"),
-            size: 256,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            self.image.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
-                },
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-        Pending { buffer, receive }
+        // Pack both attachments into one row for a single asynchronous map.
+        for (x, target) in self.targets.iter().enumerate() {
+            let mut dst = self.image.as_image_copy();
+            dst.origin.x = x as u32;
+            encoder.copy_texture_to_texture(target.as_image_copy(), dst, target.size());
+        }
+        Pending(super::readback::Readback::texture(device, queue, encoder, &self.image))
     }
 }
 

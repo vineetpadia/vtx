@@ -1,3 +1,4 @@
+pub mod analytic;
 pub mod mesh;
 pub mod stats;
 pub mod surface;
@@ -6,6 +7,12 @@ pub mod curve;
 
 #[derive(thiserror::Error, Debug, Eq, PartialEq)]
 pub enum Error {
+    #[error("Missing or unsupported advanced face")]
+    MissingAdvancedFace,
+
+    #[error("Non-finite position while tessellating a face")]
+    InvalidFacePosition,
+
     #[error("Could not lower point to 2D for triangulation")]
     CouldNotLower,
 

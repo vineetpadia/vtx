@@ -4,7 +4,6 @@ use nalgebra_glm::{DVec3, U32Vec3};
 #[derive(Copy, Clone, Debug)]
 pub struct Vertex {
     pub pos: DVec3,
-    pub norm: DVec3,
     pub color: DVec3,
 }
 #[derive(Copy, Clone, Debug)]
@@ -19,11 +18,16 @@ pub struct Mesh {
     pub has_colors: bool,
     /// Contiguous vertex and triangle ranges for each placed STEP body.
     pub bodies: Vec<PlacedBody>,
+    pub(crate) traces: Vec<crate::analytic::Trace>,
 }
 
 pub struct PlacedBody {
     pub entity: usize,
+    /// Slash-separated product path, or the solid's own label outside an assembly.
+    pub name: String,
     pub placement: usize,
+    /// Present only for callers opting into STEP measurement metadata.
+    pub analytic: Option<std::sync::Arc<crate::analytic::Placement>>,
     pub vertices: std::ops::Range<usize>,
     pub triangles: std::ops::Range<usize>,
 }
@@ -39,6 +43,7 @@ impl Mesh {
             body.triangles = body.triangles.start + dt..body.triangles.end + dt;
             body
         }));
+        a.traces.extend(b.traces);
         a.verts.extend(b.verts);
         a.triangles.extend(b.triangles.into_iter()
             .map(|t| Triangle { verts: t.verts.add_scalar(dv) }));

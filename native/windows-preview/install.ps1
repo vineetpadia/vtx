@@ -142,7 +142,10 @@ $values += @(
     @{Path=$capabilities; Name='ApplicationIcon'; Installed=$icon},
     @{Path='Software\RegisteredApplications'; Name='VTX'; Installed=$capabilities}
 )
-foreach ($extension in @('.sldprt','.sldasm','.step','.stp','.p21','.stl','.obj','.ply','.glb','.gltf','.fbx','.3mf','.ifc','.ifczip','.dxf')) {
+# The viewer lists the types it opens (model::FORMATS without the optional CAD importer's).
+$openWithTypes = @(& $viewer --open-with-types | Write-Output)
+if ($openWithTypes.Count -eq 0 -or @($openWithTypes | Where-Object { $_ -cnotmatch '^\.[a-z0-9_]+$' }).Count) { throw 'VTX.exe did not list its file types. Rebuild the preview package.' }
+foreach ($extension in $openWithTypes) {
     $values += @{Path="$application\SupportedTypes"; Name=$extension; Installed=''}
     $values += @{Path="Software\Classes\$extension\OpenWithProgids"; Name=$progId; Installed=''}
     $values += @{Path="$capabilities\FileAssociations"; Name=$extension; Installed=$progId}

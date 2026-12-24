@@ -13,6 +13,23 @@ cargo build --manifest-path native/Cargo.toml --locked --release -p triangulate 
 
 Windows executable: `native\target\release\examples\vtx.exe`.
 
+The standard `parallel,desktop` build above includes developer probes. Packaging workflows use `parallel,packaged-desktop`, omitting `--ui-check` and `--bench-stability` while retaining `--check`, `--bench-open`, file previews and updater checks. No binary or version tag is published by the desktop regression workflow.
+
+### Desktop regression checks
+
+From the repository root on Windows, after the developer release build:
+
+```powershell
+python scripts/test_desktop_regressions.py --require-pil --work "$env:TEMP\vtx-checks"
+$env:VTX_TAB_STRESS = '1'
+cargo test --manifest-path native/Cargo.toml --locked --release -p triangulate --features parallel,desktop --example vtx desktop::workspace_test::independent_document_tabs -- --ignored --exact --nocapture
+Remove-Item Env:VTX_TAB_STRESS
+```
+
+The first command requires Pillow for image comparisons. Add `--before PATH_TO_PREVIOUS_DEVELOPER_BUILD --budget-pct 25` for an optional timing budget. The second command exercises 100 open, switch and close cycles on an invisible GPU window and reports process private memory, not VRAM. Without `VTX_TAB_STRESS`, the ignored test checks tab isolation, compare modes, undo and hot session restoration instead.
+
+Use `vtx --ui-check ASSEMBLY.step OUTPUT.png culling` to compare a zoomed render and pick with and without frustum rejection. `feature-cache` checks isolation, explode and restored feature identity. Both require a suitable assembly. Set `STEPFLASH_PROFILE=1` to log STEP cache hits and lookup times. Bump the `VTX-STEP-` codec tag in `step_cache.rs` when import semantics or binary layout change.
+
 VTX uses Metal on Mac, Vulkan on Linux, and Vulkan with a Direct3D 12 fallback on Windows. `WGPU_BACKEND=dx12` selects Direct3D 12 on Windows. For GPU checks and diagnostic timings, use `vtx --check MODEL [SCREENSHOT.png]`.
 
 ## Release packages
@@ -26,18 +43,6 @@ Updates default to public `vineetpadia/vtx` releases, with no GitHub CLI, login,
 `vtx --update-smoke LOCAL_FEED [--apply]` is an explicit Windows lifecycle diagnostic; `--update-smoke --github` checks the compiled GitHub source with the same authentication/download code. Tests must use isolated roots and packages. Automatic checks start only after first presentation and apply only on graceful exit of the last instance of that exact main executable. The independent Explorer worker is excluded. Fast installer hooks register Open-with commands and restore only their owned values on uninstall, without writing extension defaults, UserChoice or preview-handler registration.
 
 Windows builds include the C runtime statically. Mac builds are app bundles with an ad hoc signature; distribution signing and notarization require an Apple Developer identity. Linux builds use Ubuntu 22.04 as their base. Packages include third-party notices and dependency license files. The release workflow's packaging helper is `scripts/package_release.py`.
-
-## Optional IGES extension
-
-Install the Open CASCADE SDK and build the bridge with the matching C++ toolchain:
-
-```sh
-cmake -S native/iges_bridge -B native/target/iges_bridge -DCMAKE_PREFIX_PATH=/path/to/occt -DCMAKE_BUILD_TYPE=Release
-cmake --build native/target/iges_bridge --config Release
-cmake --install native/target/iges_bridge --config Release --prefix "$PWD/native/target/release/examples"
-```
-
-Place the SDK's runtime libraries beside the executable or on the platform's library path. Windows was tested with OCCT 7.9.3. `VTX_IGES_DEFLECTION` changes the default linear deflection of 0.25.
 
 ## Browser viewer
 
