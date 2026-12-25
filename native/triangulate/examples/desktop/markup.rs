@@ -306,6 +306,7 @@ pub struct Markup {
     saved_views: Vec<SavedView>,
     view_name: String,
     reveal_note: bool,
+    focus_text: bool,
     selected: Option<usize>,
     // A selected draft edits that note in place; an unselected draft is new.
     draft: Option<Note>,
@@ -447,10 +448,20 @@ impl Markup {
             });
             self.selected = None;
             self.placing = false;
+            self.focus_text = true;
             self.message.clear();
         } else {
             self.message = "Click a visible surface to place the note.".into();
         }
+    }
+
+    /// Start a note at a chosen point, ready for typing.
+    pub fn note_at(&mut self, point: [f32; 3], camera: &Camera, scene: &Scene) {
+        if self.draft.is_none() {
+            self.placing = true;
+            self.picked(Some(point), camera, scene);
+        }
+        self.focus_text = self.draft.is_some();
     }
 
     fn add_draft(&mut self) -> Option<View> {

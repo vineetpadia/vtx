@@ -13,23 +13,24 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 ## Features
 
 - **Tabs and comparison:** open up to six models in one window. With two or more tabs, **Compare** offers synchronized side-by-side views, overlay and rendered-image differences. This is a visual check, not a CAD geometry diff.
-- **Review history:** undo or redo camera, section, visibility, annotation and pin edits per document. **Views → Saved views** stores named inspection states.
+- **Review history:** undo or redo camera, section, visibility, annotation and pin edits per document. **⋯ → Saved views** stores named inspection states.
 - **Click to inspect:** click a hole, edge or face to see its size, along with the part's dimensions, weight and quantity. **Ctrl-click** a second one for the distance or angle between them.
-- **Measure:** click two faces for plane separation or angle, or select points, edges, curves and holes. Pin on-model dimensions from History and save them with **Annotate → Save as**.
-- **Analyze:** inspect mesh health, sample wall thickness, check component clearance and compare surfaces against a second open revision. Export CSV results. See [analysis scope and accuracy](docs/INSTALL.md#analyze-geometry).
+- **Measure:** click two holes, edges or faces, or switch to points and angles. Pin dimensions to the model.
+- **Find:** press Ctrl+F and type; every matching part lights up in the model, and Enter steps through them.
+- **Check the model:** inspect mesh health, sample wall thickness, check component clearance and compare surfaces against a second open revision. Export CSV results. See [analysis scope and accuracy](docs/INSTALL.md#analyze-geometry).
 - **STEP measurements:** recognized edges and planar faces use original analytic geometry when the match is unambiguous. Measure identifies the source or fallback used.
 - **Properties:** inspect bounding dimensions, draw a bounding box, and calculate mesh surface area, volume, centroid and density-based mass for the whole model or a selected component.
-- **Inspector:** the resizable left panel groups **Parts → Explode** and **Analyze → Properties**. Opening, resizing or closing it keeps the camera fixed. Press **F11** for a distraction-free view, then **F11** or **Esc** to return.
-- **Section:** slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
+- **Quiet interface:** tools open as a small strip over the model, and results appear on a card. The side panel holds only the parts list and settings. Press **F11** for a distraction-free view, then **F11** or **Esc** to return.
+- **Section:** click a hole, then **Section**, to cut exactly through it; or slice along a picked face or X, Y, or Z with hatched, body-colored cut faces. Drag the on-model handle, hold Shift for fine adjustments, or double-click it to center the cut.
 - **Four views:** press **4** for Top, 3D, Front and Right together, at one shared scale. Section, explode and selection apply to all four.
 - **Explode** separates assembly components with a slider and uses their geometry to choose paths and spacing. In models with subassemblies, whole assemblies separate first, then the parts inside them. Use **Assemble** to return them to their original positions.
-- **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Parts → Bill of materials** exports component counts as CSV.
+- **Parts:** click a component in the model or search the assembly tree. Right-click to isolate, hide, make transparent, or zoom to a selection. **Share → Bill of materials** exports component counts as CSV.
 - **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
 - **Orientation:** if a model lies on its side, right-click a face and choose **Set as Top** or **Set as Front**, or right-click the view cube for Y up and Z up. VTX remembers the choice for each file.
-- **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
-- **Capture:** copy a clean viewport image or save a PNG from **Settings**. **Recent files** is in the same panel.
-- **Annotate:** add numbered pins, choose colors and callout shapes, and resolve or reopen notes. Save an editable `.vtx-markup.json` review, or export a PDF or annotated PNG.
-- **File review** reloads the current model while keeping your view. Enable auto-reload or browse neighboring files from the toolbar menu.
+- **Settings:** switch to dark mode and customize the viewer in **⋯ → Settings** or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
+- **Capture:** copy a clean viewport image or save a PNG from **Share**.
+- **Notes:** right-click a face and choose **Note** to add a numbered pin, choose colors and callout shapes, and resolve or reopen notes. Save an editable `.vtx-markup.json` review, or export a PDF or annotated PNG.
+- **File review** reloads the current model while keeping your view. Enable auto-reload or browse neighboring files from the file menu.
 - **Display modes:** original colors, monochrome, component colors and X-ray. Use a single section with caps or an uncapped slab or box.
 - **Familiar navigation:** SolidWorks-style mouse controls and zoom toward the pointer.
 - **3D models and 2D drawings:** SolidWorks, STEP, STL, OBJ, PLY, glTF/GLB, FBX, 3MF, IFC, and DXF. IGES through an optional extension.
@@ -55,7 +56,7 @@ Openly licensed examples: [model sources and credits](docs/media/SOURCES.md). Vi
 
 ## Controls
 
-Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click a hole, edge or face to see its size, and **Ctrl-click** another to measure between them. **M** opens the point and angle tools. **Esc** clears tools.
+Drop a file or press **Ctrl+O** (**⌘O** on Mac). **Middle-drag** rotates, **Ctrl+middle-drag** pans, **scroll** zooms, and **F** fits the selected component or the whole view. Click a hole, edge or face to see its size, and **Ctrl-click** another to measure between them. **M** measures between two clicks. **Esc** clears tools.
 
 [Build from source](docs/DEVELOPMENT.md) · [Benchmarks](docs/BENCHMARKS.md) · [Release notes](docs/RELEASE_NOTES.md) · [Explorer preview setup](native/windows-preview/README.md)
 

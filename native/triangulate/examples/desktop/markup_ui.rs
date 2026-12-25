@@ -149,7 +149,7 @@ impl Markup {
             ui.separator();
             let editing = self.selected.is_some();
             let label = ui.strong(if editing { "Edit note" } else { "New note" });
-            editor(ui, draft, label.id);
+            let entered = editor(ui, draft, label.id, std::mem::take(&mut self.focus_text));
             let mut cancel = false;
             let apply = ui
                 .horizontal(|ui| {
@@ -163,7 +163,7 @@ impl Markup {
                     apply
                 })
                 .inner;
-            if apply {
+            if apply || entered {
                 let _ = self.add_draft();
             } else if cancel {
                 self.draft = None;
@@ -263,15 +263,23 @@ impl Markup {
     }
 }
 
-fn editor(ui: &mut Ui, draft: &mut Note, label: egui::Id) {
-    ui.add(
+/// Returns whether Enter finished the note; Shift+Enter starts a new line.
+fn editor(ui: &mut Ui, draft: &mut Note, label: egui::Id, focus: bool) -> bool {
+    let text = ui.add(
         egui::TextEdit::multiline(&mut draft.text)
-            .hint_text("Write a note")
+            // Lines appear above while typing; a position-based identity would drop focus.
+            .id(egui::Id::new("note-text"))
+            .hint_text("Write a note, then press Enter")
+            .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
             .desired_rows(3)
             .desired_width(f32::INFINITY)
             .char_limit(MAX_TEXT),
     )
     .labelled_by(label);
+    if focus {
+        text.request_focus();
+    }
+    let entered = text.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && draft.valid_text();
     if draft.text.trim().len() > MAX_TEXT {
         ui.colored_label(
             palette(ui.ctx()).warning,
@@ -320,6 +328,7 @@ fn editor(ui: &mut Ui, draft: &mut Note, label: egui::Id) {
         ui.selectable_value(&mut draft.callout, Callout::Circle, "Circle");
         ui.selectable_value(&mut draft.callout, Callout::Arrow, "Arrow");
     });
+    entered
 }
 
 const RADIUS: f32 = 12.;

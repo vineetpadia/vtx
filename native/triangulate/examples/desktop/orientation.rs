@@ -8,7 +8,7 @@ const CUT: f32 = 0.53;
 const AMBER: Color32 = Color32::from_rgb(246, 187, 117);
 const SIZE: f32 = 144.;
 
-pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<Change> {
+pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> (Option<Change>, bool) {
     let screen = ctx.screen_rect();
     let canvas = ctx.available_rect();
     if scene.plan_view
@@ -17,8 +17,9 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<C
         || canvas.width() < SIZE + 24.
         || canvas.height() < SIZE + 32.
     {
-        return None;
+        return (None, false);
     }
+    let mut four_views = false;
     let size = Vec2::splat(SIZE);
     // The inspector may grow under the cube. Never let its hit area cover a panel.
     let mut change = None;
@@ -44,6 +45,8 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<C
                 .interact_pointer_pos()
                 .or_else(|| response.hover_pos());
             let on_fit = pointer.is_some_and(|p| p.distance(fit) <= 14.);
+            let four = rect.left_bottom() + vec2(14., -14.);
+            let on_four = pointer.is_some_and(|p| p.distance(four) <= 14.);
             if response.dragged() {
                 let d = response.drag_delta();
                 camera.orbit([d.x, d.y], 2.);
@@ -53,16 +56,17 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<C
             let turned = |camera: &Camera| camera.rotation * glm::quat_conjugate(&camera.base);
             let mut faces = visible_faces(&turned(camera), center);
             let mut hover = pointer
-                .filter(|_| !on_fit && !response.dragged())
+                .filter(|_| !on_fit && !on_four && !response.dragged())
                 .and_then(|p| pick(&faces, p));
             if response.hovered() && !response.dragged() {
-                ctx.set_cursor_icon(if on_fit || hover.is_some() {
+                ctx.set_cursor_icon(if on_fit || on_four || hover.is_some() {
                     egui::CursorIcon::PointingHand
                 } else {
                     egui::CursorIcon::Grab
                 });
             }
-            if response.clicked() && (pointer.is_none() || on_fit || hover.is_some()) {
+            four_views = response.clicked() && on_four;
+            if response.clicked() && !on_four && (pointer.is_none() || on_fit || hover.is_some()) {
                 if let Some(direction) = hover.take() {
                     camera.rotation = snap(direction) * camera.base;
                     faces = visible_faces(&turned(camera), center);
@@ -83,12 +87,27 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<C
                 fit,
                 response.has_focus() || (on_fit && response.hovered()),
             );
+            four_button(&painter, four, on_four && response.hovered());
             response.context_menu(|ui| change = menu(ui, camera));
+            if on_four {
+                response.clone().on_hover_text("Four views · 4");
+            }
             if on_fit {
                 response.on_hover_text("Fit model");
             }
         });
-    change
+    (change, four_views)
+}
+
+fn four_button(painter: &Painter, center: Pos2, hover: bool) {
+    painter.circle_filled(center, 13., if hover { AMBER } else { Color32::from_rgb(233, 239, 245) });
+    let stroke = Stroke::new(1.25, Color32::from_rgb(59, 78, 96));
+    for x in [-3.4, 3.4] {
+        for y in [-3.4, 3.4] {
+            let cell = egui::Rect::from_center_size(center + vec2(x, y), Vec2::splat(4.8));
+            painter.rect_stroke(cell, 0.5, stroke, egui::StrokeKind::Middle);
+        }
+    }
 }
 
 /// Choices shared by the Views menu and the cube.
