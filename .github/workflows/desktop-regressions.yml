@@ -10,20 +10,45 @@ permissions:
 
 jobs:
   rust:
-    runs-on: windows-latest
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-15]
     defaults:
       run:
         working-directory: native
+        shell: bash
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check libraries and desktop example
-        run: cargo check --locked -p step -p triangulate --features triangulate/parallel,triangulate/desktop --lib --example vtx
+      - name: Install Linux libraries and a software Vulkan driver
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers
       - name: Check packaged desktop example
         run: cargo check --locked -p triangulate --features parallel,packaged-desktop --example vtx
       - name: Test libraries
-        run: cargo test --locked -p step -p triangulate --features triangulate/parallel,triangulate/desktop --lib
+        run: cargo test --locked -p step -p triangulate --features triangulate/parallel,triangulate/desktop --lib --tests
       - name: Test desktop (GPU integration tests remain ignored)
         run: cargo test --locked -p triangulate --features parallel,desktop --example vtx
+      - name: Build desktop
+        run: cargo build --locked -p triangulate --features parallel,desktop --example vtx
+      - name: Command line help and errors
+        run: |
+          vtx=target/debug/examples/vtx
+          "$vtx" --help | grep -q 'VTX command line'
+          if "$vtx" info missing.step > error.json; then exit 1; fi
+          grep -q '"ok":false' error.json
+      # Hosted Windows and macOS machines do not promise a usable GPU.
+      - name: Command line on a real model
+        if: runner.os == 'Linux'
+        run: |
+          vtx=target/debug/examples/vtx
+          printf 'holes\nrender -o sheet.png\npick --view front --at 700,500\n' | "$vtx" session ../sample.step | tee out.jsonl
+          test "$(grep -c '"ok":true' out.jsonl)" = 4
+          test -s sheet.png
