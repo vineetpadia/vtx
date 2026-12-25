@@ -84,6 +84,11 @@ impl Explosion {
         bounds
     }
 
+    /// Assembled bounds of one component.
+    pub fn part_bounds(&self, id: usize) -> Option<[[f32; 3]; 2]> {
+        *self.components.get(id)?
+    }
+
     pub fn contains(&self, id: usize) -> bool {
         self.components.get(id).is_some_and(Option::is_some)
     }

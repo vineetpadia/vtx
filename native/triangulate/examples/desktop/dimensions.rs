@@ -108,6 +108,21 @@ impl History {
         self.current = false;
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Keep the measurement just recorded on the model. False at the limit.
+    pub fn pin_latest(&mut self) -> bool {
+        if self.rows.iter().filter(|row| row.pinned).count() >= MAX_PINS {
+            return false;
+        }
+        self.rows.first_mut().is_some_and(|row| {
+            row.pinned = true;
+            true
+        })
+    }
+
     pub fn has_pins(&self) -> bool {
         self.rows.iter().any(|row| row.pinned)
     }
@@ -192,7 +207,7 @@ impl History {
         let mut count = self.rows.iter().filter(|r| r.pinned).count();
         ui.separator();
         ui.horizontal(|ui| {
-            ui.strong("History");
+            ui.strong("Saved measurements");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(count < self.rows.len(), |ui| {
                     if Icon::Clear.button(ui, "Clear unpinned measurements") {

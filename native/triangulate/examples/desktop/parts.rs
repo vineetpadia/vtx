@@ -356,6 +356,8 @@ pub struct Panel {
     hidden_prefix: Vec<usize>,
     needs_layout: bool,
     search: String,
+    /// The toolbar text last applied. Revealing a selection may drop the filter.
+    followed: String,
     last_selected: Option<usize>,
 }
 
@@ -446,7 +448,7 @@ impl Panel {
 
     fn layout(&mut self) {
         self.shown.clear();
-        let query = self.search.trim().to_lowercase();
+        let query = super::ui::toolbar::words(&self.search);
         if !query.is_empty() {
             // Hold back unmatched groups until their first match. A matching
             // group shows its entire subtree, without changing collapse state.
@@ -456,7 +458,7 @@ impl Panel {
                 while pending.last().is_some_and(|&i| self.rows[i].group_end <= index) {
                     pending.pop();
                 }
-                if index < matched_end || row.label.to_lowercase().contains(&query) {
+                if index < matched_end || super::ui::toolbar::found(&row.label, &query) {
                     self.shown.append(&mut pending);
                     self.shown.push(index);
                     matched_end = matched_end.max(row.group_end);
@@ -512,7 +514,14 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, scene: &Scene) -> bool {
+    /// `find` is the text in the toolbar; the tree shows what it matches.
+    pub fn show(&mut self, ui: &mut egui::Ui, scene: &Scene, find: &str) -> bool {
+        let edited = self.followed != find;
+        if edited {
+            self.followed = find.to_owned();
+            self.search = find.to_owned();
+            self.needs_layout = true;
+        }
         if self.rows.is_empty() {
             self.load(scene);
         }
@@ -525,18 +534,6 @@ impl Panel {
         let reveal = self.reveal_selection(selected);
         let mut action = None;
         ui.scope(|ui| {
-                let mut edited = false;
-                ui.horizontal(|ui| {
-                    edited = ui.add(egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search parts").desired_width(ui.available_width() - 36.)).changed();
-                    if !self.search.is_empty() && ui.button("×").on_hover_text("Clear search").clicked() {
-                        self.search.clear();
-                        edited = true;
-                    }
-                });
-                if edited {
-                    self.layout();
-                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
                     if ui.add_enabled(selected.is_some(), egui::Button::new("Isolate")).clicked() {

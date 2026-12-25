@@ -73,7 +73,7 @@ fn placing_point(tools: &ui::Tools) -> bool {
 
 /// Point measurement picks surfaces, so it shows no edge hover.
 fn hover_allowed(tools: &ui::Tools) -> bool {
-    !tools.focused() && !tools.quad && tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
+    !tools.focused() && !tools.quad && (!tools.measure || tools.drawing()) && tools.bar.compare.is_none() && !tools.selection.open() && !tools.inspect_surface()
         && (!tools.measure || tools.smart_edges() || matches!(tools.mode, ui::Mode::Edge | ui::Mode::Diameter))
 }
 
@@ -1042,20 +1042,29 @@ impl Viewer {
     fn inspect_hit(&mut self, context: ui::PickContext, hit: Option<picking::Hit>) {
         let (Some(ui), Some(scene)) = (&mut self.ui, &self.scene) else { return };
         let tools = &mut ui.tools;
+        let mut context = context;
+        context.additive |= tools.measure && tools.inspect.wants_second();
+        let points = tools.measure && tools.inspect.probe != inspect::Probe::Auto;
         let assembly = scene.explosion.is_some();
         let part = hit.and_then(|h| h.component);
-        if hit.is_none() && (assembly || context.additive) {
-            if !context.additive {
+        // A corner on the outline is easy to miss by a pixel; still try to snap.
+        if hit.is_none() && (assembly || context.additive && !points) {
+            if !context.additive && !points {
                 tools.inspect.clear();
                 self.scene_dirty |= tools.selection.pick(scene, None, None);
             }
             return;
         }
         // The first part stays selected while a second one is measured to it.
-        if !context.additive {
+        if !context.additive && !points {
             self.scene_dirty |= tools.selection.pick(scene, hit, None);
         }
-        if hit.is_some() {
+        if points {
+            if !tools.snap {
+                if let Some(hit) = hit { tools.inspect.add_point(hit.point.map(f64::from)); }
+                return;
+            }
+        } else if hit.is_some() {
             tools.inspect.put(inspect::Item::new(scene, part, hit), context.additive);
         } else {
             tools.inspect.clear();
@@ -1075,6 +1084,14 @@ impl Viewer {
         let Inspecting { context, hit, .. } = self.interaction.inspecting.take().unwrap();
         let Some(scene) = &self.scene else { return };
         self.window.request_redraw();
+        if let Some(ui) = self.ui.as_mut().filter(|ui| ui.tools.measure && ui.tools.inspect.probe != inspect::Probe::Auto) {
+            // Without recognizable corners the clicked point itself still counts.
+            let snapped = result.ok().and_then(|index| index.snap(&context.camera, scene, context.size, context.at, hit.map(|h| h.point)));
+            if let Some(p) = snapped.map(|(p, _)| p).or(hit.map(|h| h.point)) {
+                ui.tools.inspect.add_point(p.map(f64::from));
+            }
+            return;
+        }
         let Ok(index) = result else { return };
         let radius = 10. * self.window.scale_factor();
         let nearest = edges::ScreenEdges::new(&index, &context.camera, scene, context.size)
@@ -2058,6 +2075,13 @@ impl ApplicationHandler<Event> for App {
                             if let Some(action) = action { self.tab_action(action); return; }
                         }
                     }
+                    if command && !viewer.modifiers.alt_key() && matches!(key, Key::Character(k) if k.eq_ignore_ascii_case("f")) {
+                        if let Some(ui) = &mut viewer.ui {
+                            ui.tools.find.focus = true;
+                            viewer.window.request_redraw();
+                        }
+                        return;
+                    }
                     if let (Some(ui), Some(scene), Key::Character(key)) = (&mut viewer.ui, &viewer.scene, event.logical_key.as_ref()) {
                         use selection::Action::*;
                         let modifiers = viewer.modifiers;
@@ -2108,6 +2132,7 @@ impl ApplicationHandler<Event> for App {
                         if ui.tools.selection.dismiss() { viewer.window.request_redraw(); return; }
                         ui.tools.selection.invalidate();
                         ui.tools.inspect.clear();
+                        ui.tools.find.clear(viewer.scene.as_ref());
                         if let Some(scene) = &viewer.scene { scene.parts_review.select(scene, None); }
                         ui.tools.analysis.picking = false;
                         ui.tools.measure = false;
@@ -2134,7 +2159,7 @@ impl ApplicationHandler<Event> for App {
                         viewer.window.request_redraw();
                     } else if shortcut == Shortcut::Section && viewer.ui.is_some() {
                         let ui = viewer.ui.as_mut().unwrap();
-                        ui.tools.section = !ui.tools.section;
+                        ui.tools.section_key = true;
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
                     } else if self.preview.is_some()

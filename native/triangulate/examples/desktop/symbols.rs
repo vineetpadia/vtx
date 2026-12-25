@@ -5,9 +5,11 @@ use egui::{vec2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, Wi
 #[derive(Clone, Copy)]
 pub enum Icon {
     Measure(Mode),
-    Settings,
     Options,
     Closed,
+    Sidebar,
+    Search,
+    More,
     Gap,
     Copy,
     Clear,
@@ -80,6 +82,11 @@ impl Icon {
         response.on_hover_text(hint);
     }
 
+    /// A small muted symbol inside another control.
+    pub fn mark(self, p: &Painter, center: Pos2, color: Color32) {
+        self.paint(p, center, 0.62, color);
+    }
+
     fn paint(self, p: &Painter, center: Pos2, scale: f32, color: Color32) {
         let at = |x: f32, y: f32| center + vec2(x - 10., y - 10.) * scale;
         let pen = Stroke::new(1.55 * scale, color);
@@ -100,20 +107,22 @@ impl Icon {
             line(x, 18., x, 5.);
         };
         match self {
-            Self::Settings => {
-                let mut outline = Vec::with_capacity(32);
-                for tooth in 0..8 {
-                    for (offset, radius) in [(-0.34, 6.6), (-0.21, 9.), (0.21, 9.), (0.34, 6.6)] {
-                        let angle = (tooth as f32 + offset) * std::f32::consts::FRAC_PI_4;
-                        outline.push(center + egui::Vec2::angled(angle) * (radius * scale));
-                    }
-                }
-                p.add(egui::Shape::closed_line(outline, pen));
-                p.circle_stroke(center, 3. * scale, pen);
-            }
             Self::Options => {
                 line(5., 8., 10., 13.);
                 line(10., 13., 15., 8.);
+            }
+            Self::Sidebar => {
+                p.rect_stroke(Rect::from_two_pos(at(2.5, 3.5), at(17.5, 16.5)), 2., pen, egui::StrokeKind::Middle);
+                line(8., 3.5, 8., 16.5);
+            }
+            Self::Search => {
+                p.circle_stroke(at(8.5, 8.5), 5. * scale, pen);
+                line(12.2, 12.2, 17., 17.);
+            }
+            Self::More => {
+                for x in [4., 10., 16.] {
+                    p.circle_filled(at(x, 10.), 1.5 * scale, color);
+                }
             }
             Self::Closed => {
                 line(8., 5., 13., 10.);

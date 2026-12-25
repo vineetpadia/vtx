@@ -15,6 +15,7 @@ pub enum Action {
     Top,
     Front,
     CopyName,
+    Note,
 }
 
 #[derive(Default)]
@@ -23,6 +24,8 @@ pub struct Selection {
     menu: Option<Pos2>,
     pub action: Option<Action>,
     pub orient: Option<super::axes::Change>,
+    /// A place to write a note about.
+    pub note: Option<[f32; 3]>,
 }
 
 impl Selection {
@@ -41,6 +44,13 @@ impl Selection {
             }
         });
         scene.parts_review.select(scene, id)
+    }
+
+    /// Select a part by name rather than by clicking it.
+    pub fn pick_part(&mut self, scene: &Scene, id: usize) {
+        self.face = None;
+        self.menu = None;
+        scene.parts_review.select(scene, Some(id));
     }
 
     pub fn dismiss(&mut self) -> bool {
@@ -72,7 +82,7 @@ impl Selection {
                 .fixed_pos(pos)
                 .movable(false)
                 .order(egui::Order::Foreground)
-                .default_size(egui::vec2(205., 350.))
+                .default_size(egui::vec2(205., 380.))
                 .fade_in(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
@@ -125,7 +135,8 @@ impl Selection {
                                 if selected.is_some() {
                                     ui.separator();
                                 }
-                                item(ui, "Normal to face", "N", Normal);
+                                item(ui, "Note", "", Note);
+                                item(ui, "Look straight at", "N", Normal);
                                 item(ui, "Section through face", "", Section);
                                 item(ui, "Set as Top", "", Top);
                                 item(ui, "Set as Front", "", Front);
@@ -169,6 +180,10 @@ impl Selection {
                 if let Some(name) = parts.labels.get(&id) {
                     ctx.copy_text(super::parts::leaf(name).to_owned());
                 }
+                false
+            }
+            (Note, _) => {
+                self.note = self.face.map(|hit| hit.point);
                 false
             }
             (Top | Front, _) => {

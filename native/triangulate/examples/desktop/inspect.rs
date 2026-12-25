@@ -305,9 +305,20 @@ pub fn relate(first: &Item, second: &Item) -> Option<Relation> {
     }
 }
 
+/// What clicks collect while Measure is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Probe {
+    #[default]
+    Auto,
+    Points,
+    Angle,
+}
+
 /// One or two items, in click order.
 #[derive(Default)]
 pub struct Inspect {
+    pub probe: Probe,
+    points: Vec<P>,
     items: Vec<Item>,
     relation: Option<Relation>,
 }
@@ -322,7 +333,69 @@ impl Inspect {
     }
 
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { probe: self.probe, ..Self::default() };
+    }
+
+    pub fn start(&mut self, probe: Probe) {
+        *self = Self { probe, ..Self::default() };
+    }
+
+    pub fn points(&self) -> &[P] {
+        &self.points
+    }
+
+    pub fn prompt(&self) -> &'static str {
+        match (self.probe, self.points.len()) {
+            (Probe::Auto, _) if self.items.len() == 1 => "Click a second thing",
+            (Probe::Auto, _) => "Click two things",
+            (Probe::Points, 1) => "Click the second point",
+            (Probe::Points, _) => "Click two points",
+            (Probe::Angle, 1) => "Click the corner",
+            (Probe::Angle, 2) => "Click the third point",
+            (Probe::Angle, _) => "Click three points",
+        }
+    }
+
+    /// With Measure open, a second plain click completes the pair.
+    pub fn wants_second(&self) -> bool {
+        self.probe == Probe::Auto && self.items.len() == 1 && self.items[0].located()
+    }
+
+    pub fn add_point(&mut self, p: P) {
+        let wanted = if self.probe == Probe::Angle { 3 } else { 2 };
+        if self.points.len() >= wanted {
+            self.points.clear();
+        }
+        self.items.clear();
+        self.points.push(p);
+        self.relation = match self.points.as_slice() {
+            &[a, b] if wanted == 2 => {
+                let d = sub(b, a).map(|v| Value::Length(v.abs()));
+                Some(Relation {
+                    label: "Between points", value: Value::Length(length(sub(b, a))), ends: [a, b],
+                    rows: vec![("Along X", d[0]), ("Along Y", d[1]), ("Along Z", d[2])], exact: false,
+                })
+            }
+            &[a, b, c] => {
+                let (u, v) = (sub(a, b), sub(c, b));
+                let value = Value::Angle(length(cross(u, v)).atan2(dot(u, v)).to_degrees());
+                Some(Relation { label: "Angle", value, ends: [b, b], rows: Vec::new(), exact: false })
+            }
+            _ => None,
+        };
+    }
+
+    /// A model axis and point for a cut that shows what was clicked: along a
+    /// hole, or across a face. Prefers the cut that faces the viewer.
+    pub fn cut_through(&self, toward: [f32; 3]) -> Option<(usize, P)> {
+        let (along, at) = match self.items.first()?.shape()? {
+            Shape::Round { center, axis, .. } => (axis, center),
+            Shape::Flat(plane) => (plane.normal, self.items[0].hit?.point.map(f64::from)),
+            _ => return None,
+        };
+        (0..3).filter(|&i| along[i].abs() < 1e-3)
+            .max_by(|&a, &b| toward[a].abs().total_cmp(&toward[b].abs()))
+            .map(|i| (i, at))
     }
 
     pub fn put(&mut self, item: Item, additive: bool) {
@@ -368,6 +441,7 @@ impl Inspect {
         self.items.truncate(1);
         self.items.iter_mut().for_each(Item::forget_place);
         self.relation = None;
+        self.points.clear();
     }
 }
 
@@ -446,6 +520,36 @@ mod tests {
         let a = line([0.; 3], [10., 0., 0.]);
         check(&a, &line([0.; 3], [0., 5., 0.]), "Between edges", 90.);
         check(&a, &line([0., 4., 0.], [10., 4., 0.]), "Between edges", 4.);
+    }
+
+    #[test]
+    fn points_give_a_distance_with_offsets_and_a_corner_angle() {
+        let mut inspect = Inspect::default();
+        inspect.start(Probe::Points);
+        inspect.add_point([1., 1., 1.]);
+        assert!(inspect.relation().is_none());
+        inspect.add_point([4., 5., 1.]);
+        let r = inspect.relation().unwrap();
+        assert_eq!(r.value, Value::Length(5.));
+        assert_eq!(r.rows[1], ("Along Y", Value::Length(4.)));
+        inspect.add_point([0.; 3]);
+        assert!(inspect.points().len() == 1 && inspect.relation().is_none(), "a third click starts over");
+        inspect.start(Probe::Angle);
+        for p in [[2., 0., 0.], [0.; 3], [0., 3., 0.]] { inspect.add_point(p); }
+        assert!((value(inspect.relation().unwrap()) - 90.).abs() < 1e-9);
+        inspect.clear();
+        assert_eq!(inspect.probe, Probe::Angle, "clearing keeps the chosen kind");
+    }
+
+    #[test]
+    fn a_cut_runs_along_the_clicked_hole_and_faces_the_viewer() {
+        let mut inspect = Inspect::default();
+        assert!(inspect.cut_through([1., 0., 0.]).is_none());
+        inspect.put(hole(15.5, 1., 3.), false);
+        assert_eq!(inspect.cut_through([0.6, 0.3, 0.7]), Some((0, [15.5, 0., 0.])));
+        assert_eq!(inspect.cut_through([0.1, 0.9, 0.7]).unwrap().0, 1);
+        inspect.put(face([0., 0., 1.], 9., [50., 2., 9.]), false);
+        assert_eq!(inspect.cut_through([0.6, 0.3, 0.7]), Some((0, [50., 2., 9.])));
     }
 
     #[test]
