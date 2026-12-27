@@ -98,6 +98,39 @@ fn backside_footprint_rotates_positions_not_pad_or_text_angles() {
 }
 
 #[test]
+fn kicad_11_footprint_transform_preserves_pad_placement() {
+    let b = read(
+        r#"(kicad_pcb (version 20261031) (layers (0 F.Cu signal) (2 B.Cu signal))
+        (footprint "usb" (layer F.Cu)
+            (transform (translate 5 12) (rotate -90) (scale 1 1))
+            (pad "1" smd rect (at -2.4 -2.47 270) (size .8 .4) (layers F.Cu) (net "VBUS"))))"#,
+    );
+    assert_eq!(b.components[0].at, [5_000_000, 12_000_000]);
+    assert_eq!(b.components[0].angle, -90.);
+    assert!(matches!(
+        b.objects[0].shapes[0],
+        Shape::Rect {
+            center: [7_470_000, 9_600_000],
+            angle: 270.,
+            ..
+        }
+    ));
+    assert!(b.warnings.is_empty());
+}
+
+#[test]
+fn unsupported_transform_is_not_drawn_at_the_wrong_location() {
+    let b = read(
+        r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal))
+        (footprint "scaled" (layer F.Cu) (transform (translate 5 12) (scale 2 1)))
+        (footprint "broken" (layer F.Cu) (transform (translate 1 2) (rotate bad))))"#,
+    );
+    assert!(b.components.is_empty());
+    assert!(b.warnings.iter().any(|w| w.contains("non-unit scale")));
+    assert!(b.warnings.iter().any(|w| w.contains("malformed footprint")));
+}
+
+#[test]
 fn legacy_fields_custom_anchor_primitives_and_npth() {
     let b = read(
         r#"(kicad_pcb (version 20221018)

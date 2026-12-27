@@ -317,7 +317,25 @@ impl Reader<'_> {
 
     fn footprint(&mut self, e: Expr<'_>, f: Fields<'_, '_>) -> Option<()> {
         self.check_margins(f.0.iter().copied());
-        let (at, angle) = f.get("at").at()?;
+        // KiCad 11 rewrites legacy (at x y angle) placements on save.
+        // Only the footprint placement changes, not child pad coordinates.
+        let transform = f.get("transform");
+        let (at, angle) = if transform.present() {
+            let scale = transform.field("scale");
+            if scale.present() && scale.pair()? != [1_000_000, 1_000_000] {
+                self.warn("Skipped footprint with unsupported non-unit scale");
+                return Some(());
+            }
+            let rotate = transform.field("rotate");
+            let angle = if rotate.present() {
+                rotate.number()?
+            } else {
+                0.
+            };
+            (transform.field("translate").pair()?, angle)
+        } else {
+            f.get("at").at()?
+        };
         let layer = if f.get("layer").present() {
             self.layer(f.get("layer").first())?
         } else {
