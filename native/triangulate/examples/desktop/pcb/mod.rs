@@ -169,6 +169,7 @@ pub struct TextStyle {
     pub align: [i8; 2], // -1 left/top, 0 centre, 1 right/bottom, before mirroring
     pub italic: bool,
     pub line_spacing: f64,
+    pub outlined: bool, // sibling polygons are the ink; this only names the text
 }
 impl Default for TextStyle {
     fn default() -> Self {
@@ -176,6 +177,7 @@ impl Default for TextStyle {
             align: [0; 2],
             italic: false,
             line_spacing: 1.,
+            outlined: false,
         }
     }
 }

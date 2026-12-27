@@ -1,164 +1,263 @@
-//! Small built-in single-line drafting face. Coordinates are pairs of decimal
-//! digits in an 8x8 em (9 is a descender); spaces lift the pen. These go into
-//! the ordinary capsule stream, so glyphs remain sharp without a glyph atlas,
-//! OS fonts, or a scale-dependent text layout pass.
+//! Newstroke, the public-domain stroke face KiCad draws board text with, and a
+//! single-line layout measured against KiCad's own plots. Strokes go into the
+//! ordinary capsule stream, so glyphs remain sharp without a glyph atlas, OS
+//! fonts, or a scale-dependent text layout pass.
+use super::super::TextStyle;
 use super::{check, AtomicBool, Pt};
+use std::sync::OnceLock;
 
-fn glyph(c: char) -> Option<&'static str> {
-    Some(match c {
-        'A' => "083068 1555",
-        'B' => "08005061635404 5465675808",
-        'C' => "6150100107185867",
-        'D' => "080040516267584808",
-        'E' => "60000868 0454",
-        'F' => "600008 0454",
-        'G' => "61501001071858676444",
-        'H' => "0008 6068 0464",
-        'I' => "1050 3038 1858",
-        'J' => "1060 5057381706",
-        'K' => "0008 6006 2468",
-        'L' => "000868",
-        'M' => "0800346068",
-        'N' => "08006860",
-        'O' => "10205061675818070110",
-        'P' => "08005061635404",
-        'Q' => "105061675818070110 4568",
-        'R' => "08005061635404 3468",
-        'S' => "615010010314546567581807",
-        'T' => "0060 3038",
-        'U' => "000718586760",
-        'V' => "003860",
-        'W' => "0018345860",
-        'X' => "0068 0860",
-        'Y' => "003438 6034",
-        'Z' => "00600868",
-        'a' => "13526468 64140507185867",
-        'b' => "0008 0413536467581807",
-        'c' => "6453130407185867",
-        'd' => "6068 6453130407185867",
-        'e' => "056564531304071858",
-        'f' => "28215060 0353",
-        'g' => "63685919 6453130406175766",
-        'h' => "0008 0413536468",
-        'i' => "30 233338 1858",
-        'j' => "40 2343483909",
-        'k' => "0008 5307 2568",
-        'l' => "20303748",
-        'm' => "0803 0413233438 3443536468",
-        'n' => "0803 0413536468",
-        'o' => "135364675818070413",
-        'p' => "0309 0413536466571706",
-        'q' => "6369 6453130406175766",
-        'r' => "0803 0514235364",
-        's' => "63531304155566581808",
-        't' => "2027385867 0353",
-        'u' => "0307185867 6368",
-        'v' => "033863",
-        'w' => "0318355863",
-        'x' => "0368 0863",
-        'y' => "0337 632909",
-        'z' => "03630868",
-        '0' => "105061675818070110 0761",
-        '1' => "123038 1858",
-        '2' => "0211205061630868",
-        '3' => "006024546567581807",
-        '4' => "5058 500666",
-        '5' => "60000413536467581807",
-        '6' => "5020020718586765541405",
-        '7' => "006018",
-        '8' => "14546361501001031405071858676554",
-        '9' => "1758676150100103145463",
-        '!' => "3035 38",
-        '"' => "2022 4042",
-        '#' => "2018 5048 0363 0666",
-        '$' => "62511102135364571706 3038",
-        '%' => "0860 0010120200 4656584846",
-        '&' => "68481102102031421307185865",
-        '\'' | '′' => "3032",
-        '(' => "50222658",
-        ')' => "10424618",
-        '*' => "113355 153351 3036",
-        '+' => "0464 3137",
-        ',' => "3729",
-        '-' | '−' | '–' | '—' => "0464",
-        '.' => "38",
-        '/' => "0860",
-        ':' => "32 37",
-        ';' => "32 3729",
-        '<' => "610467",
-        '=' => "0363 0565",
-        '>' => "016407",
-        '?' => "01105061623435 38",
-        '@' => "58681807011050616646352324354653",
-        '[' => "50101858",
-        '\\' => "0068",
-        ']' => "10505818",
-        '^' => "033063",
-        '_' => "0868",
-        '`' => "2042",
-        '{' => "50212304252758",
-        '|' => "3038",
-        '}' => "10414364454718",
-        '~' => "051324455562",
-        '°' => "2040514233221120",
-        'Ω' | 'Ω' => "08280701105061674868",
-        'µ' | 'μ' => "0309 06175766 6368",
-        '±' => "0363 3036 0868",
-        '×' => "0167 0761",
-        '÷' => "0464 31 37",
-        'Δ' => "08306808",
-        '→' => "0464 316437",
-        '←' => "0464 310437",
-        _ => return None,
+// 21 units per text height. Bearings and points are offsets from 'R'.
+const EM: f64 = 21.;
+const BASELINE: f64 = 8.; // rows of the raw glyph frame above the line origin
+const PITCH: f64 = 1.609944; // line to line, in text heights
+const HEIGHT: f64 = 1.17; // nominal height of the first line, for justification
+const TAB: f64 = 4.; // text widths per four-column tab stop ...
+const TAB_INSET: f64 = 5.; // ... less these units
+const SCRIPT: f64 = 0.8; // size of sub- and superscripts
+const SUBSCRIPT: f64 = 0.12; // their origin, in text heights, down
+const SUPERSCRIPT: f64 = -0.28;
+const BAR: f64 = -1.23; // overbar height, and trim at both of its ends
+const BAR_TRIM: f64 = 0.1;
+const SLANT: f64 = 0.125;
+// Stand-ins for missing glyphs: the author's, and one as wide as KiCad's Han.
+const BOX: &[u8] = b"F^K[KFYFY[K[";
+const WIDE_BOX: &[u8] = b"CbG[GF]F][G[";
+// Thick pens displace the text slightly from its nominal anchor.
+const PEN_X: f64 = 1. / 1.52;
+const PEN_Y: f64 = -0.052;
+
+struct Face {
+    runs: Vec<(u32, usize)>, // first code point, index of its glyph
+    glyphs: Vec<&'static [u8]>,
+}
+
+fn face() -> &'static Face {
+    static FACE: OnceLock<Face> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let mut runs = Vec::with_capacity(64);
+        let mut glyphs = Vec::with_capacity(3000);
+        for line in include_str!("newstroke.txt").lines() {
+            if let Some(code) = line.strip_prefix(' ') {
+                runs.push((u32::from_str_radix(code, 16).unwrap_or(0), glyphs.len()));
+            } else if !runs.is_empty() {
+                glyphs.push(line.as_bytes()); // anything earlier is the notice
+            }
+        }
+        Face { runs, glyphs }
     })
 }
 
-pub(super) fn strokes(
+fn glyph(c: char) -> Option<&'static [u8]> {
+    let Face { runs, glyphs } = face();
+    let i = runs.partition_point(|r| r.0 <= c as u32).checked_sub(1)?;
+    let index = runs[i].1 + (c as u32 - runs[i].0) as usize;
+    let end = runs.get(i + 1).map_or(glyphs.len(), |r| r.1);
+    (index < end).then(|| glyphs[index])
+}
+
+fn offset(byte: u8) -> f64 {
+    byte as f64 - b'R' as f64
+}
+
+/// Pen width KiCad uses for a stored thickness (0 = none given).
+pub(in super::super) fn pen([w, h]: Pt, thickness: i64, bold: bool) -> i64 {
+    let pen = if thickness > 0 {
+        thickness
+    } else if bold {
+        w / 5
+    } else {
+        w / 8 // the width of the text, also when it is taller than wide
+    };
+    pen.min(w.min(h) / 4).max(1)
+}
+
+/// Byte positions of the braces around each markup run, by closing brace.
+pub(in super::super) fn markup(line: &str) -> Vec<[usize; 2]> {
+    let bytes = line.as_bytes();
+    let marked = |i: usize| i > 0 && matches!(bytes[i - 1], b'~' | b'^' | b'_');
+    let (mut open, mut pairs) = (Vec::new(), Vec::new());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            open.push(i);
+        } else if b == b'}' {
+            pairs.extend(open.pop().filter(|&s| marked(s)).map(|start| [start, i]));
+        }
+    }
+    pairs
+}
+
+enum Item {
+    Glyph(&'static [u8], f64, f64, f64), // x, y of its own origin, scale
+    Bar(f64, f64),
+}
+
+// `~{overbar}`, `^{superscript}` and `_{subscript}`, freely nested. A marker
+// without its closing brace is ordinary text, as are other braces. Text widths
+// are the unit of x and text heights that of y. Returns the advance.
+fn layout(
+    line: &str,
+    known: &mut bool,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(Item),
+) -> Result<f64, String> {
+    #[derive(Clone, Copy)]
+    struct Run {
+        mark: u8,
+        start: f64,
+        sub: bool,
+        sup: bool,
+    }
+    let bytes = line.as_bytes();
+    let mut pairs: Vec<_> = markup(line).into_iter().flatten().collect();
+    pairs.sort_unstable();
+    let mut pairs = pairs.into_iter().peekable();
+    let mut stack: Vec<Run> = Vec::new();
+    let mut run = Run {
+        mark: 0,
+        start: 0.,
+        sub: false,
+        sup: false,
+    };
+    // Tab stops count from the last change of markup, in columns.
+    let (mut x, mut origin, mut column) = (0., 0., 0usize);
+    let mut chars = line.char_indices().enumerate();
+    while let Some((n, (i, c))) = chars.next() {
+        if n & 255 == 0 {
+            check(cancel)?;
+        }
+        if bytes.get(i + 1) == Some(&b'{') && pairs.peek() == Some(&(i + 1)) {
+            pairs.next();
+            chars.next(); // the brace
+            stack.push(run);
+            run = Run {
+                mark: bytes[i],
+                start: x,
+                sub: run.sub || c == '_',
+                sup: run.sup || c == '^',
+            };
+            (origin, column) = (x, 0);
+            continue;
+        }
+        if pairs.peek() == Some(&i) {
+            pairs.next();
+            if run.mark == b'~' && x > run.start {
+                visit(Item::Bar(run.start + BAR_TRIM, x - BAR_TRIM));
+            }
+            run = stack.pop().unwrap_or(run);
+            (origin, column) = (x, 0);
+            continue;
+        }
+        if c == '\t' {
+            let stop = |column: usize| origin + column as f64 / 4. * TAB - TAB_INSET / EM;
+            column = (column / 4 + 1) * 4;
+            if stop(column) <= x {
+                column += 4;
+            }
+            x = stop(column).max(x);
+            continue;
+        }
+        let shape = match glyph(c) {
+            Some(shape) => shape,
+            None => match c {
+                '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => continue,
+                '\u{2060}'..='\u{206f}' | '\u{feff}' => continue,
+                _ if c.is_whitespace() => b"LX",
+                _ if c < ' ' => glyph('?').unwrap_or(BOX),
+                _ => {
+                    *known = false;
+                    match c {
+                        '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => WIDE_BOX,
+                        _ => BOX,
+                    }
+                }
+            },
+        };
+        let (scale, y) = if run.sub {
+            (SCRIPT, SUBSCRIPT)
+        } else if run.sup {
+            (SCRIPT, SUPERSCRIPT)
+        } else {
+            (1., 0.)
+        };
+        let (left, right) = (offset(shape[0]), offset(shape[1]));
+        visit(Item::Glyph(
+            &shape[2..],
+            x - left / EM * scale,
+            y,
+            scale / EM,
+        ));
+        x += (right - left) / EM * scale;
+        column += 1;
+    }
+    Ok(x)
+}
+
+/// Advance of one line, in nanometres.
+pub(in super::super) fn advance(line: &str, size: Pt, cancel: &AtomicBool) -> Result<f64, String> {
+    Ok(layout(line, &mut true, cancel, |_| ())? * size[0] as f64)
+}
+
+/// Center lines of the glyphs in board coordinates. False: some are unknown.
+pub(in super::super) fn strokes(
     at: Pt,
     size: Pt,
     angle: f64,
     mirror: bool,
-    _style: super::super::TextStyle,
+    style: TextStyle,
+    pen: i64,
     text: &str,
     cancel: &AtomicBool,
     mut add: impl FnMut([f64; 2], [f64; 2]),
 ) -> Result<bool, String> {
+    if style.outlined {
+        return Ok(true);
+    }
     let [w, h] = size.map(|v| v as f64);
+    let pen = pen as f64;
     let (s, c) = angle.to_radians().sin_cos();
-    let w = if mirror { -w } else { w };
     let mut known = true;
-    let rows = text.lines().count() as f64;
+    let rows = text.lines().count().max(1) as f64;
+    let [h_align, v_align] = style.align.map(|a| (a as f64 + 1.) * 0.5);
+    let pitch = PITCH * style.line_spacing;
+    let top = h * (1. - v_align * (HEIGHT + (rows - 1.) * pitch)) + PEN_Y * pen;
+    let mut items = Vec::new();
     for (row, line) in text.lines().enumerate() {
-        let y = (row as f64 - (rows - 1.) * 0.5) * 1.5;
-        let cols = line.chars().count() as f64;
-        for (col, ch) in line.chars().enumerate() {
-            if col & 255 == 0 {
+        items.clear();
+        let width = layout(line, &mut known, cancel, |item| items.push(item))?;
+        let left = -h_align * width * w - style.align[0] as f64 * PEN_X * pen;
+        let y0 = top + row as f64 * pitch * h;
+        let place = |x: f64, y: f64| {
+            let mut x = left + x;
+            if mirror {
+                x = -x;
+            }
+            let y = y0 + y;
+            [at[0] as f64 + c * x + s * y, at[1] as f64 + c * y - s * x]
+        };
+        for (n, item) in items.iter().enumerate() {
+            if n & 255 == 0 {
                 check(cancel)?;
             }
-            if ch.is_whitespace() {
-                continue;
-            }
-            let x = col as f64 - (cols - 1.) * 0.5;
-            let image = glyph(ch).unwrap_or_else(|| {
-                known = false;
-                "006068080068"
-            });
-            for path in image.split(' ') {
-                let mut last = None;
-                for pair in path.as_bytes().chunks_exact(2) {
-                    let dx = (x + ((pair[0] - b'0') as f64 - 3.) / 8.) * w;
-                    let dy = (y + ((pair[1] - b'0') as f64 - 4.) / 8.) * h;
-                    let p = [
-                        at[0] as f64 + c * dx + s * dy,
-                        at[1] as f64 + c * dy - s * dx,
-                    ];
+            let (points, x, y, scale) = match *item {
+                Item::Glyph(points, x, y, scale) => (points, x, y, scale),
+                Item::Bar(a, b) => {
+                    add(place(a * w, BAR * h), place(b * w, BAR * h));
+                    continue;
+                }
+            };
+            let mut last = None;
+            for pair in points.chunks_exact(2) {
+                last = if pair[0] == b' ' {
+                    None
+                } else {
+                    let dy = (offset(pair[1]) - BASELINE) * scale * h;
+                    let lean = if style.italic { dy * SLANT } else { 0. };
+                    let p = place((x + offset(pair[0]) * scale) * w - lean, y * h + dy);
                     if let Some(prev) = last {
                         add(prev, p);
-                    } else if path.len() == 2 {
-                        add(p, p);
                     }
-                    last = Some(p);
-                }
+                    Some(p)
+                };
             }
         }
     }

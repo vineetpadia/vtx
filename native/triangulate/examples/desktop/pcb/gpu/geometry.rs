@@ -797,17 +797,15 @@ impl<'a> Part<'a> {
                         style,
                         ref text,
                     } => {
-                        let radius = space.half(if obj.width > 0 {
-                            obj.width
-                        } else {
-                            size[0].min(size[1]) / 8
-                        });
+                        let pen = font::pen(size, obj.width, false);
+                        let radius = space.half(pen);
                         unknown |= !font::strokes(
                             at,
                             size,
                             angle,
                             mirror,
                             style,
+                            pen,
                             text,
                             cancel,
                             |a, b| {

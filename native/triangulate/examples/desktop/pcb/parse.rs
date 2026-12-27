@@ -12,6 +12,7 @@ mod geometry;
 #[cfg(test)]
 mod geometry_tests;
 mod models;
+mod outline;
 mod pads;
 mod rings;
 mod split;
@@ -47,6 +48,7 @@ pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Res
         setup: Default::default(),
         margins: Default::default(),
         budget: BUDGET,
+        vars: Default::default(),
         cancel,
         recent: 0,
         fork: None,
@@ -64,7 +66,9 @@ pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Res
                     .map_err(|_| "Invalid KiCad board version")?
             }
             "general" => reader.board.thickness = e.field("thickness").nm(),
+            "property" | "title_block" => reader.variables(e),
             "layers" => {
+                reader.variables(e);
                 for layer in e.entries() {
                     if layer.key.parse::<u32>().is_err() || reader.layer(layer.first()).is_none() {
                         reader.warn("Invalid KiCad layer entry");
@@ -147,6 +151,7 @@ struct Reader<'a> {
     setup: aperture::Setup, // board-wide, complete before any item is read
     margins: aperture::Margins, // of the current footprint, else the board's
     budget: usize,          // generated dashes and hatch lines still allowed
+    vars: text::Variables,  // of the board, for text
     cancel: &'a AtomicBool,
     recent: usize,                 // the layer found last
     fork: Option<split::Fork<'a>>, // a worker: `board.nets` has only its own
@@ -312,7 +317,7 @@ impl Reader<'_> {
                 "pad" | "via" => self.pad_or_via(e, f, xf, component),
                 "zone" => self.zone(f, component),
                 "gr_text" | "fp_text" | "property" | "gr_text_box" | "fp_text_box" => {
-                    self.text(e, f, xf, component)
+                    self.text_among(e, f, items, xf, component)
                 }
                 "segment" | "arc" | "target" | "point" => self.graphic(e, f, xf, component),
                 key if matches!(

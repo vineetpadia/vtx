@@ -202,3 +202,18 @@ fn workers_stop_when_cancelled_and_keep_kinds() {
         matches!(&label.unwrap().shapes[..], [Shape::Text { text, .. }] if text.starts_with('R'))
     );
 }
+
+// Workers number components from zero in every task. Nothing remembered by
+// number may leak from one footprint into the next.
+#[test]
+fn fields_of_a_footprint_do_not_leak_between_tasks() {
+    let mut s = String::from(START);
+    for i in 0..400 {
+        let _ = writeln!(s, "\t(footprint \"f\"\n\t\t(layer \"F.Cu\")\n\t\t(at {i} 2)\n\t\t(property \"MPN\" \"part{i}\" (at 0 0) (layer \"F.Mask\") (hide yes))\n\t\t(fp_text user \"${{MPN}}\" (at 1 1) (layer \"B.Mask\"))\n\t)");
+    }
+    s.push(')');
+    let found = same(s.as_bytes());
+    for i in [0, 1, 199, 399] {
+        assert!(found.contains(&format!("\"part{i}\"")), "part{i}");
+    }
+}

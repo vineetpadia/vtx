@@ -1,15 +1,11 @@
 //! Read-only board-space picking and name lookup. Built on the loader thread;
 //! no visibility, layer fan-out, zoom or camera state is baked into the index.
-use super::{parallel, Board, Bounds, Display, Kind, Object, Pt, Shape, MM};
+use super::{gpu::font, parallel, Board, Bounds, Display, Kind, Object, Pt, Shape, MM};
 use std::{
     cmp::Reverse,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-// The renderer's private drafting face has no GPU dependencies. Use its
-// stroke generator verbatim rather than approximating labels by rectangles.
-#[path = "gpu/font.rs"]
-mod font;
 mod geometry;
 mod search;
 #[cfg(test)]

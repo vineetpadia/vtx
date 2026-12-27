@@ -27,7 +27,7 @@ fn on<'a>(b: &'a Board, layer: &str) -> &'a [Shape] {
 fn rect(shapes: &[Shape]) -> (Pt, i64) {
     match shapes {
         [Shape::Rect { size, radius, .. }] => (*size, *radius),
-        other => panic!("not one rectangle: {other:?}"),
+        other => panic!("not one rectangle: {:?}", other),
     }
 }
 fn extent(shapes: &[Shape]) -> [i64; 4] {
@@ -42,7 +42,7 @@ fn extent(shapes: &[Shape]) -> [i64; 4] {
         match shape {
             Shape::Polygon(p) => p.iter().for_each(|&p| add(p, 0)),
             Shape::Stroke(a, b, w) => [a, b].iter().for_each(|&&p| add(p, w / 2)),
-            other => panic!("unexpected {other:?}"),
+            other => panic!("unexpected {:?}", other),
         }
     }
     b
@@ -368,7 +368,7 @@ fn dashes_are_measured_between_round_ends() {
         .iter()
         .map(|s| match s {
             Shape::Stroke([a, 0], [b, 0], 100_000) => [*a, *b],
-            other => panic!("{other:?}"),
+            other => panic!("{:?}", other),
         })
         .collect::<Vec<_>>()
     };

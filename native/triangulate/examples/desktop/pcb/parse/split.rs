@@ -139,6 +139,7 @@ impl Reader<'_> {
             setup: self.setup.clone(),
             margins: Default::default(),
             budget: BUDGET,
+            vars: self.vars.clone(),
             cancel: self.cancel,
             recent: 0,
             fork: Some(Fork {
@@ -164,6 +165,8 @@ impl Reader<'_> {
             fork.task += 1;
         }
         self.budget = BUDGET;
+        // Components are numbered from zero again: forget whose fields these were.
+        self.vars.forget();
         self.task(task);
         let spent = BUDGET - self.budget;
         if self.cancelled() {

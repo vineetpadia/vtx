@@ -1,6 +1,7 @@
 //! Dimensions carry their own rendered gr_text. Keep that string (including
 //! overrides, precision and locale), not a measurement inferred by VTX.
-use super::{decoded, object, Expr, Fields, Kind, Pt, Reader, Shape, Transform};
+use super::super::gpu::font;
+use super::{decoded, object, AtomicBool, Expr, Fields, Kind, Pt, Reader, Shape, Transform};
 
 fn along(a: Pt, axis: [f64; 2], distance: f64) -> Pt {
     [0, 1].map(|j| a[j] + (axis[j] * distance).round() as i64)
@@ -25,31 +26,23 @@ struct Label {
 }
 
 impl Label {
-    fn read(e: Expr<'_>, frame: &str, leader: bool) -> Option<Self> {
+    fn read(e: Expr<'_>, frame: &str, leader: bool, cancel: &AtomicBool) -> Option<Self> {
         let (at, angle) = e.field("at").at()?;
         let text = decoded(e.words().next()?);
         let font = e.field("effects").field("font");
         let [h, w] = font.field("size").pair().unwrap_or([1_000_000; 2]);
         let [w, h] = [w as f64, h as f64];
         let pen = font.field("thickness").nm().unwrap_or(0) as f64;
-        // Estimated: the glyph widths belong to the renderer's font.
-        let length: f64 = text
-            .chars()
-            .map(|c| match c {
-                'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | ' ' => 0.6,
-                'm' | 'M' | 'w' | 'W' | '@' => 1.35,
-                _ => 0.95,
-            })
-            .sum();
+        let wide = text
+            .lines()
+            .filter_map(|line| font::advance(line, [w, h].map(|v| v as i64), cancel).ok())
+            .fold(0., f64::max);
         Some(Self {
             at,
             angle,
             // Only leaders keep their distance above and below as well.
-            half: [
-                0.5 * w * (length + 1.),
-                h * if leader { 1.148 } else { 0.66 },
-            ],
-            circle: (frame == "2").then(|| 0.5 * w * (length + 1.) - 0.5 * pen),
+            half: [0.5 * (wide + w), h * if leader { 1.148 } else { 0.66 }],
+            circle: (frame == "2").then(|| 0.5 * (wide + w) - 0.5 * pen),
         })
     }
 
@@ -142,7 +135,12 @@ impl Reader<'_> {
         }
         let axis = delta.map(|x| x / magnitude);
         let frame = style.field("text_frame").first();
-        let text = Label::read(label, frame, matches!(kind, "leader" | "radial"));
+        let text = Label::read(
+            label,
+            frame,
+            matches!(kind, "leader" | "radial"),
+            self.cancel,
+        );
         let clear = |out: &mut Vec<Shape>, a, b| {
             let before = out.len();
             match &text {
