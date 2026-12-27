@@ -469,6 +469,31 @@ fn collinear_arcs_are_lines_or_full_circles() {
 }
 
 #[test]
+fn polygons_without_area_are_not_reported_as_missing_copper() {
+    let points = "(pts (xy 1 2) (xy 1 2.1) (xy 1 2.3))";
+    let b = board(
+        "",
+        &format!(
+            r#"(gr_poly {points} (stroke (width 0)) (fill yes) (layer "F.Cu"))
+        (zone (layer "F.Cu") (filled_areas_thickness no) (filled_polygon (layer "F.Cu") {points})
+            (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 1 0) (xy 0 1))))"#
+        ),
+    );
+    assert!(b.warnings.is_empty());
+    assert!(matches!(
+        b.objects[0].shapes[..],
+        [Shape::Stroke(
+            [1_000_000, 2_000_000],
+            [1_000_000, 2_300_000],
+            1
+        )]
+    ));
+    assert_eq!(b.objects[1].shapes.len(), 1);
+    let g = super::super::Geometry::build(&b, &AtomicBool::new(false)).unwrap();
+    assert!(g.warnings().is_empty());
+}
+
+#[test]
 fn older_zone_contours_get_their_pen() {
     let strokes = |version: &str, option: &str| {
         let text = format!(

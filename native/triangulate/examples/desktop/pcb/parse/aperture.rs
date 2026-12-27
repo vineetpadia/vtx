@@ -199,19 +199,26 @@ fn area(p: &[[f64; 2]]) -> f64 {
         .sum()
 }
 
-const FLATNESS: f64 = 1000.; // nm between an arc and its chords
-fn arc(out: &mut Vec<[f64; 2]>, center: [f64; 2], r: f64, start: f64, sweep: f64) {
-    let n = (sweep.abs() * (r / (8. * FLATNESS)).sqrt())
+fn arc(out: &mut Outline, center: [f64; 2], r: f64, start: f64, sweep: f64) {
+    let n = (sweep.abs() * (r / (8. * out.flatness)).sqrt())
         .ceil()
         .clamp(2., 256.) as usize;
     for i in 0..=n {
         let (s, c) = (start + sweep * i as f64 / n as f64).sin_cos();
-        out.push([center[0] + r * c, center[1] + r * s]);
+        out.points.push([center[0] + r * c, center[1] + r * s]);
     }
 }
 
-fn contour(shape: &Shape) -> Option<Vec<[f64; 2]>> {
-    let mut out = Vec::new();
+struct Outline {
+    points: Vec<[f64; 2]>,
+    flatness: f64, // largest distance of an arc from its chords
+}
+
+fn contour(shape: &Shape, flatness: f64) -> Option<Vec<[f64; 2]>> {
+    let mut out = Outline {
+        points: Vec::new(),
+        flatness,
+    };
     let point = |p: Pt| p.map(|v| v as f64);
     match *shape {
         Shape::Stroke(a, b, w) => {
@@ -223,7 +230,7 @@ fn contour(shape: &Shape) -> Option<Vec<[f64; 2]>> {
         }
         Shape::Arc(a, m, b, w) => {
             let Some((center, r, start, sweep)) = super::geometry::circle_through(a, m, b) else {
-                return contour(&Shape::Stroke(a, b, w));
+                return contour(&Shape::Stroke(a, b, w), flatness);
             };
             let (h, end) = (w as f64 / 2., start + sweep);
             let half = sweep.signum() * TAU / 2.;
@@ -232,7 +239,7 @@ fn contour(shape: &Shape) -> Option<Vec<[f64; 2]>> {
             if r > h {
                 arc(&mut out, center, r - h, end, -sweep);
             } else {
-                out.push(center);
+                out.points.push(center);
             }
             arc(&mut out, point(a), h, start + half, half);
         }
@@ -249,32 +256,50 @@ fn contour(shape: &Shape) -> Option<Vec<[f64; 2]>> {
                 if radius > 0 {
                     arc(&mut out, [x, y], r, TAU / 4. * i as f64, TAU / 4.);
                 } else {
-                    out.push([x, y]);
+                    out.points.push([x, y]);
                 }
             }
-            for p in &mut out {
+            for p in &mut out.points {
                 *p = point(xf.apply(p.map(|v| v.round() as i64)));
             }
         }
-        Shape::Polygon(ref points) => out.extend(points.iter().map(|&p| point(p))),
+        Shape::Polygon(ref points) => out.points.extend(points.iter().map(|&p| point(p))),
         Shape::Text { .. } => return None,
     }
     // Overlapping outlines must not cancel in the nonzero union.
-    if area(&out) < 0. {
-        out.reverse();
+    if area(&out.points) < 0. {
+        out.points.reverse();
     }
-    Some(out)
+    Some(out.points)
 }
 
 /// Erode the *union* of the shapes: what is left between two overlapping
 /// primitives depends on both, so shrinking each of them is not enough.
-/// None if the outline is too complex.
-pub(super) fn shrink(shapes: &[Shape], d: i64) -> Option<Vec<Shape>> {
-    let contours: Vec<_> = shapes.iter().filter_map(contour).collect();
-    if contours.iter().map(Vec::len).sum::<usize>() > 100_000 {
-        return None;
+/// None if that would take too long.
+pub(super) fn shrink(shapes: &[Shape], d: i64, budget: &mut usize) -> Option<Vec<Shape>> {
+    let d = d as f64;
+    let flatness = (d / 2000.).max(1000.);
+    let contours: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| contour(shape, flatness))
+        .collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in contours.iter().flatten() {
+        for j in 0..2 {
+            lo[j] = lo[j].min(p[j]);
+            hi[j] = hi[j].max(p[j]);
+        }
     }
-    let style = OutlineStyle::new(-d as f64).line_join(LineJoin::Round(0.1));
+    // Slivers below a percent of the pad are gone for any manufacturer. The
+    // offset edges also all meet in one place then, which is slow to resolve.
+    let side = (hi[0] - lo[0]).min(hi[1] - lo[1]);
+    if !(side - 2. * d > side * 0.01) {
+        return Some(Vec::new());
+    }
+    let points = contours.iter().map(Vec::len).sum::<usize>();
+    let effort = if 2. * d > side * 0.9 { 1 } else { 256 };
+    *budget = budget.checked_sub(points.checked_mul(points)? / effort)?;
+    let style = OutlineStyle::new(-d).line_join(LineJoin::Round(0.1));
     let regions = contours
         .simplify_shape_as::<i64>(FillRule::NonZero)
         .outline_as::<i64>(&style);

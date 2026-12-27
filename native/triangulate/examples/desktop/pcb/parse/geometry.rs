@@ -213,6 +213,10 @@ fn flat_arc(out: &mut Vec<Shape>, a: Pt, b: Pt, c: Pt, width: i64) {
     out.push(Shape::Arc(b, [center[0] + y, center[1] - x], a, width));
 }
 
+fn collinear(p: &[Pt]) -> bool {
+    p.windows(2).all(|e| cross(p[0], e[0], e[1]) == 0)
+}
+
 enum Fill {
     None,
     Solid,
@@ -235,7 +239,7 @@ fn flatten(outline: &[Shape]) -> Vec<Pt> {
 }
 
 // Artwork shrinks stroke by stroke: a line gets thinner, not shorter.
-fn thin(shapes: &[Shape], pen: i64, d: i64) -> Vec<Shape> {
+fn thin(shapes: &[Shape], pen: i64, d: i64, budget: &mut usize) -> Vec<Shape> {
     let mut out = Vec::new();
     for shape in shapes {
         match *shape {
@@ -255,7 +259,9 @@ fn thin(shapes: &[Shape], pen: i64, d: i64) -> Vec<Shape> {
             Shape::Polygon(_) if pen >= 2 * d => out.push(shape.clone()),
             Shape::Polygon(_) => {
                 let inset = d - pen / 2;
-                out.extend(shrink(std::slice::from_ref(shape), inset).unwrap_or_default());
+                let rest = shrink(std::slice::from_ref(shape), inset, budget);
+                // Keep an opening that is too complex to shrink.
+                out.extend(rest.unwrap_or_else(|| vec![shape.clone()]));
             }
             _ => (),
         }
@@ -343,7 +349,7 @@ impl Reader<'_> {
             opening.shapes.clone_from(&item.shapes);
             grow(&mut opening.shapes, margin);
         } else {
-            opening.shapes = thin(&item.shapes, item.width, -margin);
+            opening.shapes = thin(&item.shapes, item.width, -margin, &mut self.budget);
         }
         (!opening.shapes.is_empty()).then_some(opening)
     }
@@ -485,8 +491,12 @@ impl Reader<'_> {
                     return None;
                 }
                 stroke_path(out, &p, width);
-                if filled {
+                if filled && !collinear(&p) {
                     out.push(Shape::Polygon(p));
+                } else if filled && width == 0 {
+                    // Artwork generators emit such specks. They have no area.
+                    let ends = (*p.iter().min()?, *p.iter().max()?);
+                    out.push(Shape::Stroke(ends.0, ends.1, 1));
                 }
             }
             "curve" => curve(out, &self.points(f.get("pts"), xf)?, width)?,
@@ -571,6 +581,7 @@ impl Reader<'_> {
                         }
                         // Fractured polygons encode holes with overlapping bridges.
                         // Keep order and duplicate vertices exactly as stored.
+                        Some(p) if p.len() >= 3 && collinear(&p) => (),
                         Some(p) if p.len() >= 3 => {
                             stroke_path(out, &p, pen);
                             out.push(Shape::Polygon(p));

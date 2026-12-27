@@ -486,7 +486,7 @@ impl Reader<'_> {
             match growth[0] {
                 0 => (),
                 d if d > 0 => grow(&mut item.shapes, d),
-                d => match shrink(&item.shapes, -d) {
+                d => match shrink(&item.shapes, -d, &mut self.budget) {
                     Some(rest) => item.shapes = rest,
                     None => self.warn("Complex custom pads keep their full size on mask or paste"),
                 },
