@@ -157,16 +157,9 @@ fn text_strokes(
     else {
         unreachable!()
     };
-    let width = if width > 0 {
-        width
-    } else {
-        size[0].min(size[1]) / 8
-    };
-    if width <= 0 {
-        return Ok(());
-    }
+    let width = font::pen(size, width, false);
     let round = |n: f64| n.round() as i64;
-    font::strokes(at, size, angle, mirror, style, text, cancel, |a, b| {
+    font::strokes(at, size, angle, mirror, style, width, text, cancel, |a, b| {
         visit((a.map(round), b.map(round), width));
     })?;
     Ok(())

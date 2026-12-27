@@ -9,6 +9,7 @@ use std::{
 mod dimension;
 mod geometry;
 mod models;
+mod outline;
 mod pads;
 mod syntax;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
         names: HashMap::new(),
         codes: HashMap::new(),
         source: bytes.as_ptr() as usize,
+        vars: Default::default(),
         cancel,
     };
     for &e in &items {
@@ -46,7 +48,9 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
                     .map_err(|_| "Invalid KiCad board version")?
             }
             "general" => reader.board.thickness = e.field("thickness").nm(),
+            "property" | "title_block" => reader.variables(e),
             "layers" => {
+                reader.variables(e);
                 for layer in e.entries() {
                     if layer.key.parse::<u32>().is_err() || reader.layer(layer.first()).is_none() {
                         reader.warn("Invalid KiCad layer entry");
@@ -112,6 +116,7 @@ struct Reader<'a> {
     board: Board,
     names: HashMap<String, usize>,
     codes: HashMap<u32, usize>,
+    vars: text::Variables,
     source: usize, // address of the input, to report embedded data by offset
     cancel: &'a AtomicBool,
 }
@@ -294,7 +299,7 @@ impl Reader<'_> {
                 "pad" | "via" => self.pad_or_via(e, f, xf, component),
                 "zone" => self.zone(f, component),
                 "gr_text" | "fp_text" | "property" | "gr_text_box" | "fp_text_box" => {
-                    self.text(e, f, xf, component)
+                    self.text(e, f, items, xf, component)
                 }
                 "segment" | "arc" | "target" | "point" => self.graphic(e, f, xf, component),
                 key if matches!(
