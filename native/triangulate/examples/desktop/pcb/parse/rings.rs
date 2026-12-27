@@ -113,9 +113,8 @@ pub(super) fn remove_unused(board: &mut Board, cancel: &AtomicBool) {
                 if zone {
                     // Do not guess from the fill's shape; rather show a ring
                     // that is not there than the opposite.
-                    let inside = (0..2).all(|j| {
-                        (bounds[j]..=bounds[j + 2]).contains(&hole.drill.0[j])
-                    });
+                    let inside =
+                        (0..2).all(|j| (bounds[j]..=bounds[j + 2]).contains(&hole.drill.0[j]));
                     let known = hole.bare.last() != Some(&UNKNOWN_ZONES);
                     if known || !inside || board.objects[hole.object].net != o.net {
                         return;
@@ -171,14 +170,14 @@ fn extent(shape: &Shape) -> Option<[i64; 4]> {
         Shape::Stroke(a, b, w) => around(&[a, b], w / 2 + 1),
         Shape::Arc(a, m, b, w) => {
             // Within the sagitta of its chord, or the circle if it is longer.
-            let rise = circle_through(a, m, b).map_or(0., |(_, r, _, sweep)| {
-                r * (1. - (sweep / 2.).cos()).max(0.)
-            });
+            let rise = circle_through(a, m, b)
+                .map_or(0., |(_, r, _, sweep)| r * (1. - (sweep / 2.).cos()).max(0.));
             around(&[a, m, b], w / 2 + 1 + rise as i64)
         }
-        Shape::Rect { center, size, .. } => {
-            around(&[center], ((size[0] as f64).hypot(size[1] as f64) / 2.) as i64 + 1)
-        }
+        Shape::Rect { center, size, .. } => around(
+            &[center],
+            ((size[0] as f64).hypot(size[1] as f64) / 2.) as i64 + 1,
+        ),
         Shape::Polygon(ref points) => around(points, 1),
         Shape::Text { .. } => return None,
     })
@@ -203,7 +202,8 @@ fn touches(shape: &Shape, (a, b, d): (Pt, Pt, i64)) -> bool {
             };
             if a == b {
                 let [x, y] = [a[0] as f64 - center[0], a[1] as f64 - center[1]];
-                let turn = ((y.atan2(x) - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
+                let turn =
+                    ((y.atan2(x) - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
                 let d = if turn <= sweep.abs() {
                     (x.hypot(y) - radius).abs()
                 } else {

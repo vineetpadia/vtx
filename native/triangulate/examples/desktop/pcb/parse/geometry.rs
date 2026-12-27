@@ -61,7 +61,7 @@ pub(super) fn stroke_path(out: &mut Vec<Shape>, p: &[Pt], width: i64) {
     }
 }
 
-fn circle(out: &mut Vec<Shape>, [x, y]: Pt, radius: i64, width: i64, fill: bool) {
+pub(super) fn circle(out: &mut Vec<Shape>, [x, y]: Pt, radius: i64, width: i64, fill: bool) {
     if fill || width >= 2 * radius {
         out.push(Shape::Stroke([x, y], [x, y], 2 * radius + width));
     } else {

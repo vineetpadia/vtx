@@ -137,7 +137,9 @@ impl Object {
         self.contact.as_ref().map_or(&[], |p| &p.bare)
     }
     pub fn plated(&self) -> bool {
-        self.contact.as_ref().is_none_or(|p| p.kind != "np_thru_hole")
+        self.contact
+            .as_ref()
+            .is_none_or(|p| p.kind != "np_thru_hole")
     }
 }
 

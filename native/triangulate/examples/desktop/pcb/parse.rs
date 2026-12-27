@@ -9,11 +9,14 @@ use std::{
 mod aperture;
 mod dimension;
 mod geometry;
+#[cfg(test)]
+mod geometry_tests;
 mod models;
 mod pads;
 mod rings;
 mod stroke;
 mod syntax;
+mod table;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -128,10 +131,10 @@ struct Reader<'a> {
     board: Board,
     names: HashMap<String, usize>,
     codes: HashMap<u32, usize>,
-    source: usize, // address of the input, to report embedded data by offset
-    setup: aperture::Setup,     // board-wide, complete before any item is read
+    source: usize,          // address of the input, to report embedded data by offset
+    setup: aperture::Setup, // board-wide, complete before any item is read
     margins: aperture::Margins, // of the current footprint, else the board's
-    budget: usize,              // generated dashes and hatch lines still allowed
+    budget: usize,          // generated dashes and hatch lines still allowed
     cancel: &'a AtomicBool,
 }
 
@@ -265,10 +268,10 @@ impl Reader<'_> {
             }
             match e.key {
                 "segment" | "arc" | "via" | "footprint" | "module" | "pad" | "zone" | "target"
-                | "point" | "dimension" => (),
+                | "point" | "dimension" | "table" => (),
                 "property" if component.is_some() => (),
                 key if key.starts_with("gr_") || key.starts_with("fp_") => (),
-                "table" | "image" | "barcode" | "teardrop" | "track" => {
+                "image" | "barcode" | "teardrop" | "track" => {
                     self.warn(&format!("Unsupported KiCad {} geometry", e.key));
                     continue;
                 }
@@ -294,6 +297,7 @@ impl Reader<'_> {
             let result = match e.key {
                 "footprint" | "module" if component.is_none() => self.footprint(e, f),
                 "dimension" => self.dimension(f, component),
+                "table" => self.table(f, component),
                 "pad" | "via" => self.pad_or_via(e, f, xf, component),
                 "zone" => self.zone(f, component),
                 "gr_text" | "fp_text" | "property" | "gr_text_box" | "fp_text_box" => {

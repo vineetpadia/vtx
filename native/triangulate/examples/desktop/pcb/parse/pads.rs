@@ -287,18 +287,21 @@ impl Reader<'_> {
             self.board.objects.push(item);
         }
         // An opening can shrink to nothing. Keep the pad itself countable.
-        openings.retain(|o| main || !o.shapes.is_empty());
-        self.board.objects.append(&mut openings);
+        let mut placed = main;
+        openings.sort_by_key(|o| o.shapes.is_empty());
+        for opening in openings {
+            if !placed || !opening.shapes.is_empty() {
+                self.board.objects.push(opening);
+            }
+            placed = true;
+        }
         Some(())
     }
 
     // Vias are covered by solder mask unless they or the board say otherwise.
     fn via_openings(&mut self, start: usize, covered: [Option<bool>; 2]) {
         let mut openings: Vec<Object> = Vec::new();
-        for (side, &(copper, mask)) in [("F.Cu", "F.Mask"), ("B.Cu", "B.Mask")]
-            .iter()
-            .enumerate()
-        {
+        for (side, &(copper, mask)) in [("F.Cu", "F.Mask"), ("B.Cu", "B.Mask")].iter().enumerate() {
             if !covered[side].map_or(self.setup.open[side], |yes| !yes) {
                 continue;
             }

@@ -195,6 +195,63 @@ fn text_mirror_follows_local_not_board_axes() {
     assert_eq!(line(true), ([60., 170.], [140., 170.]));
 }
 
+const HOLE: [u8; 3] = [54, 64, 78];
+const RIM: [u8; 3] = [186, 197, 211];
+
+// A mounting hole without copper at (6, -5) mm, and a via at (-6, 5) mm
+// whose ring was removed on F.Cu.
+fn holes(board: &mut Board) {
+    let contact = |kind: &str, bare| {
+        Some(Arc::new(super::super::Contact {
+            kind: kind.into(),
+            bare,
+            ..Default::default()
+        }))
+    };
+    let mm = 1_000_000;
+    for (kind, p, size, bore, contact) in [
+        (
+            Kind::Pad,
+            [6 * mm, -5 * mm],
+            2,
+            2,
+            contact("np_thru_hole", vec![0, 1]),
+        ),
+        (
+            Kind::Via,
+            [-6 * mm, 5 * mm],
+            4,
+            2,
+            contact("through", vec![0]),
+        ),
+    ]
+    .iter()
+    {
+        let mut o = item(*kind, 0, Shape::Stroke(*p, *p, size * mm));
+        o.layers.push(1);
+        o.drill = Some((*p, *p, bore * mm));
+        o.contact.clone_from(contact);
+        board.objects.push(o);
+    }
+}
+
+#[test]
+fn holes_keep_their_extent_and_are_grouped_by_missing_rings() {
+    let mut board = fixture();
+    let before = Geometry::build(&board, &AtomicBool::new(false)).unwrap();
+    holes(&mut board);
+    let g = Geometry::build(&board, &AtomicBool::new(false)).unwrap();
+    assert_eq!(g.buckets.len(), before.buckets.len() + 2);
+    let [.., npth, via] = &g.buckets[..] else {
+        panic!()
+    };
+    assert_eq!((&npth.bare[..], &via.bare[..]), (&[0, 1][..], &[0][..]));
+    for group in [npth, via] {
+        let [l, t, r, b] = group.drills.blocks[0].bounds;
+        assert_eq!((r - l, b - t), (2e6, 2e6));
+    }
+}
+
 #[test]
 #[ignore = "requires a native wgpu adapter (including software Vulkan)"]
 fn retained_gpu_readback() {
@@ -206,6 +263,7 @@ fn retained_gpu_readback() {
     }))
     .unwrap();
     let mut board = fixture();
+    holes(&mut board);
     let size = wgpu::Extent3d {
         width: 64,
         height: 64,
@@ -266,7 +324,7 @@ fn retained_gpu_readback() {
         let pixels = draw(&d);
         let background = pixels(0, 0);
         assert_eq!(pixels(44, 32), color("F.Cu"));
-        assert_eq!(pixels(20, 32), background); // slot
+        assert_eq!(pixels(20, 32), HOLE); // slot
         assert_ne!(pixels(20, 36), background); // pad
         assert_ne!(pixels(32, 8), background); // arc through mid
         assert_eq!(pixels(32, 24), background);
@@ -274,6 +332,31 @@ fn retained_gpu_readback() {
         if format.is_srgb() {
             assert_ne!(pixels(40, 48), background);
         }
+        // Non-plated holes have a rim at any zoom, rings only their hole.
+        let close = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) < 12);
+        assert!(pixels(56, 12) == HOLE && close(pixels(59, 12), RIM));
+        assert!(pixels(8, 52) == HOLE && pixels(8, 58) != background);
+        let only = |l: usize, d: &mut Display| {
+            d.visible = (0..3).map(|i| i == l).collect();
+            d.active = l;
+        };
+        only(0, &mut d);
+        let front = draw(&d);
+        assert_eq!((front(8, 52), front(8, 58)), (HOLE, background));
+        assert!(front(56, 12) == HOLE && close(front(59, 12), RIM));
+        d.selected = Some(board.objects.len() - 1);
+        let lit = draw(&d); // no ring to light up
+        assert!(close(lit(11, 52), [95, 255, 247]));
+        d.selected = Some(board.objects.len() - 2);
+        d.flip = true;
+        let front = draw(&d);
+        assert!(front(7, 12) == HOLE && close(front(4, 12), [95, 255, 247]));
+        d.opacity = 0.;
+        assert_eq!(draw(&d)(7, 12), background);
+        only(1, &mut d);
+        d.opacity = 1.;
+        assert_eq!(draw(&d)(55, 58), color("B.Cu"));
+        d = view();
         d.dim = true;
         assert!(draw(&d)(20, 36)[2] < pixels(20, 36)[2]);
         d.center = [3., 0.];
