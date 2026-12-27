@@ -258,6 +258,9 @@ impl<'a> Expr<'a> {
     pub fn len(self) -> usize {
         self.body.len()
     }
+    pub fn raw(self) -> &'a str {
+        self.body
+    }
 }
 
 #[derive(Clone, Copy)]

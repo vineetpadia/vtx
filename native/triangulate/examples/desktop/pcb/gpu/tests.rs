@@ -55,6 +55,7 @@ fn fixture() -> Board {
             size: [2 * mm; 2],
             angle: 0.,
             mirror: false,
+            style: Default::default(),
             text: "T".into(),
         },
     );
@@ -182,6 +183,7 @@ fn text_mirror_follows_local_not_board_axes() {
             [80; 2],
             90.,
             mirror,
+            Default::default(),
             "L",
             &AtomicBool::new(false),
             |a, b| strokes.push((a, b))

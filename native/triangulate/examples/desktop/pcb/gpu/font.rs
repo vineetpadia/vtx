@@ -118,6 +118,7 @@ pub(super) fn strokes(
     size: Pt,
     angle: f64,
     mirror: bool,
+    _style: super::super::TextStyle,
     text: &str,
     cancel: &AtomicBool,
     mut add: impl FnMut([f64; 2], [f64; 2]),

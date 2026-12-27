@@ -44,6 +44,33 @@ pub struct Board {
     pub components: Vec<Component>,
     pub objects: Vec<Object>,
     pub warnings: Vec<String>,
+    // 3D metadata only. Nothing here is resolved or decoded for the 2D view.
+    pub stackup: Vec<Stackup>,
+    pub embedded: Vec<Embedded>,
+}
+/// One physical layer, top to bottom, as written in (setup (stackup ...)).
+#[derive(Debug, Clone)]
+pub struct Stackup {
+    pub name: String,   // "F.Cu", "dielectric 1", ...
+    pub kind: String,   // "copper", "core", "prepreg", "Top Solder Mask", ...
+    pub thickness: i64, // nm, sublayers summed, 0 when not given
+    pub color: String,  // "Green", "#RRGGBBAA" or empty
+}
+/// Base64 of a zstd frame. Keep the location, not another copy of the data.
+#[derive(Debug, Clone)]
+pub struct Embedded {
+    pub name: String,
+    pub data: std::ops::Range<usize>, // bytes of the source file
+}
+/// A 3D model reference, verbatim. Offsets are mm in the footprint frame with
+/// Y *up*; rotations are degrees, as in KiCad's footprint properties dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub path: String,
+    pub offset: [f64; 3],
+    pub scale: [f64; 3],
+    pub rotate: [f64; 3],
+    pub hidden: bool,
 }
 #[derive(Debug)]
 pub struct Component {
@@ -53,6 +80,7 @@ pub struct Component {
     pub angle: f64,
     pub at: Pt,
     pub layer: usize,
+    pub models: Vec<Model>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -119,8 +147,24 @@ pub enum Shape {
         size: Pt,
         angle: f64,
         mirror: bool,
+        style: TextStyle,
         text: String,
-    }, // centered
+    }, // `at` is the anchor named by style.align
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    pub align: [i8; 2], // -1 left/top, 0 centre, 1 right/bottom, before mirroring
+    pub italic: bool,
+    pub line_spacing: f64,
+}
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            align: [0; 2],
+            italic: false,
+            line_spacing: 1.,
+        }
+    }
 }
 pub struct Scene {
     pub board: Board,

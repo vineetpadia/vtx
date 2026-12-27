@@ -33,6 +33,7 @@ fn part(reference: &str, value: &str) -> Component {
         angle: 0.,
         at: [500, 300],
         layer: 0,
+        models: Vec::new(),
     }
 }
 
@@ -145,6 +146,7 @@ fn ccw_rounded_pad_and_mirrored_glyph_use_ink_not_the_box() {
             size: [80; 2],
             angle: 90.,
             mirror: true,
+            style: Default::default(),
             text: "L".into(),
         },
     );

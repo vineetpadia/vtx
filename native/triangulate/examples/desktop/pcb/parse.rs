@@ -8,6 +8,7 @@ use std::{
 
 mod dimension;
 mod geometry;
+mod models;
 mod pads;
 mod syntax;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
         },
         names: HashMap::new(),
         codes: HashMap::new(),
+        source: bytes.as_ptr() as usize,
         cancel,
     };
     for &e in &items {
@@ -54,7 +56,11 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
             "net" => {
                 reader.net(e, "");
             }
-            "setup" => reader.check_margins(e.entries()),
+            "setup" => {
+                reader.check_margins(e.entries());
+                reader.stackup(e.field("stackup"));
+            }
+            "embedded_files" => reader.embedded(e),
             _ => (),
         }
     }
@@ -106,6 +112,7 @@ struct Reader<'a> {
     board: Board,
     names: HashMap<String, usize>,
     codes: HashMap<u32, usize>,
+    source: usize, // address of the input, to report embedded data by offset
     cancel: &'a AtomicBool,
 }
 
@@ -324,7 +331,9 @@ impl Reader<'_> {
             footprint: decoded(e.words().next().unwrap_or_default()).into_owned(),
             at,
             layer,
+            models: models::models(f),
         };
+        self.embedded(f.get("embedded_files"));
         for &entry in f.0 {
             if !matches!(entry.key, "property" | "fp_text") {
                 continue;

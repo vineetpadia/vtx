@@ -441,6 +441,7 @@ impl Geometry {
                         size,
                         angle,
                         mirror,
+                        style,
                         ref text,
                     } => {
                         let radius = space.half(if obj.width > 0 {
@@ -448,15 +449,23 @@ impl Geometry {
                         } else {
                             size[0].min(size[1]) / 8
                         });
-                        unknown |=
-                            !font::strokes(at, size, angle, mirror, text, cancel, |a, b| {
+                        unknown |= !font::strokes(
+                            at,
+                            size,
+                            angle,
+                            mirror,
+                            style,
+                            text,
+                            cancel,
+                            |a, b| {
                                 batch.lines.data.push(Stroke {
                                     a: space.pos(a),
                                     b: space.pos(b),
                                     radius,
                                     id,
                                 });
-                            })?;
+                            },
+                        )?;
                     }
                 }
             }

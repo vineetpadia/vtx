@@ -66,7 +66,7 @@ fn backside_footprint_rotates_positions_not_pad_or_text_angles() {
     assert_eq!(b.objects.len(), 3);
     assert!(b.objects.iter().all(|o| o.component == Some(0)));
     assert!(
-        matches!(&b.objects[0].shapes[0], Shape::Text {at:[12_000_000,19_000_000],size:[800_000,1_000_000],angle:30.,mirror:true,text} if text=="R42")
+        matches!(&b.objects[0].shapes[0], Shape::Text {at:[12_000_000,19_000_000],size:[800_000,1_000_000],angle:30.,mirror:true,text,..} if text=="R42")
     );
     assert!(matches!(
         b.objects[1].shapes[0],
@@ -301,4 +301,34 @@ fn malformed_input_and_cancellation_are_bounded() {
     assert_eq!(b.objects.len(), 1);
     assert_eq!(b.warnings.len(), 3);
     assert!(b.warnings.iter().any(|s| s.contains("gr_future")));
+}
+
+#[test]
+fn models_stackup_and_embedded_files_are_located_not_decoded() {
+    let source = r#"(kicad_pcb (version 20250101) (layers (0 F.Cu signal) (2 B.Cu signal))
+        (setup (stackup (layer "F.Mask" (type "Top Solder Mask") (color "Black") (thickness 0.01))
+            (layer "dielectric 1" (type "prepreg") (thickness 0.07) (material "a") addsublayer (thickness 0.05))))
+        (footprint "R" (layer F.Cu) (at 1 2)
+            (model "${KICAD9_3DMODEL_DIR}/R.step" (offset (xyz 1 -0.5 0)) (scale (xyz 1 1 1)) (rotate (xyz -90 0 45)))
+            (model "old.wrl" (at (xyz 0.1 0 0)) (scale (xyz 0.3937 0.3937 0.3937)) (rotate (xyz 0 0 0)))
+            (model "kicad-embed://x.step" (hide yes) (offset (xyz 0 0 0))))
+        (embedded_files (file (name "x.step") (type model) (data |KLUv/SA=
+            AAAA|) (checksum "0"))))"#;
+    let b = read(source);
+    assert_eq!(b.stackup.len(), 2);
+    assert_eq!(b.stackup[1].thickness, 120_000);
+    assert_eq!(b.stackup[0].color, "Black");
+    let m = &b.components[0].models;
+    assert_eq!(m.len(), 3);
+    assert_eq!(
+        (m[0].offset, m[0].rotate),
+        ([1., -0.5, 0.], [-90., 0., 45.])
+    );
+    assert!((m[1].offset[0] - 2.54).abs() < 1e-12 && m[1].scale[0] == 0.3937);
+    assert!(m[2].hidden && !m[0].hidden);
+    assert_eq!(b.embedded.len(), 1);
+    assert!(source[b.embedded[0].data.clone()].starts_with("KLUv/SA="));
+    assert!(source[b.embedded[0].data.clone()]
+        .trim_end()
+        .ends_with("AAAA"));
 }

@@ -155,6 +155,7 @@ impl Reader<'_> {
                 size: [w, h],
                 angle,
                 mirror,
+                style: Default::default(),
                 text,
             });
         }
