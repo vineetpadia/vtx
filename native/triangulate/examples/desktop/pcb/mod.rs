@@ -94,13 +94,16 @@ pub enum Kind {
     Footprint,
 }
 /// Stored once per physical pad/via, even with per-layer padstack shapes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Contact {
     pub number: String,
     pub at: Pt,
     pub kind: String,
     pub function: String,
     pub electrical: String,
+    /// Copper layers of the span without an annular ring (removed as unused).
+    /// The hole is still there, so `Object::layers` keeps them.
+    pub bare: Vec<usize>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -129,9 +132,16 @@ impl Object {
     fn number(&self) -> &str {
         self.contact.as_ref().map_or("", |p| &p.number)
     }
+    /// Layers of the span on which only the hole exists.
+    pub fn bare(&self) -> &[usize] {
+        self.contact.as_ref().map_or(&[], |p| &p.bare)
+    }
+    pub fn plated(&self) -> bool {
+        self.contact.as_ref().is_none_or(|p| p.kind != "np_thru_hole")
+    }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Shape {
     Stroke(Pt, Pt, i64),  // full width, round caps; coincident = disk
     Arc(Pt, Pt, Pt, i64), // start,mid,end,width
@@ -185,14 +195,25 @@ pub struct Display {
     pub grid: f64, // mm, 0 off
 }
 impl Display {
+    /// The one layer an object is painted in: active first, then stack order.
+    /// Only if every visible layer of its span lacks a ring is it one of `bare`.
     pub fn layer(&self, o: &Object) -> Option<usize> {
         if !self.kinds[o.kind as usize] {
             return None;
         }
-        if self.visible[self.active] && o.layers.contains(&self.active) {
-            return Some(self.active);
-        }
-        o.layers.iter().copied().find(|&l| self.visible[l])
+        self.pick(&o.layers, o.bare())
+    }
+    fn pick(&self, layers: &[usize], bare: &[usize]) -> Option<usize> {
+        let find = |bore: bool| {
+            let shown = |&l: &usize| {
+                self.visible.get(l).copied().unwrap_or(false) && bare.contains(&l) == bore
+            };
+            if shown(&self.active) && layers.contains(&self.active) {
+                return Some(self.active);
+            }
+            layers.iter().copied().find(shown)
+        };
+        find(false).or_else(|| if bare.is_empty() { None } else { find(true) })
     }
 }
 pub fn color(name: &str) -> [u8; 3] {

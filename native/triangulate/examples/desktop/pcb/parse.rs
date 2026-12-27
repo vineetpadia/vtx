@@ -6,10 +6,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod aperture;
 mod dimension;
 mod geometry;
 mod models;
 mod pads;
+mod rings;
+mod stroke;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -32,6 +35,9 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
         names: HashMap::new(),
         codes: HashMap::new(),
         source: bytes.as_ptr() as usize,
+        setup: Default::default(),
+        margins: Default::default(),
+        budget: 1 << 20,
         cancel,
     };
     for &e in &items {
@@ -57,7 +63,10 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
                 reader.net(e, "");
             }
             "setup" => {
-                reader.check_margins(e.entries());
+                reader.setup = aperture::Setup::read(e);
+                if e.field("solder_mask_min_width").nm().unwrap_or(0) > 0 {
+                    reader.warn("Narrow solder mask webs shown; minimum web width not applied");
+                }
                 reader.stackup(e.field("stackup"));
             }
             "embedded_files" => reader.embedded(e),
@@ -75,10 +84,17 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
         reader.warn("Unrecognized KiCad version; reading supported items only");
     }
     reader.items(&items, Transform::identity(), None);
-    if reader.cancelled() {
+    let mut board = reader.board;
+    finish(&mut board, cancel);
+    if cancel.load(Ordering::Relaxed) {
         return Err(CANCELLED.into());
     }
-    Ok(reader.board)
+    Ok(board)
+}
+
+/// Whatever depends on more than one item, once all of them are decoded.
+fn finish(board: &mut Board, cancel: &AtomicBool) {
+    rings::remove_unused(board, cancel);
 }
 
 fn copper_order(s: &str) -> u32 {
@@ -113,6 +129,9 @@ struct Reader<'a> {
     names: HashMap<String, usize>,
     codes: HashMap<u32, usize>,
     source: usize, // address of the input, to report embedded data by offset
+    setup: aperture::Setup,     // board-wide, complete before any item is read
+    margins: aperture::Margins, // of the current footprint, else the board's
+    budget: usize,              // generated dashes and hatch lines still allowed
     cancel: &'a AtomicBool,
 }
 
@@ -133,22 +152,6 @@ impl Reader<'_> {
             } else {
                 warnings.push(msg.to_owned());
             }
-        }
-    }
-
-    fn check_margins<'a>(&mut self, mut fields: impl Iterator<Item = Expr<'a>>) {
-        if fields.any(|f| {
-            matches!(
-                f.key,
-                "pad_to_mask_clearance"
-                    | "pad_to_paste_clearance"
-                    | "pad_to_paste_clearance_ratio"
-                    | "solder_mask_margin"
-                    | "solder_paste_margin"
-                    | "solder_paste_margin_ratio"
-            ) && f.number().is_some_and(|n| n != 0.)
-        }) {
-            self.warn("Mask and paste shown at nominal size, without clearance adjustments");
         }
     }
 
@@ -316,7 +319,6 @@ impl Reader<'_> {
     }
 
     fn footprint(&mut self, e: Expr<'_>, f: Fields<'_, '_>) -> Option<()> {
-        self.check_margins(f.0.iter().copied());
         let (at, angle) = f.get("at").at()?;
         let layer = if f.get("layer").present() {
             self.layer(f.get("layer").first())?
@@ -355,6 +357,7 @@ impl Reader<'_> {
         self.board.components.push(part);
         // On B.Cu KiCad has already flipped the local coordinates and layer
         // names. Applying a second reflection here would mirror the part.
+        self.margins = self.setup.margins.read(f);
         self.items(f.0, Transform::new(at, angle), Some(id));
         Some(())
     }

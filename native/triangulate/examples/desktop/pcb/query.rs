@@ -20,8 +20,9 @@ must match in full. Use --id N instead of --ref for duplicate references
 (1-based id from components). --layer on components is the placement layer;
 elsewhere it selects objects. Detail counts cover the whole component or net.
 Coordinates are absolute [x,y] in mm, Y down. Oval and slot start/end are cap
-centres. A null net means no assignment, not an electrical check. Padstacks
-and zones can have separate objects per layer.
+centres. A null net means no assignment, not an electrical check. Padstacks,
+zones and pads with solder mask or paste clearances can have separate objects
+per layer. without_ring lists layers a hole passes without annular ring.
 ";
 
 pub fn query(board: &Board, command: &str, args: &[String]) -> Result<Value, String> {
@@ -484,6 +485,15 @@ fn layer_names(board: &Board, obj: &Object) -> Value {
     obj.layers.iter().map(|&i| json!(board.layers[i])).collect()
 }
 
+// The hole goes through these layers, but there is no copper around it.
+pub fn without_ring(row: &mut Value, board: &Board, obj: &Object) {
+    let bare = obj.bare().iter().filter(|l| obj.layers.contains(l));
+    let names: Vec<_> = bare.map(|&l| board.layers[l].as_str()).collect();
+    if !names.is_empty() {
+        row["without_ring"] = json!(names);
+    }
+}
+
 // Both oval pads and slots are capsules. Start/end are the cap centres.
 fn capsule(a: Pt, b: Pt, diameter: i64) -> Value {
     let center = [0, 1].map(|i| (a[i] as f64 + b[i] as f64) / (2. * MM));
@@ -574,6 +584,7 @@ fn pad(board: &Board, obj: &Object, endpoint: bool) -> Value {
         row["layer_variant"] = true.into();
     }
     row["layers"] = layer_names(board, obj);
+    without_ring(&mut row, board, obj);
     row["drill"] = drill(obj);
     if endpoint {
         let part = obj.component.map(|id| &board.components[id]);
@@ -622,6 +633,7 @@ fn route(board: &Board, obj: &Object) -> Value {
         row["layer_variant"] = true.into();
     }
     row["layers"] = layer_names(board, obj);
+    without_ring(&mut row, board, obj);
     row
 }
 

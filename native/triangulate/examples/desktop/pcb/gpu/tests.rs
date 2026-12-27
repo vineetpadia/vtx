@@ -160,7 +160,7 @@ fn instanced_once_and_spatially_partitioned() {
         board.objects.push(o);
     }
     let g = Geometry::build(&board, &AtomicBool::new(false)).unwrap();
-    assert_eq!(size_of::<Camera>(), 128);
+    assert_eq!(size_of::<Camera>(), 160);
     assert_eq!(size_of::<Rectangle>(), 32);
     assert_eq!(g.bytes(), (24 + 8) * board.objects.len());
     assert_eq!(g.buckets.len(), 1);

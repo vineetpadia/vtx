@@ -1,4 +1,9 @@
-use super::{object, Expr, Fields, Kind, Object, Pt, Reader, Shape};
+use super::{
+    aperture::{grow, shrink},
+    object,
+    stroke::{dashed, hatched},
+    Expr, Fields, Kind, Object, Pt, Reader, Shape,
+};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 #[derive(Clone, Copy)]
@@ -60,9 +65,10 @@ fn circle(out: &mut Vec<Shape>, [x, y]: Pt, radius: i64, width: i64, fill: bool)
     if fill || width >= 2 * radius {
         out.push(Shape::Stroke([x, y], [x, y], 2 * radius + width));
     } else {
+        // From angle zero onwards, where the dashes of a circle start.
         let (left, right) = ([x - radius, y], [x + radius, y]);
-        out.push(Shape::Arc(left, [x, y - radius], right, width));
         out.push(Shape::Arc(right, [x, y + radius], left, width));
+        out.push(Shape::Arc(left, [x, y - radius], right, width));
     }
 }
 
@@ -149,13 +155,12 @@ fn curve(out: &mut Vec<Shape>, p: &[Pt], width: i64) -> Option<()> {
     Some(())
 }
 
-fn cross(a: Pt, b: Pt, c: Pt) -> i128 {
+pub(super) fn cross(a: Pt, b: Pt, c: Pt) -> i128 {
     (b[0] - a[0]) as i128 * (c[1] - a[1]) as i128 - (b[1] - a[1]) as i128 * (c[0] - a[0]) as i128
 }
 
-// Only arcs embedded in polygon contours need flattening. Keep all three
-// exact vertices and choose the sweep through mid (including major arcs).
-fn polygon_arc(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt) -> Option<()> {
+/// Centre, radius, start angle and signed sweep (through b, including major arcs).
+pub(super) fn circle_through(a: Pt, b: Pt, c: Pt) -> Option<([f64; 2], f64, f64, f64)> {
     let det = 2. * cross(a, b, c) as f64;
     if det == 0. {
         return None;
@@ -168,15 +173,23 @@ fn polygon_arc(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt) -> Option<()> {
     if r > 1e13 {
         return None;
     }
-    let (cx, cy) = (a[0] as f64 + x, a[1] as f64 + y);
-    let angle = |p: Pt| (p[1] as f64 - cy).atan2(p[0] as f64 - cx);
+    let start = (-y).atan2(-x);
     let sign = det.signum();
+    let sweep = (((h - y).atan2(w - x) - start) * sign).rem_euclid(TAU) * sign;
+    Some(([a[0] as f64 + x, a[1] as f64 + y], r, start, sweep))
+}
+
+// Only arcs embedded in polygon contours need flattening. Keep all three
+// exact vertices and choose the sweep through mid (including major arcs).
+fn polygon_arc(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt) -> Option<()> {
+    let ([cx, cy], r, start, sweep) = circle_through(a, b, c)?;
+    let sign = sweep.signum();
+    let angle = (b[1] as f64 - cy).atan2(b[0] as f64 - cx);
+    let half = ((angle - start) * sign).rem_euclid(TAU) * sign;
     if out.last() != Some(&a) {
         out.push(a);
     }
-    for (start, end) in [(a, b), (b, c)] {
-        let theta = angle(start);
-        let sweep = ((angle(end) - theta) * sign).rem_euclid(TAU) * sign;
+    for (theta, sweep, end) in [(start, half, b), (start + half, sweep - half, c)] {
         let n = (sweep.abs() * (r / 8000.).sqrt()).ceil().clamp(1., 512.) as usize;
         for i in 1..n {
             let (s, c) = (theta + sweep * i as f64 / n as f64).sin_cos();
@@ -185,6 +198,69 @@ fn polygon_arc(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt) -> Option<()> {
         out.push(end);
     }
     Some(())
+}
+
+// KiCad draws three collinear points as the chord, and equal end points with
+// a distinct middle as a full circle.
+fn flat_arc(out: &mut Vec<Shape>, a: Pt, b: Pt, c: Pt, width: i64) {
+    if a != c || a == b {
+        out.push(Shape::Stroke(a, c, width));
+        return;
+    }
+    let [x, y] = [0, 1].map(|j| (b[j] - a[j]) / 2);
+    let center = [a[0] + x, a[1] + y];
+    out.push(Shape::Arc(a, [center[0] - y, center[1] + x], b, width));
+    out.push(Shape::Arc(b, [center[0] + y, center[1] - x], a, width));
+}
+
+enum Fill {
+    None,
+    Solid,
+    Hatch(&'static [i64]),
+}
+
+// The closed centre line of an outline, to clip a hatch against.
+fn flatten(outline: &[Shape]) -> Vec<Pt> {
+    let mut out = Vec::new();
+    for shape in outline {
+        match *shape {
+            Shape::Stroke(a, b, _) => out.extend([a, b]),
+            Shape::Arc(a, m, b, _) if polygon_arc(&mut out, a, m, b).is_none() => {
+                out.extend([a, b])
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+// Artwork shrinks stroke by stroke: a line gets thinner, not shorter.
+fn thin(shapes: &[Shape], pen: i64, d: i64) -> Vec<Shape> {
+    let mut out = Vec::new();
+    for shape in shapes {
+        match *shape {
+            Shape::Stroke(a, b, w) if w > 2 * d => out.push(Shape::Stroke(a, b, w - 2 * d)),
+            Shape::Arc(a, m, b, w) if w > 2 * d => out.push(Shape::Arc(a, m, b, w - 2 * d)),
+            Shape::Rect {
+                center,
+                size,
+                angle,
+                radius,
+            } if size[0].min(size[1]) > 2 * d => out.push(Shape::Rect {
+                center,
+                size: size.map(|v| v - 2 * d),
+                angle,
+                radius: (radius - d).max(0),
+            }),
+            Shape::Polygon(_) if pen >= 2 * d => out.push(shape.clone()),
+            Shape::Polygon(_) => {
+                let inset = d - pen / 2;
+                out.extend(shrink(std::slice::from_ref(shape), inset).unwrap_or_default());
+            }
+            _ => (),
+        }
+    }
+    out
 }
 
 impl Reader<'_> {
@@ -230,15 +306,46 @@ impl Reader<'_> {
         let layers = self.layers(f)?;
         let net = self.net(f.get("net"), "");
         let mut item = object(kind, layers, net, component);
-        if item.layers.len() > 1 {
-            self.check_margins(f.0.iter().copied());
-        }
         item.width = self.draw(e, f, xf, false, &mut item.shapes)?;
         if item.shapes.is_empty() {
             return None;
         }
+        let opening = self.artwork_opening(&mut item, f);
         self.board.objects.push(item);
+        self.board.objects.extend(opening);
         Some(())
+    }
+
+    // Copper that also lists a mask layer has an opening there, expanded by
+    // its own clearance or else the board's, but never by the footprint's.
+    fn artwork_opening(&mut self, item: &mut Object, f: Fields<'_, '_>) -> Option<Object> {
+        if item.layers.len() < 2 {
+            return None;
+        }
+        let margin = f.get("solder_mask_margin").nm();
+        let margin = margin.unwrap_or(self.setup.margins.mask);
+        let has = |suffix| {
+            let names = &self.board.layers;
+            move |&id: &usize| names[id].ends_with(suffix)
+        };
+        if margin == 0 || !item.layers.iter().any(has(".Cu")) {
+            return None;
+        }
+        let masks: Vec<_> = item.layers.iter().copied().filter(has(".Mask")).collect();
+        if masks.is_empty() {
+            return None;
+        }
+        item.layers.retain(|id| !masks.contains(id));
+        let mut opening = object(item.kind, masks, item.net, item.component);
+        opening.secondary = true;
+        opening.width = (item.width + 2 * margin).max(0);
+        if margin > 0 {
+            opening.shapes.clone_from(&item.shapes);
+            grow(&mut opening.shapes, margin);
+        } else {
+            opening.shapes = thin(&item.shapes, item.width, -margin);
+        }
+        (!opening.shapes.is_empty()).then_some(opening)
     }
 
     // Copper custom primitives, board graphics and footprint graphics use
@@ -262,18 +369,19 @@ impl Reader<'_> {
         } else {
             f.get("width")
         };
-        if !matches!(stroke.field("type").first(), "" | "default" | "solid") {
-            self.warn("Dashed strokes displayed as solid");
-        }
-        let filled = match f.get("fill").first() {
-            "solid" | "yes" | "true" => true,
-            "" => custom && tag == "poly",
-            "no" | "none" | "false" => false,
+        let fill = match f.get("fill").first() {
+            "solid" | "yes" | "true" => Fill::Solid,
+            "" if custom && tag == "poly" => Fill::Solid,
+            "" | "no" | "none" | "false" => Fill::None,
+            "hatch" => Fill::Hatch(&[1]),
+            "reverse_hatch" => Fill::Hatch(&[-1]),
+            "cross_hatch" => Fill::Hatch(&[1, -1]),
             _ => {
-                self.warn("Hatched graphic fills displayed as outlines");
-                false
+                self.warn("Unrecognized graphic fill displayed as an outline");
+                Fill::None
             }
         };
+        let filled = matches!(fill, Fill::Solid);
         let mut width = if pen.present() { pen.nm()? } else { 0 };
         // KiCad artwork (including the RoyalBlue and One-Air demos) uses
         // -1 nm for a filled polygon without an additional outline stroke.
@@ -284,8 +392,57 @@ impl Reader<'_> {
             return None;
         }
         if width == 0 && !filled {
-            width = 50_000;
+            width = 100_000;
         }
+        let style = match stroke.field("type").first() {
+            "" | "default" | "solid" => "",
+            style @ ("dash" | "dot" | "dash_dot" | "dash_dot_dot") => style,
+            _ => {
+                self.warn("Unrecognized line style displayed as solid");
+                ""
+            }
+        };
+        let pattern = self.setup.dashes.pattern(style, width);
+        if pattern.is_none() && !matches!(fill, Fill::Hatch(_)) {
+            self.trace(e, f, xf, tag, filled, width, out)?;
+            return Some(width);
+        }
+        let mut outline = Vec::new();
+        self.trace(e, f, xf, tag, false, width, &mut outline)?;
+        match fill {
+            Fill::Solid if matches!(tag, "poly" | "rect" | "circle") => {
+                self.trace(e, f, xf, tag, true, 0, out)?
+            }
+            Fill::Hatch(slopes) => {
+                let contour = flatten(&outline);
+                if !hatched(out, &contour, slopes, width, &mut self.budget) {
+                    self.warn("Very dense hatching is incomplete");
+                }
+            }
+            _ => (),
+        }
+        if let Some(pattern) = pattern {
+            let joined = matches!(tag, "circle" | "curve");
+            if !dashed(&mut outline, &pattern, joined, &mut self.budget) {
+                self.warn("Very dense dashed lines displayed as solid");
+            }
+        }
+        out.append(&mut outline);
+        Some(width)
+    }
+
+    // One solid outline or, for closed shapes, the interior including its pen.
+    #[allow(clippy::too_many_arguments)]
+    fn trace(
+        &mut self,
+        e: Expr<'_>,
+        f: Fields<'_, '_>,
+        xf: Transform,
+        tag: &str,
+        filled: bool,
+        width: i64,
+        out: &mut Vec<Shape>,
+    ) -> Option<()> {
         match tag {
             "segment" | "line" => out.push(Shape::Stroke(
                 xf.apply(f.get("start").pair()?),
@@ -308,8 +465,7 @@ impl Reader<'_> {
                     mid
                 };
                 if cross(a, b, c) == 0 {
-                    self.warn("Degenerate arcs displayed as lines");
-                    out.push(Shape::Stroke(a, c, width));
+                    flat_arc(out, a, b, c, width);
                 } else {
                     out.push(Shape::Arc(a, b, c, width));
                 }
@@ -355,7 +511,7 @@ impl Reader<'_> {
             }
             _ => return None,
         }
-        Some(width)
+        Some(())
     }
 
     pub(super) fn zone(&mut self, f: Fields<'_, '_>, component: Option<usize>) -> Option<()> {
@@ -367,8 +523,13 @@ impl Reader<'_> {
         } else {
             self.net(f.get("net"), f.get("net_name").first())
         };
-        if f.flag("filled_areas_thickness") {
-            self.warn("Legacy zone fill strokes not expanded");
+        // Up to KiCad 9, contours are the centre line of a round pen as wide
+        // as the minimum thickness, unless the zone says otherwise.
+        let mut pen = 0;
+        if self.board.version <= 20241229
+            && !matches!(f.get("filled_areas_thickness").first(), "no" | "false")
+        {
+            pen = f.get("min_thickness").nm().unwrap_or(0).max(0);
         }
         let mut filled: Vec<Object> = Vec::new();
         if !keepout {
@@ -410,7 +571,10 @@ impl Reader<'_> {
                         }
                         // Fractured polygons encode holes with overlapping bridges.
                         // Keep order and duplicate vertices exactly as stored.
-                        Some(p) if p.len() >= 3 => out.push(Shape::Polygon(p)),
+                        Some(p) if p.len() >= 3 => {
+                            stroke_path(out, &p, pen);
+                            out.push(Shape::Polygon(p));
+                        }
                         _ => self.warn("Skipped malformed stored zone contour"),
                     }
                 }

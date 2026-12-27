@@ -132,6 +132,11 @@ impl View {
                         .collect::<Vec<_>>()
                         .join(", ");
                     field(ui, "Layers", layers, false);
+                    let bare = o.bare().iter().filter(|l| o.layers.contains(l));
+                    let bare: Vec<_> = bare.map(|&l| board.layers[l].as_str()).collect();
+                    if !bare.is_empty() {
+                        field(ui, "No ring", bare.join(", "), false);
+                    }
                     if o.width > 0 {
                         let label = if o.kind == Kind::Via {
                             "Diameter"

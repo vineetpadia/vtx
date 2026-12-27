@@ -181,7 +181,7 @@ pub(super) trait Instance: Pod {
 }
 impl Instance for Stroke {
     fn extent(self) -> (Aabb, u32) {
-        (bounds(self.a, self.b, self.radius), self.id)
+        (bounds(self.a, self.b, self.radius.abs()), self.id)
     }
 }
 impl Instance for Rectangle {
@@ -280,6 +280,7 @@ impl<T: Instance> Stream<T> {
 
 pub(super) struct Bucket {
     pub layers: Vec<usize>,
+    pub bare: Vec<usize>, // subset without rings, where only drills show
     pub kind: Kind,
     pub fills: Stream<Strip>,
     pub rects: Stream<Rectangle>,
@@ -291,6 +292,7 @@ impl Bucket {
     fn new(layers: &[usize], kind: Kind) -> Self {
         Self {
             layers: layers.to_vec(),
+            bare: Vec::new(),
             kind,
             fills: Default::default(),
             rects: Default::default(),
@@ -379,10 +381,11 @@ impl Geometry {
             }
             let kind = obj.kind as u32;
             let group = *lookup
-                .entry((kind, obj.layers.as_slice()))
+                .entry((kind, obj.layers.as_slice(), obj.bare()))
                 .or_insert_with(|| {
                     let idx = buckets.len();
                     buckets.push(Bucket::new(&obj.layers, obj.kind));
+                    buckets[idx].bare = obj.bare().to_vec();
                     idx
                 });
             if group > (u32::MAX >> 3) as usize || obj.net >= u32::MAX as usize {
@@ -391,7 +394,11 @@ impl Geometry {
             records.push([obj.net as u32, (group as u32) << 3 | kind]);
             let batch = &mut buckets[group];
             if let Some((a, b, diameter)) = obj.drill {
-                batch.drills.data.push(space.stroke(a, b, diameter, id));
+                let mut hole = space.stroke(a, b, diameter, id);
+                if !obj.plated() {
+                    hole.radius = -hole.radius; // drawn with a rim, see board.wgsl
+                }
+                batch.drills.data.push(hole);
             }
             for shape in &obj.shapes {
                 check(cancel)?;

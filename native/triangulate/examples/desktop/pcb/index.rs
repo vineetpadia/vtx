@@ -198,7 +198,11 @@ impl Index {
             } else if drilled && depth <= 0. {
                 return;
             }
-            let distance = self.details.distance(id, obj, at, window).max(depth);
+            let distance = if obj.bare().contains(&layer) {
+                depth.abs() // no ring here, only the edge of the hole
+            } else {
+                self.details.distance(id, obj, at, window).max(depth)
+            };
             // A tiny numerical allowance on analytic boundaries, far below 1 nm.
             if distance > tolerance as f64 + 1e-6 {
                 return;
