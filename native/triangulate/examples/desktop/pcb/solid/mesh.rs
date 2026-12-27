@@ -1,11 +1,11 @@
 //! Closed meshes from contours: flat caps that share every vertex with the
 //! vertical walls between them.
+use super::super::{Pt, MM};
 use super::{
     flat::{Contours, GRID, P},
     sweep::triangulate,
     AtomicBool, Mesh,
 };
-use super::super::{Pt, MM};
 
 /// Where the integer grid sits on the board.
 #[derive(Clone, Copy)]
@@ -13,7 +13,11 @@ pub struct Frame(pub Pt);
 impl Frame {
     fn place(self, [x, y]: P, z: f64) -> [f32; 3] {
         let mm = |origin: f64, v: i32| ((origin + v as f64 * GRID) / MM) as f32;
-        [mm(self.0[0] as f64, x), mm(-(self.0[1] as f64), y), z as f32]
+        [
+            mm(self.0[0] as f64, x),
+            mm(-(self.0[1] as f64), y),
+            z as f32,
+        ]
     }
 }
 
@@ -37,7 +41,7 @@ impl Mesh {
             .extend(contours.points.iter().map(|&p| frame.place(p, z)));
         base
     }
-    /// Walls from the ring at `low` to the one at `high`, material on the left
+    /// Strips from the ring at `low` to the one at `high`, material on the left
     /// of every contour.
     pub(super) fn walls(&mut self, contours: &Contours, low: u32, high: u32) {
         self.triangles.reserve(2 * contours.points.len());
@@ -50,6 +54,14 @@ impl Mesh {
                 i = j;
             }
             start = end;
+        }
+    }
+    /// A convex counterclockwise ring needs no sweep.
+    pub(super) fn fan(&mut self, base: u32, n: u32, face: Face) {
+        for i in 1..n - 1 {
+            let (a, b) = (base + i, base + i + 1);
+            let turned = if face == Face::Up { [a, b] } else { [b, a] };
+            self.triangles.push([base, turned[0], turned[1]]);
         }
     }
     pub(super) fn cap(&mut self, triangles: &[[u32; 3]], face: Face, index: impl Fn(u32) -> u32) {

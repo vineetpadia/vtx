@@ -66,11 +66,12 @@ impl Sweep<'_> {
     // Collinear vertices wait for a vertex that sees both sides, except where
     // the chain folds back on itself (a contact of two contours).
     fn cuts(&self, turn: i64, far: u32, mid: u32, p: P) -> bool {
-        turn > 0 || turn == 0 && {
-            let [f, m] = [far, mid].map(|n| self.at(n));
-            let dot = |j: usize| (f[j] - m[j]) as i64 * (p[j] - m[j]) as i64;
-            dot(0) + dot(1) >= 0
-        }
+        turn > 0
+            || turn == 0 && {
+                let [f, m] = [far, mid].map(|n| self.at(n));
+                let dot = |j: usize| (f[j] - m[j]) as i64 * (p[j] - m[j]) as i64;
+                dot(0) + dot(1) >= 0
+            }
     }
     fn push_right(&mut self, chain: &mut [u32; 2], vertex: u32) {
         let p = self.points[vertex as usize];
@@ -123,7 +124,10 @@ impl Sweep<'_> {
             // No area below (contact, or a chain of one): the nearest vertex.
             let away = |s: &Self, n: u32| {
                 let q = s.at(n);
-                [0, 1].map(|j| (q[j] as i64 - p[j] as i64).pow(2)).iter().sum::<i64>()
+                [0, 1]
+                    .map(|j| (q[j] as i64 - p[j] as i64).pow(2))
+                    .iter()
+                    .sum::<i64>()
             };
             let (mut n, mut best) = (head, (away(self, head), head));
             while n != tail {
@@ -164,7 +168,11 @@ pub fn triangulate(
         }
         start = end;
     }
-    let mut order: Vec<_> = points.iter().zip(0u32..).map(|(&p, i)| (key(p), i)).collect();
+    let mut order: Vec<_> = points
+        .iter()
+        .zip(0u32..)
+        .map(|(&p, i)| (key(p), i))
+        .collect();
     order.sort_unstable();
     check(cancel)?;
     let mut sweep = Sweep {

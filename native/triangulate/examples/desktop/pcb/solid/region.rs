@@ -1,10 +1,11 @@
 //! Polygon booleans on the integer grid.
 use super::{
     check,
-    flat::{cross, Contours, P},
+    flat::{area, cross, Contours, P},
     sweep::triangulate,
     AtomicBool,
 };
+pub use i_overlay::core::overlay_rule::OverlayRule as Rule;
 use i_overlay::{
     core::{
         fill_rule::FillRule,
@@ -12,13 +13,12 @@ use i_overlay::{
         solver::Solver,
     },
     i_float::int::point::IntPoint,
-    i_shape::flat::buffer::FlatContoursBuffer,
 };
-pub use i_overlay::core::overlay_rule::OverlayRule as Rule;
 
 // Snapping to the grid can leave specks between shapes that nearly touch.
 const SPECK: u64 = 500; // 5 square micrometres, in square grid units
 
+// Every outer contour is followed by its own holes.
 fn run(parts: [&Contours; 2], rule: Rule, fill: FillRule) -> Contours {
     let options = IntOverlayOptions {
         min_output_area: SPECK,
@@ -31,16 +31,11 @@ fn run(parts: [&Contours; 2], rule: Rule, fill: FillRule) -> Contours {
             overlay.add_path_iter(contour.iter().map(|p| IntPoint::new(p[0], p[1])), kind);
         }
     }
-    let mut flat = FlatContoursBuffer::default();
-    overlay.overlay_into(rule, fill, &mut flat);
-    let mut out = Contours {
-        points: Vec::with_capacity(flat.points.len()),
-        ends: Vec::with_capacity(flat.ranges.len()),
-    };
-    for range in flat.ranges {
-        if range.len() >= 3 {
-            let points = &flat.points[range];
-            out.points.extend(points.iter().map(|p| -> P { [p.x, p.y] }));
+    let mut out = Contours::default();
+    for contour in overlay.overlay(rule, fill).iter().flatten() {
+        if contour.len() >= 3 {
+            out.points
+                .extend(contour.iter().map(|p| -> P { [p.x, p.y] }));
             out.ends.push(out.points.len() as u32);
         }
     }
@@ -81,7 +76,10 @@ fn dense(contours: &Contours) -> bool {
         }
     }
     cells.sort_unstable();
-    let squares: usize = cells.chunk_by(|a, b| a == b).map(|c| c.len() * c.len()).sum();
+    let squares: usize = cells
+        .chunk_by(|a, b| a == b)
+        .map(|c| c.len() * c.len())
+        .sum();
     squares > 48 * cells.len()
 }
 
@@ -90,12 +88,13 @@ fn thin(contours: &Contours, cancel: &AtomicBool) -> Result<Contours, String> {
     let none = Contours::default();
     let mut parts = Vec::new();
     let mut part = Contours::default();
-    for (i, contour) in contours.iter().enumerate() {
-        part.points.extend_from_slice(contour);
-        part.ends.push(part.points.len() as u32);
-        if i % 16 == 15 {
+    for contour in contours.iter() {
+        // A hole means nothing without the contour before it.
+        if part.ends.len() >= 16 && area(contour) > 0 {
             parts.push(std::mem::take(&mut part));
         }
+        part.points.extend_from_slice(contour);
+        part.ends.push(part.points.len() as u32);
     }
     parts.push(part);
     loop {
@@ -118,7 +117,11 @@ fn thin(contours: &Contours, cancel: &AtomicBool) -> Result<Contours, String> {
 /// proof that there are none; otherwise resolve the polygon by itself. Returns
 /// whether it was crossing.
 pub fn settle(out: &mut Contours, cancel: &AtomicBool) -> Result<bool, String> {
-    let from = out.ends.len().checked_sub(2).map_or(0, |i| out.ends[i] as usize);
+    let from = out
+        .ends
+        .len()
+        .checked_sub(2)
+        .map_or(0, |i| out.ends[i] as usize);
     let points = &out.points[from..];
     let end = [points.len() as u32];
     let proper = triangulate(points, &end, cancel)?.is_some_and(|t| {
@@ -135,15 +138,20 @@ pub fn settle(out: &mut Contours, cancel: &AtomicBool) -> Result<bool, String> {
         ends: end.to_vec(),
     };
     out.ends.pop();
-    let area = super::flat::area(&part.points);
-    let part = run([&part, &Contours::default()], Rule::Subject, FillRule::NonZero);
+    let size = area(&part.points);
+    let part = run(
+        [&part, &Contours::default()],
+        Rule::Subject,
+        FillRule::NonZero,
+    );
     // Contours may touch themselves, as those with bridged holes do.
-    let kept: i128 = part.iter().map(super::flat::area).sum();
+    let kept: i128 = part.iter().map(area).sum();
     out.append(&part);
-    Ok((kept - area).abs() > area / 10_000 + 1000)
+    Ok((kept - size).abs() > size / 10_000 + 1000)
 }
 
-/// Every input contour is counterclockwise, so overlaps only add up.
+/// Every input contour is counterclockwise, so overlaps only add up, or else a
+/// hole that directly follows the contour it belongs to.
 pub fn boolean(
     subject: &Contours,
     clip: &Contours,
@@ -151,16 +159,33 @@ pub fn boolean(
     cancel: &AtomicBool,
 ) -> Result<Contours, String> {
     check(cancel)?;
-    let thinned = [subject, clip].map(|c| dense(c).then(|| thin(c, cancel)).transpose());
-    let [a, b] = thinned;
-    let (a, b) = (a?, b?);
+    let thinned = |c| dense(c).then(|| thin(c, cancel)).transpose();
+    let (a, b) = (thinned(subject)?, thinned(clip)?);
     let parts = [a.as_ref().unwrap_or(subject), b.as_ref().unwrap_or(clip)];
     let out = run(parts, rule, FillRule::NonZero);
     check(cancel)?;
     Ok(out)
 }
 
+/// What lies outside a region, out to a margin around both of these.
+pub fn outside(region: &Contours, art: &Contours) -> Contours {
+    let mut frame = Contours::default();
+    if let (Some(a), Some(b)) = (region.bounds(), art.bounds()) {
+        let lo = [0, 1].map(|j| a[0][j].min(b[0][j]) - 1000);
+        let hi = [0, 1].map(|j| a[1][j].max(b[1][j]) + 1000);
+        frame
+            .points
+            .extend([lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]);
+        frame.ends.push(4);
+    }
+    run([&frame, region], Rule::Difference, FillRule::NonZero)
+}
+
 /// Loops inside loops are holes, loops inside those are material again.
 pub fn nested(loops: &Contours) -> Contours {
-    run([loops, &Contours::default()], Rule::Subject, FillRule::EvenOdd)
+    run(
+        [loops, &Contours::default()],
+        Rule::Subject,
+        FillRule::EvenOdd,
+    )
 }

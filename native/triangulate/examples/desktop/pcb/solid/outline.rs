@@ -98,12 +98,18 @@ fn collect(object: &Object, pen: &mut Builder, edges: &mut Vec<Edge>) {
 // Interior points of an edge, in the direction of its ends.
 fn bend(edge: &Edge, pen: &Builder) -> Vec<[f64; 2]> {
     let [a, b] = edge.ends.map(|p| pen.local(p));
-    let Some(circle) = edge.curved.then(|| Circle::through(a, pen.local(edge.mid), b)).flatten() else {
+    let Some(circle) = edge
+        .curved
+        .then(|| Circle::through(a, pen.local(edge.mid), b))
+        .flatten()
+    else {
         return Vec::new();
     };
     let part = circle.sweep.abs() / std::f64::consts::TAU;
     let n = ((turns(circle.radius, 0.02) as f64 * part).ceil() as usize).max(1);
-    (1..n).map(|i| circle.at(circle.sweep * i as f64 / n as f64)).collect()
+    (1..n)
+        .map(|i| circle.at(circle.sweep * i as f64 / n as f64))
+        .collect()
 }
 
 fn distinct(loops: Contours) -> Contours {
@@ -175,7 +181,10 @@ pub fn build(board: &Board, origin: Pt, cancel: &AtomicBool) -> Result<Outline, 
     for (i, edge) in edges.iter().enumerate() {
         let [a, b] = [2 * i, 2 * i + 1].map(|k| nodes.root(k as u32));
         let mids = seen.entry([a.min(b), a.max(b)]).or_default();
-        let new = !mids.iter().take(64).any(|&m| apart(m, edge.mid) <= 10. * SAME as f64)
+        let new = !mids
+            .iter()
+            .take(64)
+            .any(|&m| apart(m, edge.mid) <= 10. * SAME as f64)
             && (a != b || edge.curved);
         if new {
             mids.push(edge.mid);
@@ -252,7 +261,9 @@ pub fn build(board: &Board, origin: Pt, cancel: &AtomicBool) -> Result<Outline, 
                     let from = pen.local(edges[e].ends[back]);
                     let bend = &bends[e];
                     let to = if back == 0 { bend.first() } else { bend.last() };
-                    let to = to.copied().unwrap_or_else(|| pen.local(edges[e].ends[1 - back]));
+                    let to = to
+                        .copied()
+                        .unwrap_or_else(|| pen.local(edges[e].ends[1 - back]));
                     (to[1] - from[1]).atan2(to[0] - from[0])
                 };
                 angle(a).total_cmp(&angle(b))
@@ -306,7 +317,9 @@ pub fn build(board: &Board, origin: Pt, cancel: &AtomicBool) -> Result<Outline, 
     };
     for &e in &open {
         let ends = edges[e].ends.map(|p| pen.local(p));
-        ends.iter().chain(&bends[e]).for_each(|&p| include(&mut around, p));
+        ends.iter()
+            .chain(&bends[e])
+            .for_each(|&p| include(&mut around, p));
     }
     // Loose lines within the board are clutter. Beyond the closed part they are
     // the outline itself, and that part is at most its cutouts.
@@ -334,7 +347,10 @@ pub fn build(board: &Board, origin: Pt, cancel: &AtomicBool) -> Result<Outline, 
         loops.append(&std::mem::take(&mut pen.out));
         loops = distinct(loops);
     } else if !open.is_empty() {
-        warnings.push(format!("Board outline: ignored {} loose line(s)", open.len()));
+        warnings.push(format!(
+            "Board outline: ignored {} loose line(s)",
+            open.len()
+        ));
     }
     let mut region = region::nested(&loops);
     if region.is_empty() {

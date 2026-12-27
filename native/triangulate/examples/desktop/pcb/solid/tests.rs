@@ -4,7 +4,15 @@ use super::*;
 use std::{f64::consts::PI, sync::Arc};
 
 const LAYERS: [&str; 9] = [
-    "F.Cu", "In1.Cu", "In2.Cu", "B.Cu", "F.Mask", "B.Mask", "F.SilkS", "B.SilkS", "Edge.Cuts",
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "B.Cu",
+    "F.Mask",
+    "B.Mask",
+    "F.SilkS",
+    "B.SilkS",
+    "Edge.Cuts",
 ];
 const EDGE: usize = 8;
 
@@ -36,8 +44,19 @@ fn lines(points: &[(f64, f64)]) -> Vec<Shape> {
         .map(|(a, b)| Shape::Stroke(at(a.0, a.1), at(b.0, b.1), mm(0.1)))
         .collect()
 }
-fn drilled(kind: Kind, contact: &str, layers: &[usize], ends: [Pt; 2], drill: f64, size: f64) -> Object {
-    let mut o = object(kind, layers, vec![Shape::Stroke(ends[0], ends[1], mm(size))]);
+fn drilled(
+    kind: Kind,
+    contact: &str,
+    layers: &[usize],
+    ends: [Pt; 2],
+    drill: f64,
+    size: f64,
+) -> Object {
+    let mut o = object(
+        kind,
+        layers,
+        vec![Shape::Stroke(ends[0], ends[1], mm(size))],
+    );
     o.drill = Some((ends[0], ends[1], mm(drill)));
     o.contact = Some(Arc::new(Contact {
         kind: contact.into(),
@@ -72,7 +91,9 @@ fn solid(board: &Board) -> Solid {
 impl Solid {
     fn part(&self, name: &str) -> &Mesh {
         let part = self.parts.iter().find(|p| p.name == name);
-        &part.unwrap_or_else(|| panic!("no {name}: {:?}", self.warnings)).mesh
+        &part
+            .unwrap_or_else(|| panic!("no {name}: {:?}", self.warnings))
+            .mesh
     }
 }
 
@@ -84,10 +105,14 @@ fn closed(name: &str, mesh: &Mesh) {
         .flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]])
         .collect();
     edges.sort_unstable();
-    assert!(edges.windows(2).all(|w| w[0] != w[1]), "{name}: repeated edge");
+    assert!(
+        edges.windows(2).all(|w| w[0] != w[1]),
+        "{}: repeated edge",
+        name
+    );
     for &[a, b] in &edges {
         assert!((a as usize) < mesh.positions.len());
-        assert!(edges.binary_search(&[b, a]).is_ok(), "{name}: open edge");
+        assert!(edges.binary_search(&[b, a]).is_ok(), "{}: open edge", name);
     }
 }
 fn volume(mesh: &Mesh) -> f64 {
@@ -99,7 +124,8 @@ fn volume(mesh: &Mesh) -> f64 {
                 let p = mesh.positions[i as usize];
                 [0, 1, 2].map(|k| p[k] as f64 - o[k])
             });
-            a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2])
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+                + a[1] * (b[2] * c[0] - b[0] * c[2])
                 + a[2] * (b[0] * c[1] - b[1] * c[0])
         })
         .sum::<f64>()
@@ -107,10 +133,19 @@ fn volume(mesh: &Mesh) -> f64 {
 }
 fn range(mesh: &Mesh, axis: usize) -> [f64; 2] {
     let v = mesh.positions.iter().map(|p| p[axis] as f64);
-    [v.clone().fold(f64::MAX, f64::min), v.fold(f64::MIN, f64::max)]
+    [
+        v.clone().fold(f64::MAX, f64::min),
+        v.fold(f64::MIN, f64::max),
+    ]
 }
 fn near(a: f64, b: f64, tolerance: f64) {
-    assert!((a - b).abs() <= tolerance, "{a} is not {b} +- {tolerance}");
+    assert!(
+        (a - b).abs() <= tolerance,
+        "{} is not {} +- {}",
+        a,
+        b,
+        tolerance
+    );
 }
 // What chords of up to 5 um error can take from a circle.
 fn chords(radius: f64) -> f64 {
@@ -124,15 +159,37 @@ fn board_with_cutout_hole_and_slot() {
         &[EDGE],
         lines(&[(110., 60.), (110., 65.), (120., 65.), (120., 60.)]),
     )];
-    o.push(drilled(Kind::Pad, "np_thru_hole", &[0, 1, 2, 3, 4, 5], [at(130., 70.); 2], 3.2, 3.2));
-    o.push(drilled(Kind::Pad, "thru_hole", &[0, 1, 2, 3, 4, 5], [at(104., 74.), at(107., 74.)], 1., 2.));
+    o.push(drilled(
+        Kind::Pad,
+        "np_thru_hole",
+        &[0, 1, 2, 3, 4, 5],
+        [at(130., 70.); 2],
+        3.2,
+        3.2,
+    ));
+    o.push(drilled(
+        Kind::Pad,
+        "thru_hole",
+        &[0, 1, 2, 3, 4, 5],
+        [at(104., 74.), at(107., 74.)],
+        1.,
+        2.,
+    ));
     let s = solid(&board(o));
     assert_eq!(s.warnings, [""; 0]);
     let holes = 50. + PI * 1.6 * 1.6 + (PI * 0.25 + 3.);
     let t = 1.6 - 2. * 0.045;
     let body = s.part("Substrate");
-    near(volume(body), (1200. - holes) * t, (chords(1.6) + chords(0.5)) * t);
-    for (axis, [lo, hi]) in [[100., 140.], [-80., -50.], [0., t]].iter().copied().enumerate() {
+    near(
+        volume(body),
+        (1200. - holes) * t,
+        (chords(1.6) + chords(0.5)) * t,
+    );
+    for (axis, [lo, hi]) in [[100., 140.], [-80., -50.], [0., t]]
+        .iter()
+        .copied()
+        .enumerate()
+    {
         let [a, b] = range(body, axis);
         near(a, lo, 1e-5);
         near(b, hi, 1e-5);
@@ -175,7 +232,10 @@ fn sides_and_orientation() {
         near(b, z[1], 1e-6);
         near(range(m, 1)[0] + range(m, 1)[1], -120., 1e-4);
         // Counterclockwise with Y up: the right end is the higher one.
-        let right = m.positions.iter().fold([0f32; 3], |a, &b| if b[0] > a[0] { b } else { a });
+        let right = m
+            .positions
+            .iter()
+            .fold([0f32; 3], |a, &b| if b[0] > a[0] { b } else { a });
         assert!(right[1] > -60.);
         for t in &m.triangles {
             let [a, b, c] = t.map(|i| m.positions[i as usize]);
@@ -218,7 +278,14 @@ fn stacked_blind_and_buried_vias() {
         via("blind", &[0, 1]),
         via("buried", &[1, 2]),
         via("blind", &[2, 3]),
-        drilled(Kind::Via, "through", &[0, 1, 2, 3], [at(130., 65.); 2], 0.4, 0.8),
+        drilled(
+            Kind::Via,
+            "through",
+            &[0, 1, 2, 3],
+            [at(130., 65.); 2],
+            0.4,
+            0.8,
+        ),
     ]);
     b.stackup = stackup();
     let s = solid(&b);
@@ -226,7 +293,11 @@ fn stacked_blind_and_buried_vias() {
     let hole = PI * 0.04;
     let t = 1.46;
     // Together the three are one hole through everything but no single one is.
-    near(volume(s.part("Substrate")), (1200. - 2. * hole) * t, chords(0.4) * t);
+    near(
+        volume(s.part("Substrate")),
+        (1200. - 2. * hole) * t,
+        chords(0.4) * t,
+    );
     let [ring, disk] = [PI * 0.16 - hole, PI * 0.16];
     for (name, landed, height) in [
         ("F.Cu", ring, 0.05),
@@ -234,7 +305,11 @@ fn stacked_blind_and_buried_vias() {
         ("In2.Cu", ring, 0.03),
         ("B.Cu", ring, 0.05),
     ] {
-        near(volume(s.part(name)), (ring + landed) * height, 2. * chords(0.4) * height);
+        near(
+            volume(s.part(name)),
+            (ring + landed) * height,
+            2. * chords(0.4) * height,
+        );
     }
     near(range(s.part("In1.Cu"), 2)[1], 1.26, 1e-6);
     let mask = s.parts.iter().find(|p| p.name == "F.Mask").unwrap();
@@ -258,27 +333,38 @@ fn stacked_blind_and_buried_vias() {
 
 #[test]
 fn crowded_holes_stay_closed() {
-    let hole = |kind, x: f64, y: f64| {
-        drilled(Kind::Pad, kind, &[0, 3], [at(x, y); 2], 1., 1.6)
-    };
+    let hole = |kind, x: f64, y: f64| drilled(Kind::Pad, kind, &[0, 3], [at(x, y); 2], 1., 1.6);
     let mut blind = drilled(Kind::Via, "blind", &[0, 1], [at(120., 60.6); 2], 0.4, 0.8);
     blind.contact = Some(Arc::new(Contact {
         kind: "blind".into(),
         ..Default::default()
     }));
-    let s = solid(&board(vec![
+    let b = board(vec![
         hole("thru_hole", 100., 60.), // castellated
         hole("thru_hole", 120., 60.),
         hole("thru_hole", 120.6, 60.), // overlapping
         hole("np_thru_hole", 140., 80.),
         blind,
-    ]));
+    ]);
+    let s = solid(&b);
     assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
     near(range(s.part("Plated holes"), 0)[0], 100., 1e-4);
+    near(range(s.part("F.Cu"), 0)[0], 99.2, 1e-4);
+    let options = Options {
+        clip_copper: true,
+        ..Default::default()
+    };
+    let clipped = build(&b, &options, &AtomicBool::new(false)).unwrap();
+    closed("F.Cu", clipped.part("F.Cu"));
+    near(range(clipped.part("F.Cu"), 0)[0], 100., 1e-4);
     // A half, two sharing a lens, and a quarter in the corner.
     let lens = 0.5 * 0.6f64.acos() - 0.3 * 0.8;
     let holes = PI * 0.25 * 2.75 - lens;
-    near(volume(s.part("Substrate")), (1200. - holes) * 1.51, 4. * chords(0.5) * 1.51);
+    near(
+        volume(s.part("Substrate")),
+        (1200. - holes) * 1.51,
+        4. * chords(0.5) * 1.51,
+    );
 }
 
 #[test]
@@ -295,7 +381,14 @@ fn silkscreen_is_clipped() {
     let s = solid(&board(vec![
         object(Kind::Text, &[6], vec![text]),
         object(Kind::Graphic, &[6], vec![bar]),
-        drilled(Kind::Pad, "thru_hole", &[0, 3, 4, 5], [at(120., 70.); 2], 1., 1.6),
+        drilled(
+            Kind::Pad,
+            "thru_hole",
+            &[0, 3, 4, 5],
+            [at(120., 70.); 2],
+            1.,
+            1.6,
+        ),
     ]));
     let ink = s.part("F.Silkscreen");
     let [lo, hi] = range(ink, 0);
@@ -324,7 +417,12 @@ fn edge(shape: Shape) -> Object {
 fn outlines_are_chained() {
     let line = |a: [f64; 2], b: [f64; 2]| edge(Shape::Stroke(at(a[0], a[1]), at(b[0], b[1]), 1));
     let arc = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| {
-        edge(Shape::Arc(at(a[0], a[1]), at(m[0], m[1]), at(b[0], b[1]), 1))
+        edge(Shape::Arc(
+            at(a[0], a[1]),
+            at(m[0], m[1]),
+            at(b[0], b[1]),
+            1,
+        ))
     };
     let d = 0.5f64.sqrt();
     let stadium = |gap: f64| {
@@ -342,14 +440,18 @@ fn outlines_are_chained() {
     assert_eq!(warnings, [""; 0]);
     let (area, warnings) = outlined(stadium(0.03));
     near(area, 20. + PI, 0.2);
-    assert!(warnings[0].contains("0.030 mm"), "{warnings:?}");
+    assert!(warnings[0].contains("0.030 mm"), "{:?}", warnings);
     // Too far apart: the bounding box, and say so.
     let (area, warnings) = outlined(stadium(0.5));
     near(area, 12. * 2.5, 1e-3);
-    assert!(warnings[0].contains("not closed"), "{warnings:?}");
+    assert!(warnings[0].contains("not closed"), "{:?}", warnings);
 
     let rect = |x: f64, y: f64, w: f64, h: f64| {
-        object(Kind::Footprint, &[EDGE], lines(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]))
+        object(
+            Kind::Footprint,
+            &[EDGE],
+            lines(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]),
+        )
     };
     let circle = |x: f64, r: f64| {
         object(
@@ -378,7 +480,7 @@ fn outlines_are_chained() {
         line([2., 2.], [3., 3.]),
     ]);
     near(area, 200., 1e-3);
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 2, "{:?}", warnings);
     // Nothing but copper.
     let (area, warnings) = outlined(vec![object(
         Kind::Track,
@@ -422,8 +524,14 @@ fn sweep_handles_contacts() {
         tiled(&c);
     };
     // Corner to corner, a corner on an edge, and holes doing the same.
-    shape(&[&[[0, 0], [4, 0], [4, 4], [0, 4]], &[[4, 4], [8, 4], [8, 8], [4, 8]]]);
-    shape(&[&[[0, 0], [9, 0], [9, 9], [0, 9]], &[[9, 4], [12, 1], [12, 7]]]);
+    shape(&[
+        &[[0, 0], [4, 0], [4, 4], [0, 4]],
+        &[[4, 4], [8, 4], [8, 8], [4, 8]],
+    ]);
+    shape(&[
+        &[[0, 0], [9, 0], [9, 9], [0, 9]],
+        &[[9, 4], [12, 1], [12, 7]],
+    ]);
     shape(&[
         &[[0, 0], [9, 0], [9, 9], [0, 9]],
         &[[0, 4], [3, 6], [3, 2]],
@@ -438,7 +546,18 @@ fn sweep_handles_contacts() {
         &[[0, 0], [6, 14], [0, 14]],
     ]);
     // Bridged hole, as KiCad stores fills.
-    shape(&[&[[0, 0], [9, 0], [9, 9], [0, 9], [0, 4], [3, 4], [5, 6], [5, 2], [3, 4], [0, 4]]]);
+    shape(&[&[
+        [0, 0],
+        [9, 0],
+        [9, 9],
+        [0, 9],
+        [0, 4],
+        [3, 4],
+        [5, 6],
+        [5, 2],
+        [3, 4],
+        [0, 4],
+    ]]);
 }
 
 #[test]
@@ -499,7 +618,14 @@ fn nonsense_is_survived() {
                     text: "x{\n".into(),
                 },
             };
-            let mut o = drilled(Kind::Via, "blind", &[random.below(4) as usize], [a, b], 0., 0.);
+            let mut o = drilled(
+                Kind::Via,
+                "blind",
+                &[random.below(4) as usize],
+                [a, b],
+                0.,
+                0.,
+            );
             o.layers.push(random.below(9) as usize);
             o.drill = Some((a, b, w));
             o.shapes = vec![shape];
@@ -512,17 +638,24 @@ fn nonsense_is_survived() {
 
 #[test]
 fn piled_strokes_and_cancelling() {
-    let pile = (0..3000)
-        .map(|i| {
+    let pile = |layers: &[usize], r: f64| {
+        let stroke = |i| {
             let (s, c) = (i as f64 * 0.7).sin_cos();
-            Shape::Stroke(at(120. - c, 65. - s), at(120. + c, 65. + s), mm(0.5))
-        })
-        .collect();
-    let b = board(vec![object(Kind::Graphic, &[0], pile)]);
+            Shape::Stroke(
+                at(120. - r * c, 65. - r * s),
+                at(120. + r * c, 65. + r * s),
+                mm(0.5),
+            )
+        };
+        object(Kind::Graphic, layers, (0..2000).map(stroke).collect())
+    };
+    let b = board(vec![pile(&[0, 6], 1.), pile(&[4], 0.25)]);
     let start = std::time::Instant::now();
     let s = solid(&b);
-    assert!(start.elapsed().as_secs() < 5);
-    near(volume(s.part("F.Cu")), PI * 1.25 * 1.25 * 0.035, 0.002);
+    assert!(start.elapsed().as_secs() < 10);
+    near(volume(s.part("F.Cu")), PI * 1.5625 * 0.035, 0.002);
+    near(volume(s.part("F.Silkscreen")), PI * 1.3125 * 0.01, 0.001);
+    near(volume(s.part("F.Mask")), (1200. - PI * 0.25) * 0.055, 0.01);
     assert!(build(&b, &Options::default(), &AtomicBool::new(true)).is_err());
 }
 
@@ -547,7 +680,12 @@ fn fixture() {
     let count: usize = result.parts.iter().map(|p| p.mesh.triangles.len()).sum();
     println!("{best:.1} ms, {count} triangles, {:?}", result.warnings);
     for p in &result.parts {
-        println!("  {:14} {:9} {:12.4} mm3", p.name, p.mesh.triangles.len(), volume(&p.mesh));
+        println!(
+            "  {:14} {:9} {:12.4} mm3",
+            p.name,
+            p.mesh.triangles.len(),
+            volume(&p.mesh)
+        );
         closed(&p.name, &p.mesh);
     }
     let Some(path) = std::env::var_os("VTX_PCB_OBJ").map(std::path::PathBuf::from) else {
@@ -556,7 +694,12 @@ fn fixture() {
     use std::fmt::Write;
     let library = path.with_extension("mtl");
     let (mut obj, mut mtl) = (String::new(), String::new());
-    writeln!(obj, "mtllib {}", library.file_name().unwrap().to_str().unwrap()).unwrap();
+    writeln!(
+        obj,
+        "mtllib {}",
+        library.file_name().unwrap().to_str().unwrap()
+    )
+    .unwrap();
     let mut base = 1;
     for (i, p) in result.parts.iter().enumerate() {
         let [r, g, b, a] = p.color.map(|v| v as f32 / 255.);

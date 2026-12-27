@@ -4,11 +4,13 @@ use super::{
     super::{Board, Kind, Pt},
     check,
     flat::{Builder, Contours, GRID, P},
-    mesh::{caps, Face, Frame},
+    mesh::{caps, extrude, Face, Frame},
     region::{boolean, Rule},
-    AtomicBool, Mesh, Stack,
+    AtomicBool, Mesh, Plan, Stack, MM,
 };
 use std::collections::{HashMap, HashSet};
+
+const PLATING: i64 = 25_000; // nm, inwards from the drill
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hole {
@@ -59,32 +61,27 @@ impl Hole {
             _ => [b[0], a[1]],
         }
     }
-    fn draw(&self, pen: &mut Builder, inset: i64) -> usize {
-        let start = pen.out.points.len();
-        // The same number of chords inside and out, so that a tube is a strip.
-        let mut outer = Builder::new(pen.origin);
-        outer.capsule(self.a, self.b, self.diameter);
-        if inset > 0 {
-            let k = 1. - 2. * inset as f64 / self.diameter as f64;
-            let [a, b] = [self.a, self.b].map(|p| pen.local(p));
-            for p in &outer.out.points {
-                let p = p.map(f64::from);
-                // Shrink towards the axis between the two centers.
-                let (u, v) = (b[0] - a[0], b[1] - a[1]);
-                let l = u * u + v * v;
-                let t = if l < 0.25 {
-                    0.
-                } else {
-                    (((p[0] - a[0]) * u + (p[1] - a[1]) * v) / l).clamp(0., 1.)
-                };
-                let c = [a[0] + t * u, a[1] + t * v];
-                pen.put([0, 1].map(|j| c[j] + (p[j] - c[j]) * k));
-            }
-            pen.out.ends.push(pen.out.points.len() as u32);
-        } else {
-            pen.out.append(&outer.out);
+    // Empty for drills too small to matter.
+    fn contour(&self, origin: Pt) -> Contours {
+        let mut pen = Builder::new(origin);
+        pen.capsule(self.a, self.b, self.diameter);
+        pen.out
+    }
+    fn inset(&self) -> i64 {
+        PLATING.min(self.diameter / 4)
+    }
+    // The inside of the plating, vertex by vertex, so that a tube is a strip.
+    fn bore(&self, origin: Pt, outer: &Contours) -> Contours {
+        let mut pen = Builder::new(origin);
+        let axis = [self.a, self.b].map(|p| pen.local(p));
+        let k = 1. - 2. * self.inset() as f64 / self.diameter as f64;
+        for p in &outer.points {
+            let p = p.map(f64::from);
+            let c = foot(p, axis);
+            pen.put([0, 1].map(|j| c[j] + (p[j] - c[j]) * k));
         }
-        pen.out.points.len() - start
+        pen.out.close();
+        pen.out
     }
 }
 
@@ -136,30 +133,57 @@ pub fn contours(origin: Pt, holes: &[Hole], keep: impl Fn(&Hole) -> bool) -> Con
     pen.out
 }
 
-// Distance between two segments; zero where they cross.
-fn distance(a: [P; 2], b: [P; 2]) -> f64 {
-    let f = |p: P| p.map(f64::from);
-    let ([a, b], [c, d]) = (a.map(f), b.map(f));
-    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+// The point of a segment nearest to p.
+fn foot(p: [f64; 2], [a, b]: [[f64; 2]; 2]) -> [f64; 2] {
+    let (u, v) = (b[0] - a[0], b[1] - a[1]);
+    let l = u * u + v * v;
+    if l < 0.25 {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * u + (p[1] - a[1]) * v) / l).clamp(0., 1.);
+    [a[0] + t * u, a[1] + t * v]
+}
+
+// Between two segments; zero where they cross.
+fn distance(e: [[f64; 2]; 2], f: [[f64; 2]; 2]) -> f64 {
+    let turn = |[a, b]: [[f64; 2]; 2], c: [f64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
-    if turn(a, b, c) * turn(a, b, d) < 0. && turn(c, d, a) * turn(c, d, b) < 0. {
+    if turn(e, f[0]) * turn(e, f[1]) < 0. && turn(f, e[0]) * turn(f, e[1]) < 0. {
         return 0.;
     }
-    let point = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
-        let (u, v) = (b[0] - a[0], b[1] - a[1]);
-        let l = u * u + v * v;
-        let t = if l == 0. {
-            0.
-        } else {
-            (((p[0] - a[0]) * u + (p[1] - a[1]) * v) / l).clamp(0., 1.)
-        };
-        (a[0] + t * u - p[0]).hypot(a[1] + t * v - p[1])
+    let away = |p, e| {
+        let q = foot(p, e);
+        (q[0] - p[0]).hypot(q[1] - p[1])
     };
-    point(a, c, d)
-        .min(point(b, c, d))
-        .min(point(c, a, b))
-        .min(point(d, a, b))
+    let ends = [away(e[0], f), away(e[1], f), away(f[0], e), away(f[1], e)];
+    ends.iter().fold(f64::INFINITY, |a, &b| a.min(b))
+}
+
+const CELL: f64 = 20_000.; // 2 mm
+const MARGIN: f64 = 20.; // 2 um
+
+// Visit the cells around a segment. Long ones go in pieces, to follow the line
+// instead of its bounding box. None when out of budget.
+fn visit(e: [[f64; 2]; 2], pad: f64, left: &mut usize, f: &mut impl FnMut(P)) -> Option<()> {
+    let [a, b] = e;
+    let cell = |v: f64| (v / CELL).floor() as i32;
+    let lo = [0, 1].map(|j| cell(a[j].min(b[j]) - pad));
+    let hi = [0, 1].map(|j| cell(a[j].max(b[j]) + pad));
+    let size = [0, 1].map(|j| (hi[j] as i64 - lo[j] as i64 + 1) as usize);
+    let count = size[0].saturating_mul(size[1]);
+    if count > 16 && (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > CELL.max(pad) {
+        let mid = [0, 1].map(|j| (a[j] + b[j]) * 0.5);
+        visit([a, mid], pad, left, f)?;
+        return visit([mid, b], pad, left, f);
+    }
+    *left = left.checked_sub(count)?;
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            f([x, y]);
+        }
+    }
+    Some(())
 }
 
 /// Holes that run into the board edge or into each other, where simple rings of
@@ -171,78 +195,47 @@ pub fn crowded(
     stack: &Stack,
     cancel: &AtomicBool,
 ) -> Result<Vec<bool>, String> {
-    const CELL: i32 = 20_000; // 2 mm
-    const MARGIN: f64 = 20.; // 2 um
     let pen = Builder::new(origin);
-    let axis = |h: &Hole| {
-        [h.a, h.b].map(|p| pen.local(p).map(|v| v.round().clamp(-5e8, 5e8) as i32))
-    };
-    let radius = |h: &Hole| h.diameter as f64 * 0.5 / GRID;
-    let cells = |[a, b]: [P; 2], pad: f64| {
-        let lo = [0, 1].map(|j| ((a[j].min(b[j]) as f64 - pad) as i32).div_euclid(CELL));
-        let hi = [0, 1].map(|j| ((a[j].max(b[j]) as f64 + pad) as i32).div_euclid(CELL));
-        (lo, hi)
-    };
+    let axes: Vec<_> = holes
+        .iter()
+        .map(|h| [h.a, h.b].map(|p| pen.local(p).map(|v| v.clamp(-1e9, 1e9))))
+        .collect();
+    let radius = |i: usize| holes[i].diameter as f64 * 0.5 / GRID + MARGIN;
     let mut grid: HashMap<P, Vec<u32>> = HashMap::new();
     let mut flags = vec![false; holes.len()];
-    for (i, hole) in holes.iter().enumerate() {
-        let (lo, hi) = cells(axis(hole), radius(hole) + MARGIN);
-        // Nothing sensible is this large. Treat it the careful way.
-        if (hi[0] - lo[0]) as i64 * (hi[1] - lo[1]) as i64 > 10_000 {
-            flags.fill(true);
-            return Ok(flags);
+    // Beyond this nothing is sensible. Then take the careful way for all.
+    let mut left = 4_000_000;
+    let mut near = Vec::new();
+    for i in 0..holes.len() {
+        near.clear();
+        let done = visit(axes[i], radius(i), &mut left, &mut |cell| {
+            let cell = grid.entry(cell).or_default();
+            near.extend_from_slice(cell);
+            cell.push(i as u32);
+        });
+        if done.is_none() || near.len() > 100_000 {
+            return Ok(vec![true; holes.len()]);
         }
-        for x in lo[0]..=hi[0] {
-            for y in lo[1]..=hi[1] {
-                let cell = grid.entry([x, y]).or_default();
-                for &j in cell.iter().take(1000) {
-                    let other = &holes[j as usize];
-                    let ([a, b], [c, d]) = (hole.z(stack), other.z(stack));
-                    if a.max(c) >= b.min(d) - 1e-9 {
-                        continue;
-                    }
-                    if distance(axis(hole), axis(other)) < radius(hole) + radius(other) + MARGIN {
-                        flags[i] = true;
-                        flags[j as usize] = true;
-                    }
-                }
-                cell.push(i as u32);
+        let [a, b] = holes[i].z(stack);
+        for j in near.iter().map(|&j| j as usize).filter(|&j| j != i) {
+            let [c, d] = holes[j].z(stack);
+            if a.max(c) < b.min(d) - 1e-9 && distance(axes[i], axes[j]) < radius(i) + radius(j) {
+                flags[i] = true;
+                flags[j] = true;
             }
         }
     }
     check(cancel)?;
     for contour in outline.iter() {
-        let mut a = contour[contour.len() - 1];
-        for &b in contour {
-            // Long edges visit their cells column by column.
-            let (lo, hi) = cells([a, b], MARGIN);
-            let columns = hi[0] as i64 - lo[0] as i64 + 1;
-            for x in lo[0]..=hi[0] {
-                let t = |x: f64| {
-                    let d = (b[0] - a[0]) as f64;
-                    if columns == 1 || d == 0. {
-                        return None;
-                    }
-                    let t = ((x * CELL as f64 - a[0] as f64) / d).clamp(0., 1.);
-                    Some(a[1] as f64 + t * (b[1] - a[1]) as f64)
-                };
-                let (y0, y1) = match (t(x as f64), t(x as f64 + 1.)) {
-                    (Some(p), Some(q)) => (
-                        ((p.min(q) - MARGIN) as i32).div_euclid(CELL),
-                        ((p.max(q) + MARGIN) as i32).div_euclid(CELL),
-                    ),
-                    _ => (lo[1], hi[1]),
-                };
-                for y in y0..=y1 {
-                    for &i in grid.get(&[x, y]).into_iter().flatten() {
-                        let hole = &holes[i as usize];
-                        if !flags[i as usize]
-                            && distance(axis(hole), [a, b]) < radius(hole) + MARGIN
-                        {
-                            flags[i as usize] = true;
-                        }
-                    }
+        let mut a = contour[contour.len() - 1].map(f64::from);
+        for b in contour.iter().map(|b| b.map(f64::from)) {
+            let done = visit([a, b], 0., &mut left, &mut |cell| {
+                for i in grid.get(&cell).into_iter().flatten().map(|&i| i as usize) {
+                    flags[i] = flags[i] || distance(axes[i], [a, b]) < radius(i);
                 }
+            });
+            if done.is_none() {
+                return Ok(vec![true; holes.len()]);
             }
             a = b;
         }
@@ -252,50 +245,44 @@ pub fn crowded(
 }
 
 /// The tube in each plated hole. Blind ones have a floor.
-pub fn barrels(
-    frame: Frame,
-    holes: &[Hole],
-    crowded: &[bool],
-    outline: &Contours,
-    stack: &Stack,
-    wall: i64,
-    cancel: &AtomicBool,
-) -> Result<Mesh, String> {
-    let mut mesh = Mesh::default();
+pub fn barrels(plan: &Plan<'_>) -> Result<Mesh, String> {
+    let (frame, stack) = (plan.frame, plan.stack);
     let last = stack.copper.len() - 1;
-    let inset = |h: &Hole| wall.min(h.diameter / 4);
+    let mut mesh = Mesh::default();
     // Those cut by the board edge, or by another hole, need real booleans.
-    let mut odd: Vec<([usize; 2], [Contours; 2])> = Vec::new();
-    for (hole, &crowded) in holes.iter().zip(crowded) {
-        if !hole.plated {
+    let mut odd: Vec<(Hole, [Contours; 2])> = Vec::new();
+    for (hole, &crowded) in plan.holes.iter().zip(plan.crowded) {
+        check(plan.cancel)?;
+        let outer = hole.contour(frame.0);
+        if !hole.plated || outer.is_empty() {
             continue;
         }
-        check(cancel)?;
-        let mut pen = Builder::new(frame.0);
-        if hole.draw(&mut pen, 0) == 0 {
+        let bore = hole.bore(frame.0, &outer);
+        if !crowded && bore.points.len() == outer.points.len() {
+            tube(
+                &mut mesh,
+                frame,
+                [&outer, &bore],
+                hole.z(stack),
+                hole.reach(last),
+            );
             continue;
         }
-        let outer = std::mem::take(&mut pen.out);
-        hole.draw(&mut pen, inset(hole).max(1));
-        let inner = pen.out;
-        if crowded || inner.points.len() != outer.points.len() {
-            let mut pen = Builder::new(frame.0);
-            pen.capsule(hole.a, hole.b, hole.diameter - 2 * inset(hole));
-            let group = odd.iter().position(|g| g.0 == hole.span).unwrap_or_else(|| {
-                odd.push((hole.span, Default::default()));
-                odd.len() - 1
-            });
-            odd[group].1[0].append(&outer);
-            odd[group].1[1].append(&pen.out);
-            continue;
-        }
-        tube(&mut mesh, frame, &outer, &inner, hole.z(stack), hole.reach(last), wall);
+        let same = |g: &(Hole, _)| g.0.span == hole.span;
+        let group = odd.iter().position(same).unwrap_or_else(|| {
+            odd.push((*hole, Default::default()));
+            odd.len() - 1
+        });
+        let mut bore = *hole;
+        bore.diameter -= 2 * hole.inset();
+        let [outers, bores] = &mut odd[group].1;
+        outers.append(&outer);
+        bores.append(&bore.contour(frame.0));
     }
-    for (span, [outer, inner]) in odd {
-        let ring = boolean(&outer, &inner, Rule::Difference, cancel)?;
-        let ring = boolean(&ring, outline, Rule::Intersect, cancel)?;
-        let hole = Hole { a: [0; 2], b: [0; 2], diameter: 0, plated: true, span };
-        mesh.append(&super::mesh::extrude(frame, &ring, hole.z(stack), cancel)?);
+    for (hole, [outer, bore]) in odd {
+        let ring = boolean(&outer, &bore, Rule::Difference, plan.cancel)?;
+        let ring = boolean(&ring, plan.outline, Rule::Intersect, plan.cancel)?;
+        mesh.append(&extrude(frame, &ring, hole.z(stack), plan.cancel)?);
     }
     Ok(mesh)
 }
@@ -303,150 +290,115 @@ pub fn barrels(
 fn tube(
     mesh: &mut Mesh,
     frame: Frame,
-    outer: &Contours,
-    inner: &Contours,
+    [outer, bore]: [&Contours; 2],
     [z0, z1]: [f64; 2],
     reach: Reach,
-    wall: i64,
 ) {
     let n = outer.points.len() as u32;
-    let floor = (wall as f64 / super::MM).min((z1 - z0) * 0.25);
-    let (y0, y1) = match reach {
-        Reach::Top => (z0 + floor, z1),
-        Reach::Bottom => (z0, z1 - floor),
-        _ => (z0, z1),
+    let floor = (PLATING as f64 / MM).min((z1 - z0) * 0.25);
+    let [y0, y1] = match reach {
+        Reach::Top => [z0 + floor, z1],
+        Reach::Bottom => [z0, z1 - floor],
+        _ => [z0, z1],
     };
     let [o0, o1] = [z0, z1].map(|z| mesh.level(frame, outer, z));
-    let [i0, i1] = [y0, y1].map(|z| mesh.level(frame, inner, z));
+    let [b0, b1] = [y0, y1].map(|z| mesh.level(frame, bore, z));
     mesh.walls(outer, o0, o1);
-    // The opening faces the other way.
-    mesh.walls(inner, i1, i0);
-    let mut ring = |outer: u32, inner: u32, up: bool| {
-        let mut i = n - 1;
-        for j in 0..n {
-            let (a, b, c, d) = (outer + i, outer + j, inner + j, inner + i);
-            if up {
-                mesh.triangles.extend([[a, b, c], [a, c, d]]);
-            } else {
-                mesh.triangles.extend([[a, c, b], [a, d, c]]);
-            }
-            i = j;
-        }
-    };
-    if reach != Reach::Bottom {
-        ring(o1, i1, true);
+    mesh.walls(bore, b1, b0); // upside down, so facing inwards
+    if reach == Reach::Bottom {
+        mesh.fan(o1, n, Face::Up);
+        mesh.fan(b1, n, Face::Down);
+    } else {
+        mesh.walls(outer, o1, b1);
     }
-    if reach != Reach::Top {
-        ring(o0, i0, false);
-    }
-    // A convex polygon is a fan.
-    let mut disk = |base: u32, up: bool| {
-        for j in 1..n - 1 {
-            let [a, b] = if up { [j, j + 1] } else { [j + 1, j] };
-            mesh.triangles.push([base, base + a, base + b]);
-        }
-    };
-    match reach {
-        Reach::Top => {
-            disk(o0, false);
-            disk(i0, true);
-        }
-        Reach::Bottom => {
-            disk(o1, true);
-            disk(i1, false);
-        }
-        _ => (),
+    if reach == Reach::Top {
+        mesh.fan(o0, n, Face::Down);
+        mesh.fan(b0, n, Face::Up);
+    } else {
+        mesh.walls(bore, b0, o0);
     }
 }
 
 /// The board without its holes. Blind holes are pockets and buried ones closed
 /// cavities. Returns how many of those had to be left out: they run into other
 /// holes or the board edge.
-pub fn substrate(
-    frame: Frame,
-    outline: &Contours,
-    holes: &[Hole],
-    crowded: &[bool],
-    stack: &Stack,
-    cancel: &AtomicBool,
-) -> Result<(Mesh, usize), String> {
+pub fn substrate(plan: &Plan<'_>) -> Result<(Mesh, usize), String> {
+    let (frame, stack, cancel) = (plan.frame, plan.stack, plan.cancel);
     let last = stack.copper.len() - 1;
-    let through = contours(frame.0, holes, |h| h.reach(last) == Reach::Through);
-    let body = boolean(outline, &through, Rule::Difference, cancel)?;
+    let through = contours(frame.0, plan.holes, |h| h.reach(last) == Reach::Through);
+    let body = boolean(plan.outline, &through, Rule::Difference, cancel)?;
+    let mut mesh = Mesh::default();
+    if body.is_empty() {
+        return Ok((mesh, 0));
+    }
     let mut skipped = 0;
-    let mut pockets: [(Contours, Vec<f64>); 2] = Default::default(); // from the top, bottom
+    // From the top and the bottom, with the height of each floor.
+    let mut pockets: [(Contours, Vec<f64>); 2] = Default::default();
     let mut cavities = Vec::new();
-    for (hole, &crowded) in holes.iter().zip(crowded) {
-        let reach = hole.reach(last);
-        if reach == Reach::Through {
+    for (hole, &crowded) in plan.holes.iter().zip(plan.crowded) {
+        let ([z0, z1], reach) = (hole.z(stack), hole.reach(last));
+        let ring = hole.contour(frame.0);
+        if reach == Reach::Through || ring.is_empty() {
             continue;
         }
-        let mut pen = Builder::new(frame.0);
-        let [z0, z1] = hole.z(stack);
-        if crowded || !within(outline, pen.local(hole.a)) {
+        if crowded || !within(plan.outline, ring.points[0].map(f64::from)) {
             skipped += 1;
             continue;
         }
-        hole.draw(&mut pen, 0);
-        match reach {
-            Reach::Top => {
-                pockets[0].0.append(&pen.out);
-                pockets[0].1.push(z0);
+        let (side, floor) = match reach {
+            Reach::Top => (0, z0),
+            Reach::Bottom => (1, z1),
+            _ => {
+                cavities.push((ring, [z0, z1]));
+                continue;
             }
-            Reach::Bottom => {
-                pockets[1].0.append(&pen.out);
-                pockets[1].1.push(z1);
-            }
-            _ => cavities.push((pen.out, [z0, z1])),
-        }
-    }
-    let mut mesh = Mesh::default();
-    if body.is_empty() {
-        return Ok((mesh, skipped));
+        };
+        pockets[side].0.append(&ring);
+        pockets[side].1.push(floor);
     }
     let [low, high] = [0., stack.thickness].map(|z| mesh.level(frame, &body, z));
     mesh.walls(&body, low, high);
-    let plain = pockets.iter().any(|p| p.0.is_empty()).then(|| caps(&body, cancel)).transpose()?;
-    for (side, (rims, floors)) in Vec::from(pockets).into_iter().enumerate() {
-        let up = side == 0;
-        let (z, base) = if up { (stack.thickness, high) } else { (0., low) };
-        let face = if up { Face::Up } else { Face::Down };
+    let mut plain = None;
+    let sides = [(high, stack.thickness, Face::Up), (low, 0., Face::Down)];
+    for ((rims, floors), &(base, z, face)) in Vec::from(pockets).into_iter().zip(&sides) {
         if rims.is_empty() {
+            if plain.is_none() {
+                plain = Some(caps(&body, cancel)?);
+            }
             mesh.cap(plain.as_ref().unwrap(), face, |i| base + i);
             continue;
         }
         let rims = rims.reversed();
         let mut all = body.clone();
         all.append(&rims);
-        let flat = caps(&all, cancel)?;
         let n = body.points.len() as u32;
         let rim = mesh.level(frame, &rims, z);
-        mesh.cap(&flat, face, |i| if i < n { base + i } else { rim + i - n });
-        // Same rings again, each at the depth of its own floor.
-        let floor = mesh.positions.len() as u32;
+        let index = |i| if i < n { base + i } else { rim + i - n };
+        mesh.cap(&caps(&all, cancel)?, face, index);
+        // The same rings again, each at the height of its floor.
+        let floor = mesh.level(frame, &rims, z);
         let mut start = 0;
         for (&end, &z) in rims.ends.iter().zip(&floors) {
-            let ring = rim + start..rim + end;
-            for i in ring {
-                let [x, y, _] = mesh.positions[i as usize];
-                mesh.positions.push([x, y, z as f32]);
+            for p in &mut mesh.positions[(floor + start) as usize..(floor + end) as usize] {
+                p[2] = z as f32;
             }
-            // Clockwise rings, so a fan faces down until it is turned over.
-            for j in 1..end - start - 1 {
-                let [a, b] = if up { [j + 1, j] } else { [j, j + 1] };
-                let base = floor + start;
-                mesh.triangles.push([base, base + a, base + b]);
-            }
+            // Clockwise like the rims, hence the other way around.
+            let face = if face == Face::Up {
+                Face::Down
+            } else {
+                Face::Up
+            };
+            mesh.fan(floor + start, end - start, face);
             start = end;
         }
-        if up {
+        if face == Face::Up {
             mesh.walls(&rims, floor, rim);
         } else {
             mesh.walls(&rims, rim, floor);
         }
     }
     for (ring, z) in cavities {
-        let mut void = super::mesh::extrude(frame, &ring, z, cancel)?;
+        let mut void = extrude(frame, &ring, z, cancel)?;
         void.triangles.iter_mut().for_each(|t| t.swap(1, 2));
         mesh.append(&void);
     }

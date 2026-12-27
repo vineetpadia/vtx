@@ -240,13 +240,23 @@ impl Builder {
         let n = if r < 1. { 0 } else { turns(r, FINE) / 4 };
         let (s, c) = angle.to_radians().sin_cos();
         let place = |u: f64, v: f64| [u * c - v * s, u * s + v * c];
-        for (sx, sy, arm) in [(1., 1., [r, 0.]), (-1., 1., [0., r]), (-1., -1., [-r, 0.]), (1., -1., [0., -r])] {
+        for (sx, sy, arm) in [
+            (1., 1., [r, 0.]),
+            (-1., 1., [0., r]),
+            (-1., -1., [-r, 0.]),
+            (1., -1., [0., -r]),
+        ] {
             if n == 0 {
                 let [u, v] = place(sx * x, sy * y);
                 self.put([center[0] + u, center[1] + v]);
             } else {
                 let [u, v] = place(sx * (x - r), sy * (y - r));
-                self.fan([center[0] + u, center[1] + v], place(arm[0], arm[1]), PI * 0.5, n);
+                self.fan(
+                    [center[0] + u, center[1] + v],
+                    place(arm[0], arm[1]),
+                    PI * 0.5,
+                    n,
+                );
             }
         }
         self.out.close();

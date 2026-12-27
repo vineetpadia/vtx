@@ -32,7 +32,8 @@ impl Stack {
         layers.push(find("B.Cu"));
         let n = layers.len();
         let row = |name: &str| board.stackup.iter().position(|s| s.name == name);
-        let thick = |row: Option<usize>, default: f64| match row.map(|i| board.stackup[i].thickness) {
+        let thick = |row: Option<usize>, default: f64| match row.map(|i| board.stackup[i].thickness)
+        {
             Some(t) if t > 0 => (t as f64 / MM).min(1.),
             _ => default,
         };
@@ -43,7 +44,10 @@ impl Stack {
             [0, 1].map(|i| {
                 row(word[i]).or_else(|| {
                     let kind = format!("{} {kind}", ["Top", "Bottom"][i]);
-                    board.stackup.iter().position(|s| s.kind.eq_ignore_ascii_case(&kind))
+                    board
+                        .stackup
+                        .iter()
+                        .position(|s| s.kind.eq_ignore_ascii_case(&kind))
                 })
             })
         };
@@ -79,11 +83,16 @@ impl Stack {
                 _ => BOARD_THICKNESS,
             };
             let coats: f64 = outer_thickness.iter().chain(&mask_thickness).sum();
-            thickness = if total > 2. * coats { total - coats } else { total };
+            thickness = if total > 2. * coats {
+                total - coats
+            } else {
+                total
+            };
         }
         if copper.len() != n - 2 {
             if !board.stackup.is_empty() {
-                warnings.push("Stackup does not list every copper layer; spacing them evenly".into());
+                warnings
+                    .push("Stackup does not list every copper layer; spacing them evenly".into());
             }
             let half = (COPPER_THICKNESS * 0.5).min(thickness * 0.2 / n as f64);
             copper = (1..n - 1)
@@ -94,7 +103,10 @@ impl Stack {
         copper.insert(0, [thickness, thickness + outer_thickness[0]]);
         copper.push([-outer_thickness[1], 0.]);
         let color = |r: Option<usize>| r.map_or("", |i| board.stackup[i].color.as_str());
-        let core = board.stackup.iter().find(|s| dielectric(s) && !s.color.is_empty());
+        let core = board
+            .stackup
+            .iter()
+            .find(|s| dielectric(s) && !s.color.is_empty());
         Self {
             masked: [0, 1].map(|i| {
                 let layer = find(["F.Mask", "B.Mask"][i]).is_some();
@@ -136,12 +148,17 @@ fn hex(color: &str, alpha: u8) -> Option<[u8; 4]> {
 }
 
 fn named(color: &str, alpha: u8) -> Option<[u8; 4]> {
+    let mut alpha = alpha;
     let [r, g, b] = match color.to_ascii_lowercase().as_str() {
         "green" => [18, 74, 44],
-        "red" => [150, 22, 24],
+        "red" => [190, 20, 24],
         "blue" => [10, 48, 130],
         "purple" => [58, 16, 84],
-        "black" => [16, 16, 18],
+        "black" => {
+            // What little light the others let through would turn this brown.
+            alpha = alpha.max(242);
+            [16, 16, 18]
+        }
         "white" => [WHITE[0], WHITE[1], WHITE[2]],
         "yellow" => [190, 170, 20],
         _ => return hex(color, alpha),
