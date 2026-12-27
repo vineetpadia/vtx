@@ -400,15 +400,16 @@ impl Reader<'_> {
         if width == 0 && !filled {
             width = 100_000;
         }
-        let style = match stroke.field("type").first() {
-            "" | "default" | "solid" => "",
-            style @ ("dash" | "dot" | "dash_dot" | "dash_dot_dot") => style,
-            _ => {
-                self.warn("Unrecognized line style displayed as solid");
-                ""
+        let pattern = match stroke.field("type").first() {
+            "" | "default" | "solid" => None,
+            style => {
+                let pattern = self.setup.dashes.pattern(style, width);
+                if pattern.is_none() {
+                    self.warn("Unrecognized line style displayed as solid");
+                }
+                pattern
             }
         };
-        let pattern = self.setup.dashes.pattern(style, width);
         if pattern.is_none() && !matches!(fill, Fill::Hatch(_)) {
             self.trace(e, f, xf, tag, filled, width, out)?;
             return Some(width);
