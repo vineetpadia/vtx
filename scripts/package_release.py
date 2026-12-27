@@ -69,6 +69,9 @@ def notices(destination, metadata):
                "SolidWorks reader layouts derive from XRTC5/sldprt-export (MIT).", ""]
     entries.extend(("meshoptimizer 1.3 by Arseny Kapoulkine (MIT).",
                     "Source: https://github.com/zeux/meshoptimizer/tree/v1.3", ""))
+    entries.extend(("Newstroke stroke font by Vladimir Uryvaev (CC0 1.0).",
+                    "Source: https://vovanium.ru/sledy/newstroke/en",
+                    "https://creativecommons.org/publicdomain/zero/1.0/", ""))
     data = json.loads(metadata.read_text(encoding="utf-8"))
     for package in sorted(data["packages"], key=lambda item: (item["name"], item["version"])):
         if package.get("source") is None:
@@ -154,6 +157,7 @@ def main():
             "Drop a model into the window, or press Ctrl+O (Command+O on Mac).\n"
             "Middle-drag to rotate, Ctrl+middle-drag to pan, scroll to zoom.\n"
             "Click edges to measure; Ctrl-click a second edge for gap and angle.\n"
+            "For a KiCad board (.kicad_pcb), press I to inspect or compare layouts.\n"
             "The Windows Setup edition downloads updates in the background\n"
             "and installs them when the last VTX window closes.\n"
             "Keep OBJ/MTL textures and glTF companion files beside their model.\n\n"
