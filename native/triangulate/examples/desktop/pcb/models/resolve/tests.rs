@@ -19,15 +19,16 @@ impl Tree {
     fn text(&self, name: &str) -> String {
         self.dir(name).to_str().unwrap().to_owned()
     }
-    /// The found file relative to the root, with `/`, or the reason.
+    /// Each fixture's contents identify the file, even if the host accepts
+    /// a different spelling of its name (case-insensitive Windows/APFS).
     fn find(&self, r: &mut Resolver, path: &str) -> String {
         match r.resolve(path) {
             Ok(Found {
                 source: Source::File(p),
                 ..
             }) => {
-                let p = p.strip_prefix(&self.0).unwrap();
-                p.to_str().unwrap().replace('\\', "/")
+                assert!(p.starts_with(&self.0));
+                fs::read_to_string(p).unwrap()
             }
             Ok(Found {
                 source: Source::Embedded(n),
@@ -136,7 +137,7 @@ fn variables_versions_and_formats() {
         ),
         ("${KIPRJMOD}/lib/50% off.step", "project/lib/50% off.step"),
         ("  lib/Part One.step ", "project/lib/Part One.step"),
-        ("./lib\\part one.STEP", "project/./lib/Part One.step"),
+        ("./lib\\part one.STEP", "project/lib/Part One.step"),
         ("loose.wrl", "project/Loose.WRL"),
         // Legacy relative path into the library; nested variables.
         ("R.3dshapes/R_0402.wrl", "v10/R.3dshapes/R_0402.step"),
