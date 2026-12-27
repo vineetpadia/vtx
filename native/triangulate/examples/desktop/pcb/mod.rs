@@ -5,6 +5,8 @@ mod index;
 mod parallel;
 mod parse;
 pub mod query;
+#[allow(dead_code)] // until the 3D view builds on it
+pub mod solid;
 mod view;
 pub(super) use desktop::{Document, Loader};
 
