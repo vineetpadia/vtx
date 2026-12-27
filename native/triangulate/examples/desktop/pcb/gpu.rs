@@ -13,7 +13,7 @@ use std::{
 use wgpu::util::DeviceExt;
 
 mod fill;
-mod font;
+pub(super) mod font;
 mod geometry;
 #[cfg(test)]
 mod tests;

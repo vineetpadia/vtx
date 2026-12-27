@@ -4,6 +4,7 @@ mod gpu;
 mod index;
 mod parse;
 pub mod query;
+pub mod solid;
 mod view;
 pub(super) use desktop::{Document, Loader};
 

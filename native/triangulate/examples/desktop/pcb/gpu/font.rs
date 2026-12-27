@@ -113,7 +113,7 @@ fn glyph(c: char) -> Option<&'static str> {
     })
 }
 
-pub(super) fn strokes(
+pub(in super::super) fn strokes(
     at: Pt,
     size: Pt,
     angle: f64,
