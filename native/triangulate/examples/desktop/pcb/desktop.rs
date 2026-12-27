@@ -15,6 +15,8 @@ use std::{
     time::Instant,
 };
 
+mod panel;
+
 struct Prepared {
     scene: Scene,
     gpu: Gpu,
@@ -24,6 +26,7 @@ struct Prepared {
 pub struct Document {
     pub view: View,
     data: Arc<Prepared>,
+    panel: panel::Panel,
 }
 
 // The last reference to a cached/parked board often disappears on the
@@ -41,7 +44,12 @@ impl Drop for Prepared {
 
 impl Document {
     pub fn show(&mut self, ctx: &egui::Context, size: [u32; 2]) -> egui::Rect {
-        self.view.show(ctx, &self.data.scene, size)
+        self.panel.poll(ctx, &self.data, &mut self.view);
+        let rect = self
+            .view
+            .show(ctx, &self.panel.active(&self.data).scene, size);
+        self.panel.show(ctx, &self.data, &mut self.view);
+        rect
     }
 
     pub fn draw(
@@ -51,7 +59,8 @@ impl Document {
         target: &wgpu::TextureView,
         size: [u32; 2],
     ) {
-        self.data
+        self.panel
+            .active(&self.data)
             .gpu
             .draw(queue, encoder, target, size, &self.view.display);
     }
@@ -104,6 +113,7 @@ fn load(
             start.elapsed().as_secs_f64() * 1000.
         ));
         return Ok(Document {
+            panel: Default::default(),
             view: View::new(&data.scene),
             data,
         });
@@ -135,6 +145,7 @@ fn load(
         geometry,
     };
     Ok(Document {
+        panel: Default::default(),
         view: View::new(&scene),
         data: Arc::new(Prepared { scene, gpu, key }),
     })
@@ -231,7 +242,7 @@ impl App {
             if let Some(old) = &v.pcb {
                 doc.view.restore_navigation(
                     &old.view,
-                    old.data.scene.board.layers == doc.data.scene.board.layers,
+                    old.panel.active(&old.data).scene.board.layers == doc.data.scene.board.layers,
                 );
             }
         } else if let Some(path) = self.current_file.take() {

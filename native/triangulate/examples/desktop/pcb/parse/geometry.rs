@@ -546,6 +546,9 @@ impl Reader<'_> {
             pen = f.get("min_thickness").nm().unwrap_or(0).max(0);
         }
         let mut filled: Vec<Object> = Vec::new();
+        // An external connectivity report may put two polygons of one zone
+        // on *the same layer* in different islands. Give each its own draw ID.
+        let mut contours = [0u32; 256];
         if !keepout {
             for &entry in f.0 {
                 if self.cancelled() {
@@ -567,14 +570,10 @@ impl Reader<'_> {
                     self.warn("Skipped zone fill without a layer");
                     continue;
                 };
-                let index = filled
-                    .iter()
-                    .position(|o| o.layers[0] == id)
-                    .unwrap_or_else(|| {
-                        filled.push(object(Kind::Zone, vec![id], net, component));
-                        filled.len() - 1
-                    });
-                let out = &mut filled[index].shapes;
+                contours[id] += 1;
+                let mut item = object(Kind::Zone, vec![id], net, component);
+                item.contour = contours[id];
+                let out = &mut item.shapes;
                 for pts in entry.entries().filter(|e| e.key == "pts") {
                     match self.points(pts, Transform::identity()) {
                         Some(p) if entry.key != "filled_polygon" => {
@@ -593,9 +592,11 @@ impl Reader<'_> {
                         _ => self.warn("Skipped malformed stored zone contour"),
                     }
                 }
+                if !item.shapes.is_empty() {
+                    filled.push(item);
+                }
             }
         }
-        filled.retain(|o| !o.shapes.is_empty());
         use super::super::Fill;
         let partial = !filled.is_empty();
         let mut remaining = layers;

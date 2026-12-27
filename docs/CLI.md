@@ -52,6 +52,34 @@ Use the net name from the actual pad response; `/WRITE_RAM` is an example from K
 - Coordinates are absolute board millimeters, +Y down. `render` and `pick` share `--size WxH` (default 1400x1000), `--layer` (isolate), `--net` (highlight), `--flip` (mirror X) and `--zoom REF` (frame a footprint). Use the **same options** to pick pixels in a rendered image. `--at X,Y` accepts zero-based pixels from top left and can be repeated. It returns pixel-center `xy_mm`, the object or null, and the view transform. Picking tests geometry, not antialiasing coverage.
 - Only `render` and `bench-pcb` request a GPU. `pick` builds the CPU spatial index on demand. `open` can switch between boards and CAD models in one session. See [PCB viewer and benchmarks](PCB.md).
 
+### PCB debugging
+
+Run these as standalone commands, or omit `vtx` and the current board path in a session. All four queries are GPU-free and accept `--offset N --limit N` (default 40). `matched` counts the whole result, `returned` the page. Only PNG rendering needs a GPU here.
+
+```sh
+vtx near board.kicad_pcb --at 109.55,82.925 --radius 1 --layer B.Cu
+vtx locate board.kicad_pcb --uuid d1896cb0-315e-416c-a253-a948cec5fb69
+vtx islands board.kicad_pcb --connectivity islands.json --net AGND
+vtx compare after.kicad_pcb --before before.kicad_pcb --net AGND
+vtx render board.kicad_pcb --center 109.55,82.925 --radius 2 --layer B.Cu -o local.png
+vtx render board.kicad_pcb --uuid d1896cb0-315e-416c-a253-a948cec5fb69 -o pad.png
+vtx render board.kicad_pcb --connectivity islands.json --net AGND --island 2 -o island.png
+vtx render after.kicad_pcb --before before.kicad_pcb --layer B.Cu -o changes.png
+```
+
+- **`near`** takes a single `--at X,Y` in **mm**, not the pixels used by `pick`. It returns every intersecting geometry record, nearest first, across all layers unless filtered by `--layer` or `--net`. Distance is to the actual shapes, not just their bounding boxes or centers. Zero radius finds objects at a point. Drills count as part of their owner and do not obscure other objects. Multiple records can belong to the same source UUID. `--center X,Y --radius MM` frames a region for both `render` and `pick`; use a positive radius.
+- **`locate`** accepts a KiCad `uuid` or legacy `tstamp` (case-insensitive). It returns bounds and all matching geometry, including padstack variants, zone contours or children of a footprint. `--uuid` frames and highlights the result in `render` and `pick`. Use a marker's `items[].uuid`, not the marker type. A regenerated or absent UUID is an error; try `near` with the marker's mm position instead. Numeric object IDs are local to a revision or comparison.
+- **`islands`** reads external membership, **not a connectivity calculation**. Use EEflow `islands.json` (`groups` keyed by exact net name), not a score summary or a DRC report. Each array within a net is one island, numbered from 1 in report order. A UUID string selects all copper variants of that item. To distinguish two disjoint stored fills of one zone, use a selector with the zone UUID, layer and one-based `contour` reported by `locate`. For example:
+
+```json
+{"groups":{"AGND":[["pad-a","track-a",{"uuid":"zone-a","layer":"B.Cu","contour":1}],["pad-b",{"uuid":"zone-a","layer":"B.Cu","contour":2}]]}}
+```
+
+  Substitute actual board UUIDs. Use `--net AGND` to restrict the report; add `--island 2` to select just the second group. A pad-only report colors pads only. Unlisted copper is unclassified. Unknown items, net mismatches or conflicting membership in the requested groups fail rather than guessing. Matching IDs are not proof that the report is current. `render` and `pick` return the color legend under `overlay`.
+- **`compare`** takes the **after** board as the current file. The `comparison` summary and individual `before`/`after` rows describe added (green), removed (red) and changed (amber, previous shape violet) copper. `--net` and `--layer` retain changes affecting either side; `unchanged_board` always refers to the full board. `render` and `pick` take the same `--before` option. The comparison is temporary; the session stays on the current revision.
+
+  This compares parsed copper objects, not pixels or a Boolean area difference. Equal geometry, layers, drill and net name cancel as a multiset even with new UUIDs, reordered items, reversed tracks or reordered polygon starts. Remaining items of the same kind with matching UUIDs pair as edits. A reroute with new IDs can therefore be an addition and removal. Contours of a changed pour are compared individually; a changed contour is highlighted in full. Unfilled outlines, keepouts, mask and paste are excluded. Check warnings for missing geometry and use saved fills from the intended revisions.
+
 ## A good order for a CAD agent
 
 1. **`info`** for scale, units and the largest and most repeated parts. If `import_warnings` is not zero, some geometry is missing.

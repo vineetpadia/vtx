@@ -3,6 +3,8 @@ use super::*;
 
 fn polygon(points: Vec<Pt>, net: usize) -> Object {
     Object {
+        uuid: None,
+        contour: 0,
         kind: Kind::Zone,
         layers: vec![net % 2],
         net,

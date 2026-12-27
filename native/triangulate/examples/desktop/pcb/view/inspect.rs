@@ -83,6 +83,18 @@ impl View {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.;
                 ui.spacing_mut().interact_size.y = 16.;
+                let uuid = match item {
+                    Some(o) => o.uuid.as_deref(),
+                    None => component.and_then(|i| board.components[i].uuid.as_deref()),
+                };
+                if let Some(uuid) = uuid {
+                    if field(ui, "Copy UUID", uuid, true) {
+                        ui.ctx().copy_text(uuid.into());
+                    }
+                }
+                if let Some(o) = item.filter(|o| o.contour != 0) {
+                    field(ui, "Contour", o.contour.to_string(), false);
+                }
                 if let Some(id) = component {
                     let c = &board.components[id];
                     if field(ui, "Ref", &c.reference, item.is_some()) {

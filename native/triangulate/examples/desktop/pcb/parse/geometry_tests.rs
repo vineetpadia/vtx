@@ -334,6 +334,7 @@ fn layers_without_a_ring_show_only_the_hole() {
         kinds: [true; 7],
         selected: None,
         highlight: None,
+        marks: None,
         grid: 0.,
     };
     let (via, hole): (&Object, &Object) = (&b.objects[0], &b.objects[1]);

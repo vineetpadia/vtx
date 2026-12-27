@@ -36,6 +36,8 @@ pub struct Index {
     components: Vec<Bounds>,
     nets: Vec<Bounds>,
     names: Names,
+    // Built on first DRC/sidecar request, not on normal board open.
+    uuid_order: std::sync::OnceLock<Vec<usize>>,
 }
 
 const CHUNK: usize = 2048;
@@ -198,6 +200,7 @@ impl Index {
             components,
             nets,
             names,
+            uuid_order: Default::default(),
         })
     }
 
@@ -224,6 +227,55 @@ impl Index {
 
     pub fn search(&self, _board: &Board, query: &str, limit: usize) -> Vec<Hit> {
         self.names.search(query, limit)
+    }
+
+    /// Source IDs can map to multiple stack variants or fill polygons.
+    pub fn uuid<'a>(&'a self, board: &Board, key: &str) -> &'a [usize] {
+        let name = |i: usize| board.objects[i].uuid.as_deref().unwrap_or_default();
+        let ids = self.uuid_order.get_or_init(|| {
+            let mut ids: Vec<_> = (0..board.objects.len())
+                .filter(|&i| !name(i).is_empty())
+                .collect();
+            ids.sort_unstable_by_key(|&i| (name(i), i));
+            ids
+        });
+        let start = ids.partition_point(|&i| name(i) < key);
+        let end = start + ids[start..].partition_point(|&i| name(i) == key);
+        &ids[start..end]
+    }
+
+    /// All intersecting objects, not just the topmost pixel. Include the
+    /// drill as part of its owner; do not let it obscure other layers.
+    pub fn near(
+        &self,
+        board: &Board,
+        at: Pt,
+        radius: i64,
+        layer: Option<usize>,
+        net: Option<usize>,
+    ) -> Vec<(usize, f64)> {
+        let window = span(at, at, radius);
+        let mut hits = Vec::new();
+        self.objects.visit(window, |id| {
+            let obj = &board.objects[id];
+            if layer.is_some_and(|l| !obj.layers.contains(&l)) || net.is_some_and(|n| n != obj.net)
+            {
+                return;
+            }
+            let mut d = obj.drill.map_or(f64::INFINITY, |hole| capsule(at, hole));
+            let drawn = layer.map_or_else(
+                || obj.layers.iter().any(|l| !obj.bare().contains(l)),
+                |l| !obj.bare().contains(&l),
+            );
+            if d > 0. && drawn {
+                d = d.min(self.details.distance(id, obj, at, window));
+            }
+            if d <= radius as f64 + 1e-6 {
+                hits.push((id, d.max(0.) / MM));
+            }
+        });
+        hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        hits
     }
 
     /// `at` is already in board space (including the inverse of display.flip).
@@ -265,8 +317,12 @@ impl Index {
             // The final GPU pass punches every visible drill through *all*
             // earlier layers. Inside one, only its own rim can be in reach;
             // never pick e.g. a selected track ending under the hole.
+            let mark = display.marks.as_ref().map_or(0, |m| m[id]);
+            let previous = mark & super::review::OLD != 0;
+            // Old drill locations are context, not a cut through today's board.
             let depth = obj
                 .drill
+                .filter(|_| !previous)
                 .map_or(f64::NEG_INFINITY, |hole| -capsule(at, hole));
             if depth > tolerance as f64 {
                 bore = Some(id);
@@ -290,9 +346,13 @@ impl Index {
             }
             let distance = if distance <= 1e-6 { 0. } else { distance };
             let phase = if display.selected == Some(id) {
-                2
-            } else if obj.net != 0 && display.highlight == Some(obj.net) {
+                3
+            } else if previous {
                 1
+            } else if mark != 0
+                || (display.marks.is_none() && obj.net != 0 && display.highlight == Some(obj.net))
+            {
+                2
             } else {
                 0
             };

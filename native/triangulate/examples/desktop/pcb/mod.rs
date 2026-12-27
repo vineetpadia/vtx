@@ -6,6 +6,7 @@ pub mod models;
 mod parallel;
 mod parse;
 pub mod query;
+pub mod review;
 #[allow(dead_code)] // until the 3D view builds on it
 pub mod solid;
 mod view;
@@ -39,7 +40,7 @@ pub use view::View;
 pub type Pt = [i64; 2];
 pub type Bounds = [i64; 4]; // x_min, y_min, x_max, y_max
 pub const MM: f64 = 1_000_000.;
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Board {
     pub version: u32,
     pub thickness: Option<i64>,
@@ -76,8 +77,9 @@ pub struct Model {
     pub rotate: [f64; 3],
     pub hidden: bool,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Component {
+    pub uuid: Option<Box<str>>,
     pub reference: String,
     pub value: String,
     pub footprint: String,
@@ -119,10 +121,12 @@ pub enum Fill {
     Keepout,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Object {
-    pub kind: Kind,         // Footprint = footprint graphics; text independent
-    pub layers: Vec<usize>, // one or more; via span expanded, wildcard pads expanded
+    pub uuid: Option<Box<str>>, // source item, shared by its layer variants
+    pub contour: u32,           // stored fill number within a zone layer, one-based, 0 otherwise
+    pub kind: Kind,             // Footprint = footprint graphics; text independent
+    pub layers: Vec<usize>,     // one or more; via span expanded, wildcard pads expanded
     pub net: usize,
     pub component: Option<usize>,
     pub contact: Option<std::sync::Arc<Contact>>,
@@ -200,6 +204,7 @@ pub struct Display {
     pub kinds: [bool; 7],
     pub selected: Option<usize>,
     pub highlight: Option<usize>,
+    pub marks: Option<review::Marks>,
     pub grid: f64, // mm, 0 off
 }
 impl Display {

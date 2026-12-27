@@ -190,14 +190,16 @@ fn zone_contours_remain_fractured_and_layer_specific() {
         (zone (layer F.Cu) (polygon (pts (xy 0 1) (xy 1 2) (xy 2 0))))
         (zone (layers "F&B.Cu") (keepout (tracks not_allowed)) (polygon (pts (xy 0 1) (xy 1 2) (xy 2 0)))))"#,
     );
-    assert_eq!(b.objects.len(), 4);
+    assert_eq!(b.objects.len(), 5);
     assert_eq!(b.objects[0].layers, [0]);
     assert_eq!(b.objects[1].layers, [1]);
-    assert_eq!(b.objects[0].shapes.len(), 2);
+    assert_eq!(b.objects[0].shapes.len(), 1);
+    assert_eq!(b.objects[2].contour, 2);
+    assert!(b.objects[2].secondary);
     assert!(
         matches!(&b.objects[0].shapes[0],Shape::Polygon(p) if p.len()==8 && p[1]==p[6] && p[2]==p[5])
     );
-    assert!(b.objects[2..]
+    assert!(b.objects[3..]
         .iter()
         .all(|z| z.shapes.iter().all(|s| matches!(s, Shape::Stroke(..)))));
     assert!(b.warnings.iter().any(|s| s.contains("outline")));

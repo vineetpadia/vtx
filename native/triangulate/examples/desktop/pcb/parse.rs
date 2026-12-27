@@ -1,4 +1,4 @@
-//! Read-only KiCad 6–10 PCB import. Section order isn't significant: resolve
+//! Read-only KiCad 6–11 PCB import. Section order isn't significant: resolve
 //! the layer stack and legacy net codes before decoding the borrowed items.
 use super::{parallel, Board, Component, Kind, Object, Pt, Shape};
 use std::{
@@ -128,8 +128,20 @@ fn copper_order(s: &str) -> u32 {
     }
 }
 
+// KiCad 6/7 spell the same DRC identity `tstamp`. Never inherit a
+// footprint's identity into its children, even when they have no ID.
+fn uuid(f: Fields<'_, '_>) -> Option<Box<str>> {
+    let mut id = f.get("uuid").first();
+    if id.is_empty() {
+        id = f.get("tstamp").first();
+    }
+    (!id.is_empty() && id.len() <= 128).then(|| id.to_ascii_lowercase().into_boxed_str())
+}
+
 fn object(kind: Kind, layers: Vec<usize>, net: usize, component: Option<usize>) -> Object {
     Object {
+        uuid: None,
+        contour: 0,
         kind,
         layers,
         net,
@@ -310,6 +322,7 @@ impl Reader<'_> {
             scratch.clear();
             scratch.extend(e.entries());
             let f = Fields(&scratch);
+            let start = self.board.objects.len();
             let result = match e.key {
                 "footprint" | "module" if component.is_none() => self.footprint(e, f),
                 "dimension" => self.dimension(f, component),
@@ -332,6 +345,13 @@ impl Reader<'_> {
                     continue;
                 }
             };
+            if !matches!(e.key, "footprint" | "module") {
+                if let Some(id) = uuid(f) {
+                    for obj in &mut self.board.objects[start..] {
+                        obj.uuid = Some(id.clone());
+                    }
+                }
+            }
             if result.is_none() {
                 self.warn(&format!("Skipped malformed {} item", e.key));
             }
@@ -365,6 +385,7 @@ impl Reader<'_> {
             self.layer("F.Cu")?
         };
         let mut part = Component {
+            uuid: uuid(f),
             reference: String::new(),
             value: String::new(),
             angle,

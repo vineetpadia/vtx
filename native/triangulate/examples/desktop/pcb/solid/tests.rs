@@ -24,6 +24,8 @@ fn at(x: f64, y: f64) -> Pt {
 }
 fn object(kind: Kind, layers: &[usize], shapes: Vec<Shape>) -> Object {
     Object {
+        uuid: None,
+        contour: 0,
         kind,
         layers: layers.to_vec(),
         net: 0,

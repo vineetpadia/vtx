@@ -2,7 +2,8 @@
 //! only a PNG or an explicit GPU benchmark ever needs an adapter.
 use super::super::readback::Readback;
 use super::{pcb, render, Options, Result, FORMAT};
-use pcb::{query, Board, Bounds, Display, Geometry, Gpu, Index, MM};
+use pcb::{query, review, Board, Bounds, Display, Geometry, Gpu, Index, MM};
+mod inspect;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -13,7 +14,13 @@ use std::{
 pub const HELP: &str = "\
   render       -o PCB.png [--layer F.Cu] [--net GND] [--zoom U4] [--flip] [--size WxH]
   pick         --at X,Y (pixels, repeatable) with the same PCB view options as render
+  near         --at X,Y --radius MM [--net NAME] [--layer L] (board mm, not pixels)
+  locate       --uuid ID (KiCad item or footprint, including legacy tstamp)
+  islands      --connectivity FILE.json [--net NAME [--island N]]
+  compare      --before OLD.kicad_pcb [--net NAME] [--layer L] (current file first)
   bench-pcb    offscreen GPU and inspection timings [--size WxH]; use a fresh process
+Inspection lists accept --limit N and --offset N. Render/pick also support
+--center X,Y --radius MM and --uuid, --connectivity or --before as above.
 Render and pick return the same center_mm, px_per_mm and flip transform. A layer
 filter isolates it; --net highlights assigned copper across visible layers.
 ";
@@ -175,6 +182,7 @@ impl Pcb {
     pub(super) fn run(&mut self, command: &str, args: &[String]) -> Result<Value> {
         let mut result = match command {
             "render" | "pick" | "bench-pcb" => self.view(command, args)?,
+            "near" | "locate" | "islands" | "compare" => self.inspect(command, args)?,
             _ => query::query(&self.board, command, args)?,
         };
         result["file"] = json!(self.path);
@@ -192,10 +200,46 @@ impl Pcb {
                 "--layer",
                 "--flip",
                 "--zoom",
+                "--uuid",
+                "--center",
+                "--radius",
+                "--connectivity",
+                "--island",
+                "--before",
                 if render { "--output" } else { "--at" },
             ]);
         }
         let opts = Options::parse_with(command, args, &allowed, false)?;
+        if ["--uuid", "--before", "--connectivity"]
+            .iter()
+            .filter(|s| opts.has(s))
+            .count()
+            > 1
+        {
+            return Err("Choose one of --uuid, --before and --connectivity".into());
+        }
+        if opts.has("--island") && !opts.has("--connectivity") {
+            return Err("--island requires --connectivity".into());
+        }
+        if opts.has("--uuid") && opts.has("--net") {
+            return Err("Choose either --uuid or --net".into());
+        }
+        if opts.has("--zoom") && (opts.has("--center") || opts.has("--uuid")) {
+            return Err("Choose one framing target".into());
+        }
+        if opts.has("--before") {
+            return self.comparison(command, &opts);
+        }
+        self.view_with(command, &opts, None)
+    }
+    fn view_with(
+        &mut self,
+        command: &str,
+        opts: &Options,
+        marks: Option<review::Marks>,
+    ) -> Result<Value> {
+        let bench = command == "bench-pcb";
+        let render = command == "render";
         let size = opts.size()?;
         let out = Path::new(opts.get("--output").unwrap_or_default());
         if render
@@ -241,6 +285,46 @@ impl Pcb {
                 )
             })
             .transpose()?;
+        d.marks = marks;
+        let mut framing = None;
+        let mut overlay = json!({});
+        if opts.has("--uuid") || opts.has("--connectivity") {
+            if self.index.is_none() {
+                self.index = Some(Index::build(b, &AtomicBool::new(false))?);
+            }
+            let index = self.index.as_ref().unwrap();
+            if let Some(uuid) = opts.get("--uuid") {
+                let found = review::locate(b, index, uuid)?;
+                framing = Some(found.bounds);
+                d.marks = Some(review::focus(b, found.ids));
+                overlay = json!({"uuid":uuid});
+            } else {
+                let groups = inspect::islands(b, index, opts, d.highlight)?;
+                overlay = inspect::legend(b, &groups);
+                d.marks = Some(groups.marks);
+            }
+        }
+        if d.marks.is_some() && !opts.has("--layer") {
+            for (i, &mark) in d.marks.as_ref().unwrap().iter().enumerate() {
+                if mark != 0 {
+                    for &l in &b.objects[i].layers {
+                        if opts.has("--uuid") || b.layers[l].ends_with(".Cu") {
+                            d.visible[l] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if opts.has("--center") || opts.has("--radius") {
+            let circle = review::Circle::parse(
+                opts.get("--center").ok_or("Expected --center X,Y")?,
+                opts.get("--radius").ok_or("Expected --radius MM")?,
+            )?;
+            if circle.radius == 0 {
+                return Err("Framing radius must be positive".into());
+            }
+            framing = Some(circle.bounds());
+        }
         let cancel = AtomicBool::new(false);
         let mut prepare_ms = 0.;
         if (render || bench) && self.gpu.is_none() {
@@ -261,14 +345,23 @@ impl Pcb {
         let index = self.index.as_ref().unwrap();
         fit(
             &mut d,
-            zoom.map_or_else(|| index.bounds(), |id| index.component_bounds(id)),
+            framing.unwrap_or_else(|| {
+                zoom.map_or_else(|| index.bounds(), |id| index.component_bounds(id))
+            }),
             size,
         );
+        if opts.has("--center") {
+            let b = framing.unwrap();
+            d.scale = (0.91 * size[0].min(size[1]) as f64 * MM / (b[2] - b[0]) as f64).min(MM);
+        }
         let mut warnings = b.warnings.clone();
         if let Some(g) = &self.gpu {
             warnings.extend_from_slice(&g.warnings);
         }
         let mut value = json!({"ok":true,"command":command,"size":size,"center_mm":d.center,"px_per_mm":d.scale,"flip":d.flip,"layer":opts.get("--layer"),"net":d.highlight.map(|i|&b.nets[i]),"warnings":warnings});
+        if !overlay.as_object().unwrap().is_empty() {
+            value["overlay"] = overlay;
+        }
         if render {
             self.gpu.as_ref().unwrap().png(&d, size, out)?;
             value["output"] = json!(out);
@@ -287,19 +380,25 @@ impl Pcb {
                         + (pixel[i] as f64 + 0.5 - size[i] as f64 * 0.5) / d.scale
                             * if i == 0 && d.flip { -1. } else { 1. }
                 });
-                let obj=index.pick(b,&d,xy.map(|x|(x*MM).round() as i64),0).map(|id|{
-                    let o=&b.objects[id];
-                    let mut row=json!({
-                        "kind":format!("{:?}",o.kind),"description":index.describe(b,id),
-                        "component_id":o.component.map(|i|i+1),"ref":o.component.map(|i|&b.components[i].reference),
-                        "pad":o.contact.as_ref().filter(|p|!p.number.is_empty()).map(|p|&p.number),
-                        "net":(o.net!=0).then(||&b.nets[o.net]),
-                        "layers":o.layers.iter().map(|&l|&b.layers[l]).collect::<Vec<_>>(),
-                        "bounds_mm":index.object_bounds(id).map(|n|n as f64/MM)
+                let obj = index
+                    .pick(b, &d, xy.map(|x| (x * MM).round() as i64), 0)
+                    .map(|id| {
+                        let mut row = query::object(b, index, id);
+                        if let Some(m) = &d.marks {
+                            if m[id] != 0 {
+                                row["highlight_rgb"] = json!(review::rgb(m[id]));
+                                if opts.has("--before") {
+                                    row["revision"] = if m[id] & review::OLD != 0 {
+                                        "before"
+                                    } else {
+                                        "after"
+                                    }
+                                    .into();
+                                }
+                            }
+                        }
+                        row
                     });
-                    query::without_ring(&mut row,b,o);
-                    row
-                });
                 hits.push(json!({"at":pixel,"xy_mm":xy,"object":obj}));
             }
             value["hits"] = json!(hits);

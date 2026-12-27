@@ -3,6 +3,8 @@ use super::*;
 
 fn item(kind: Kind, layer: usize, shape: Shape) -> Object {
     Object {
+        uuid: None,
+        contour: 0,
         kind,
         layers: vec![layer],
         net: 0,
@@ -79,6 +81,7 @@ fn view() -> Display {
         kinds: [true; 7],
         selected: None,
         highlight: None,
+        marks: None,
         grid: 0.,
     }
 }
@@ -339,6 +342,21 @@ fn retained_gpu_readback() {
         }
         // Non-plated holes have a rim at any zoom, rings only their hole.
         let close = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) < 12);
+        for color in [
+            review::ADDED,
+            review::REMOVED,
+            review::CHANGED,
+            review::PREVIOUS,
+        ] {
+            let mut marks = vec![0; board.objects.len()];
+            marks[0] = color;
+            d.marks = Some(Arc::new(marks));
+            let image = draw(&d);
+            assert!(close(image(44, 32), review::rgb(color)));
+            assert!(image(20, 36)[2] < pixels(20, 36)[2]);
+        }
+        d.marks = None;
+        assert_eq!(draw(&d)(44, 32), color("F.Cu"));
         assert!(pixels(56, 12) == HOLE && close(pixels(59, 12), RIM));
         assert!(pixels(8, 52) == HOLE && pixels(8, 58) != background);
         let only = |l: usize, d: &mut Display| {

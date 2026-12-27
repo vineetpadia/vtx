@@ -22,6 +22,8 @@ struct Camera {
 @group(0) @binding(0) var<uniform> cam: Camera;
 @group(0) @binding(1) var<storage, read> objects: array<vec2u>;
 @group(0) @binding(2) var<storage, read> layers: array<vec4f>;
+@group(0) @binding(3) var<storage, read> marks: array<u32>;
+const REVIEW = 0xffffffffu;
 
 fn backdrop(p: vec2f) -> vec3f {
     if cam.dots.w <= 0.0 { return cam.background.rgb; }
@@ -51,12 +53,21 @@ fn paint(id: u32) -> vec4f {
         return vec4f(0.0);
     }
     let picked = id == cam.selected;
-    let on_net = cam.net != 0u && object.x == cam.net;
-    if cam.phase == 3u { return bore(layer.a, picked, on_net); }
-    let phase = select(select(0u, 1u, on_net), 2u, picked);
+    var mark = 0u;
+    if cam.net == REVIEW { mark = marks[id]; }
+    let old = (mark & 0x01000000u) != 0u;
+    let on_net = mark != 0u || (cam.net != 0u && object.x == cam.net);
+    if cam.phase == 3u {
+        // A removed drill must never punch a hole through new copper.
+        if old { return vec4f(0.0); }
+        if mark != 0u && !picked { return vec4f(unpack4x8unorm(mark).rgb, cam.opacity); }
+        return bore(layer.a, picked, on_net);
+    }
+    let phase = select(select(select(0u, 1u, on_net), 4u, old), 2u, picked);
     if phase != cam.phase { return vec4f(0.0); }
     let fill = kind == 0u;
     if picked { return vec4f(cam.focus_color.rgb, cam.opacity * select(1.0, 0.78, fill)); }
+    if mark != 0u { return vec4f(unpack4x8unorm(mark).rgb, cam.opacity * select(1.0, 0.62, fill)); }
     if on_net { return vec4f(cam.net_color.rgb, cam.opacity * select(1.0, 0.65, fill)); }
     let dim = select(1.0, 0.17, cam.net != 0u);
     return vec4f(layer.rgb, layer.a * cam.opacity * dim * select(1.0, 0.55, fill));
@@ -114,7 +125,7 @@ fn box_vertex(i: u32, mid: vec2f, half_size: vec2f, axis: vec2f, radius: f32, id
         // Non-plated holes always have a rim. Others have it only in place of
         // a ring that could show the highlight.
         let object = objects[id];
-        let lit = id == cam.selected || (cam.net != 0u && object.x == cam.net);
+        let lit = id == cam.selected || (cam.net != 0u && object.x == cam.net) || (cam.net == REVIEW && marks[id] != 0u);
         let bare = layers[object.y >> 3u].a < 0.0;
         ink.dims.w = select(0.0, select(1.25, 2.0, lit), radius < 0.0 || (bare && lit));
     }

@@ -347,7 +347,7 @@ struct PartCounts {
 impl PartCounts {
     fn json(&self, board: &Board, id: usize) -> Value {
         let part = &board.components[id];
-        json!({"id": id + 1, "ref": part.reference, "value": part.value,
+        json!({"id": id + 1, "uuid": part.uuid, "ref": part.reference, "value": part.value,
             "at": part.at.map(mm), "layer": board.layers[part.layer],
             "footprint": part.footprint, "angle_deg": part.angle,
             "pads": self.pads, "nets": self.nets, "pads_without_net": self.without_net})
@@ -583,6 +583,7 @@ fn pad(board: &Board, obj: &Object, endpoint: bool) -> Value {
     if obj.secondary {
         row["layer_variant"] = true.into();
     }
+    row["uuid"] = json!(obj.uuid);
     row["layers"] = layer_names(board, obj);
     without_ring(&mut row, board, obj);
     row["drill"] = drill(obj);
@@ -632,8 +633,36 @@ fn route(board: &Board, obj: &Object) -> Value {
     if obj.secondary {
         row["layer_variant"] = true.into();
     }
+    row["uuid"] = json!(obj.uuid);
+    if obj.contour != 0 {
+        row["contour"] = obj.contour.into();
+    }
     row["layers"] = layer_names(board, obj);
     without_ring(&mut row, board, obj);
+    row
+}
+
+/// Also used for pixel hits and both sides of a revision comparison.
+pub fn object(b: &Board, index: &super::Index, id: usize) -> Value {
+    let o = &b.objects[id];
+    let mut row = match o.kind {
+        Kind::Pad => pad(b, o, true),
+        Kind::Track | Kind::Via | Kind::Zone => route(b, o),
+        _ => json!({"uuid":o.uuid, "layers":layer_names(b,o)}),
+    };
+    row["object_id"] = (id + 1).into();
+    row["kind"] = format!("{:?}", o.kind).into();
+    row["description"] = index.describe(b, id).into();
+    row["component_id"] = json!(o.component.map(|i| i + 1));
+    row["component_uuid"] = json!(o.component.and_then(|i| b.components[i].uuid.as_ref()));
+    row["ref"] = json!(o.component.map(|i| &b.components[i].reference));
+    row["pad"] = json!(o
+        .contact
+        .as_ref()
+        .filter(|p| !p.number.is_empty())
+        .map(|p| &p.number));
+    row["net"] = json!((o.net != 0).then(|| &b.nets[o.net]));
+    row["bounds_mm"] = json!(index.object_bounds(id).map(mm));
     row
 }
 

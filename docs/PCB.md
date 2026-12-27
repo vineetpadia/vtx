@@ -10,6 +10,17 @@ Open a `.kicad_pcb` from the native VTX file picker, drop it on the window, or p
 - **Filters** control object classes. The footprint filter affects footprint artwork, not the pads or text. **G** toggles the grid. The status bar switches between mm and mils and shows the cursor in board coordinates. Check the warnings indicator before interpreting a board.
 - **Ctrl+R** reloads; **Ctrl+Shift+R** toggles VTX's existing file watcher. A reload preserves navigation and, for an unchanged layer stack, filters. Selections are revision-local. Geometry is never recomputed for navigation or highlighting.
 
+### Inspect a routing failure
+
+Open **Inspect** (`I`). The inspector and external overlays belong to this tab. **Clear** or closing the panel restores the regular layout; neither board is edited.
+
+1. Enter `X,Y` and a radius in **mm** and click **Near**. The crosshair and circle follow the board through pan, zoom and flip. The list includes all intersecting objects across layers, including drills and stored zone geometry, ordered by distance. Click a result to focus it.
+2. Paste a KiCad DRC item's UUID into **Locate** to zoom to its geometry. A footprint ID covers its children; an individual pad ID covers its layer variants. Click the UUID in the properties pane to copy it. For generated geometry with no matching ID in the saved board, use the DRC position instead.
+3. **Islands…** imports a separate `islands.json` report. Filter the list by net, select a group to focus its members or choose **All islands** to restore the overlay. Only reported members are colored. A UUID can select an entire zone, or the report can target individual stored contours on the same layer. This is external evidence, not an electrical check by VTX.
+4. **Compare…** chooses a *before* board; the current tab is *after*. Green marks added copper, red removed, amber changed, and violet its previous position or shape. Select a row to frame the edit. Use the layer panel to isolate copper. VTX compares stored objects, not the union of their areas. It does not infer routing intent or recompute fills. The comparison prepares a temporary scene on a worker; **Cancel** abandons it.
+
+See the [report schema, matching rules and CLI examples](CLI.md#pcb-debugging).
+
 For automated inspection see the [JSON commands and session examples](CLI.md#kicad-boards). A session can follow a pad to its net, other pin functions, trace widths and via spans without rendering anything. A `pick` uses the CPU spatial index. A click on a drill in the desktop can inspect its owner; a pixel query at the hollow center returns no copper.
 
 ## Implementation and limits
@@ -18,9 +29,9 @@ For automated inspection see the [JSON commands and session examples](CLI.md#kic
 
 This is an inspection aid, **not a fabrication plot or electrical verification**. Zone fills are the stored contours and can be stale. No refill or connectivity inference occurs. An unavailable fill shows its saved outline if available, with a warning. Read parser and tessellation warnings: malformed or unsupported features can leave an incomplete view.
 
-- Stroke glyphs, text placement, dashed lines, some dimensions, curves in polygons, and mask/paste clearances are approximate. Imported font outlines are not reproduced. Images, tables, barcodes and secondary machining are not supported.
-- Via spans and per-layer shapes are respected, but the final drill pass punches through the visible composite, not a depth-resolved stack. Isolate individual copper layers when inspecting blind/buried vias. Unused rings are not removed by connectivity analysis.
-- Multiple geometry records can represent a single multilayer padstack or zone. The JSON detail rows expose layer variants. IDs are valid only for the loaded revision.
+- The parser supports legacy placements and KiCad 11 unit-scale footprint transforms. Text uses Newstroke or saved outlines. Nonstandard fonts without a render cache, some dimensions, tables, curve approximations and custom apertures can differ. Mask/paste margins and tenting are read from the file; minimum solder mask web width is not applied. Images, barcodes and secondary machining are not supported.
+- Via spans and per-layer shapes are respected, but the final drill pass punches through the visible composite, not a depth-resolved stack. Isolate individual copper layers when inspecting blind/buried vias. Unused-ring removal uses saved settings and local contacts, not a full connectivity solution. Old drill locations in a comparison do not cut holes through new copper.
+- Multiple geometry records can represent a single multilayer padstack or zone. The JSON detail rows expose layer variants and one-based saved contour numbers per zone layer. Numeric IDs and contour numbers are revision-local; use source UUIDs for DRC lookups.
 - CAD comparison, analysis, measurement, annotations, PDF, Explorer preview and 3D tools do not operate on PCB documents. PNG export is via `vtx render`.
 
 ## Reproducing validation
@@ -31,7 +42,7 @@ From `native/`, use `cargo build --release -p triangulate --example vtx --featur
 cargo test --release -p triangulate --example vtx --features desktop,parallel
 VTX_PCB_FIXTURE=/path/to/board.kicad_pcb \
   cargo test --release -p triangulate --example vtx --features desktop,parallel \
-  -- --ignored --test-threads 1 --nocapture
+  -- --ignored retained_gpu_readback pcb_frame_budgets --test-threads 1 --nocapture
 v=target/release/examples/vtx
 $v bench-pcb board.kicad_pcb --size 1400x1000
 VTX_FRAME_TRACE=1 $v board.kicad_pcb
@@ -44,7 +55,15 @@ $v bench-pcb target/pcb-fixtures/stress-50.kicad_pcb
 
 The opt-in tests include GPU readback and p95 interaction budgets. Optionally set `VTX_PCB_PREP_MS` for a **fixture- and machine-specific** maximum read + parse + prepare time. `bench-pcb` fences GPU completion on every sample and excludes image encoding, UI, window creation and presentation. It reports device creation and upload including pipeline creation separately. `VTX_FRAME_TRACE` instead reports the real window's startup, load phases, time waiting for the device, CPU-side upload and first present. Do not add the two reports together. A frame submitted for presentation is not a measurement of input-to-photon latency.
 
-### Reference run
+### Inspection validation
+
+On 57 KiCad-saved routing outputs the release build matched raw file counts of 2,788 footprints, 10,767 pads, 20,805 tracks and 2,208 vias. All 57 external reports loaded (2,183 groups), and every board compared with itself had zero changes. Comparing 57 before/after board pairs in both directions swapped the added and removed counts while preserving the changed and unchanged counts. Across per-board distinct DRC item IDs, 6,361 of 6,363 resolved. The two others referred to teardrops whose UUIDs were absent from the corresponding saved board. These are local validation data, not fixtures bundled with VTX.
+
+After the parallel loader and inspection changes, a VME-WREN `bench-pcb` sample on the machine below took 32.9 ms to read, 56.9 ms to parse and 34.2 ms to prepare. Fenced offscreen p95: navigation 2.01 ms, visibility 1.23 ms, net highlight 1.30 ms, pick 0.039 ms, search 0.006 ms. This excludes device initialization, upload and presentation. Treat these numbers as exploratory, not performance guarantees.
+
+Synthetic 10/50/200 MB `bench-pcb` runs on the same host took 32.8/141.2/564.4 ms respectively for read + parse + preparation with another build running. These are **not window startup timings**. GPU initialization alone took 148–211 ms in these fresh processes.
+
+### Earlier 2D baseline (before parallel loading and inspection overlays)
 
 Linux 6.8 x86-64, Intel Core i9-9900K, 62 GiB usable RAM, NVIDIA RTX 3070 8 GiB, Vulkan, rustc 1.99.1, release `desktop,parallel`. One fresh process per board, OS/driver caches not flushed. Window: private Xvfb 1100×760, FIFO. These are exploratory samples including X11 presentation costs; additional builds were running during some samples. The three synthetic boards are grids of short 0.08 mm segments spread across four copper layers (74,873 / 371,334 / 1,468,874 segments), **not** substitutes for zone-heavy designs.
 

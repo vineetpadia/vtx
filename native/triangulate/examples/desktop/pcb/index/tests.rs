@@ -3,6 +3,8 @@ use super::*;
 
 fn item(kind: Kind, shape: Shape) -> Object {
     Object {
+        uuid: None,
+        contour: 0,
         kind,
         layers: vec![0],
         net: 0,
@@ -27,6 +29,7 @@ fn board(objects: Vec<Object>) -> Board {
 
 fn part(reference: &str, value: &str) -> Component {
     Component {
+        uuid: None,
         reference: reference.into(),
         value: value.into(),
         footprint: String::new(),
@@ -49,6 +52,7 @@ fn display() -> Display {
         kinds: [true; 7],
         selected: None,
         highlight: None,
+        marks: None,
         grid: 0.,
     }
 }

@@ -23,12 +23,12 @@ impl View {
                     ui.spacing_mut().button_padding = vec2(8., 5.);
                 }
                 ui.horizontal_centered(|ui| {
-                    if width >= 560. {
+                    if width >= 650. {
                         ui.label(RichText::new("VTX").size(14.).strong());
                         ui.label(RichText::new("PCB").color(colors.muted));
                         ui.add_space(8.);
                     }
-                    if width >= 500.
+                    if width >= 580.
                         && ui
                             .button("Open")
                             .on_hover_text("Open file · Ctrl+O")
@@ -46,6 +46,18 @@ impl View {
                     }
                     if let Some(hit) = self.search.show(ui, scene) {
                         self.jump(scene, hit);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.review_open,
+                            if width >= 430. { "Inspect" } else { "I" },
+                        )
+                        .on_hover_text(
+                            "Inspect by mm or UUID, load external islands, compare copper · I",
+                        )
+                        .clicked()
+                    {
+                        self.review_open = !self.review_open;
                     }
                     if ui
                         .selectable_label(false, "Fit")

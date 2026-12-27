@@ -71,6 +71,12 @@ impl Viewport {
 }
 
 impl View {
+    pub(in super::super) fn canvas_center(&self) -> [f64; 2] {
+        self.viewport.map_or(self.display.center, |v| {
+            v.world(&self.display, v.rect.center())
+        })
+    }
+
     pub(super) fn canvas(&mut self, ui: &mut Ui, scene: &Scene, size: [u32; 2], status: &Painter) {
         let v = Viewport {
             rect: ui.max_rect(),
@@ -161,6 +167,22 @@ impl View {
                 &self.display,
                 scene.index.component_bounds(id),
             );
+        }
+        if let Some(circle) = self.circle {
+            let at = v.project(&self.display, circle.at);
+            let radius = (circle.radius as f64 / MM * self.display.scale / v.ppp) as f32;
+            let p = ui.painter();
+            for stroke in [
+                Stroke::new(3_f32, Color32::BLACK),
+                Stroke::new(1.25_f32, Color32::YELLOW),
+            ] {
+                if (1.0..100_000.).contains(&radius) {
+                    p.circle_stroke(at, radius, stroke);
+                }
+                for delta in [vec2(7., 0.), vec2(0., 7.)] {
+                    p.line_segment([at - delta, at + delta], stroke);
+                }
+            }
         }
         let hover = hit.map(|id| scene.index.describe(&scene.board, id));
         if let Some(text) = &hover {

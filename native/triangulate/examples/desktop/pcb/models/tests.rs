@@ -187,6 +187,7 @@ const KICAD: [Case; 16] = [
 fn placement_matches_kicad_export() {
     for (bottom, at, angle, offset, scale, rotate, expected) in KICAD {
         let c = Component {
+            uuid: None,
             reference: String::new(),
             value: String::new(),
             footprint: String::new(),

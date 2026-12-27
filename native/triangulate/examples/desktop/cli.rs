@@ -81,8 +81,8 @@ fn help() -> String {
     format!("{HELP}\n{}{}", pcb::query::HELP, board::HELP)
 }
 
-const COMMANDS: [&str; 13] = ["info", "parts", "holes", "props", "distance", "render", "pick",
-    "components", "nets", "layers", "component", "net", "bench-pcb"];
+const COMMANDS: [&str; 17] = ["info", "parts", "holes", "props", "distance", "render", "pick",
+    "components", "nets", "layers", "component", "net", "bench-pcb", "near", "locate", "islands", "compare"];
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn handles(first: &str) -> bool {

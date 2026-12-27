@@ -1,7 +1,7 @@
 //! Retained PCB renderer. The loader builds immutable instance streams; the
 //! render thread uploads each page once. Frames only change a camera, filter
 //! IDs and a color per distinct (layer set, kind), never per object or point.
-use super::{color, Board, Display, Kind, Pt, Shape, MM};
+use super::{color, review, Board, Display, Kind, Pt, Shape, MM};
 use bytemuck::{Pod, Zeroable};
 use std::{
     mem::size_of,
@@ -28,7 +28,8 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-const PHASES: usize = 4; // ordinary, highlighted net, selected object, drills
+const PHASES: usize = 5; // ordinary, highlights, selected object, drills, previous revision
+const REVIEW: u32 = u32::MAX; // never a net ID
 const STRIDE: usize = 256;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -120,7 +121,11 @@ impl Camera {
             focus_color: rgba([95, 255, 247], srgb),
             phase: 0,
             kinds,
-            net: d.highlight.unwrap_or(0) as u32,
+            net: if d.marks.is_some() {
+                REVIEW
+            } else {
+                d.highlight.unwrap_or(0) as u32
+            },
             selected: d.selected.map_or(u32::MAX, |v| v as u32),
         };
         (camera, viewport)
@@ -194,7 +199,7 @@ impl Block {
             && b[1] <= view[3]
             && b[3] >= view[1]
             && match camera.phase {
-                1 => self.nets & (1u64 << (camera.net & 63)) != 0,
+                1 => camera.net == REVIEW || self.nets & (1u64 << (camera.net & 63)) != 0,
                 2 => self.ids[0] <= camera.selected && camera.selected <= self.ids[1],
                 _ => true,
             }
@@ -242,6 +247,8 @@ pub struct Gpu {
     records: Arc<Vec<[u32; 2]>>,
     camera: wgpu::Buffer,
     colors: wgpu::Buffer,
+    marks: wgpu::Buffer,
+    last_marks: Mutex<Option<(review::Marks, bool)>>,
     bindings: wgpu::BindGroup,
     grid: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
@@ -257,6 +264,19 @@ impl Gpu {
     pub fn new(
         device: &wgpu::Device,
         _queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        board: &Board,
+        geometry: &Geometry,
+    ) -> Result<Self, String> {
+        Self::upload(device, format, board, geometry)
+    }
+
+    pub(super) fn comparison(&self, board: &Board, geometry: &Geometry) -> Result<Self, String> {
+        Self::upload(&self.device, self.format, board, geometry)
+    }
+
+    fn upload(
+        device: &wgpu::Device,
         format: wgpu::TextureFormat,
         board: &Board,
         geometry: &Geometry,
@@ -296,6 +316,12 @@ impl Gpu {
             },
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let marks = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PCB inspection overlay"),
+            size: (record_bytes / 2) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let colors = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PCB layer filters"),
             size: color_bytes as u64,
@@ -328,7 +354,7 @@ impl Gpu {
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PCB bindings"),
-            entries: &[entry(0), entry(1), entry(2)],
+            entries: &[entry(0), entry(1), entry(2), entry(3)],
         });
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PCB retained state"),
@@ -349,6 +375,10 @@ impl Gpu {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: colors.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: marks.as_entire_binding(),
                 },
             ],
         });
@@ -451,6 +481,8 @@ impl Gpu {
             palette,
             camera,
             colors,
+            marks,
+            last_marks: Mutex::new(None),
             bindings,
             grid,
             fill,
@@ -493,6 +525,37 @@ impl Gpu {
         Some(view)
     }
 
+    // Only upload the separate annotation stream when the selection set
+    // changes. Cached tabs can share this GPU but have independent overlays.
+    fn review(&self, queue: &wgpu::Queue, d: &Display) -> bool {
+        let Some(marks) = &d.marks else { return false };
+        let mut last = self.last_marks.lock().unwrap();
+        if let Some((prev, old)) = &*last {
+            if Arc::ptr_eq(prev, marks) {
+                return *old;
+            }
+        }
+        assert_eq!(marks.len(), self.records.len());
+        let mut old = false;
+        let colors: Vec<u32> = marks
+            .iter()
+            .map(|&m| {
+                if m == 0 {
+                    return 0;
+                }
+                old |= m & review::OLD != 0;
+                let [r, g, b, _] =
+                    rgba(review::rgb(m), self.format.is_srgb()).map(|v| (v * 255.).round() as u8);
+                u32::from_le_bytes([r, g, b, (m >> 24) as u8])
+            })
+            .collect();
+        if !colors.is_empty() {
+            queue.write_buffer(&self.marks, 0, bytemuck::cast_slice(&colors));
+        }
+        *last = Some((marks.clone(), old));
+        old
+    }
+
     pub fn draw(
         &self,
         queue: &wgpu::Queue,
@@ -504,6 +567,7 @@ impl Gpu {
         if size.contains(&0) || !display.scale.is_finite() || display.scale <= 0. {
             return;
         }
+        let ghosts = self.review(queue, display);
         let (mut camera, view) = Camera::new(self.space, size, display, self.format.is_srgb());
         let mut uniforms = [0u8; PHASES * STRIDE];
         for (i, dst) in uniforms.chunks_exact_mut(STRIDE).enumerate() {
@@ -569,8 +633,11 @@ impl Gpu {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        for phase in 0..PHASES as u32 {
-            if (phase == 1 && camera.net == 0) || (phase == 2 && selected_group.is_none()) {
+        for phase in [0, 4, 1, 2, 3] {
+            if (phase == 4 && !ghosts)
+                || (phase == 1 && camera.net == 0)
+                || (phase == 2 && selected_group.is_none())
+            {
                 continue;
             }
             camera.phase = phase;

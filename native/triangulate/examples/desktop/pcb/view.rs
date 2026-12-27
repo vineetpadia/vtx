@@ -15,6 +15,8 @@ mod tests;
 pub struct View {
     pub display: Display,
     pub open: bool,
+    pub(super) review_open: bool,
+    pub(super) circle: Option<super::review::Circle>,
     viewport: Option<canvas::Viewport>,
     // Keep a fitted view fitted across resizes until the first manual move.
     framed: Option<Bounds>,
@@ -31,6 +33,8 @@ impl View {
     pub fn new(scene: &Scene) -> Self {
         Self {
             open: false,
+            review_open: false,
+            circle: None,
             display: Display::initial(&scene.board),
             viewport: None,
             framed: Some(scene.index.bounds()),
@@ -83,6 +87,7 @@ impl Display {
             kinds: [true; 7],
             selected: None,
             highlight: None,
+            marks: None,
             grid: 1.,
         }
     }
@@ -97,7 +102,11 @@ impl View {
             if pressed(Key::L) {
                 self.layers_open = Some(!self.layers_shown(ctx));
             }
+            if pressed(Key::I) {
+                self.review_open = !self.review_open;
+            }
             if pressed(Key::Escape) {
+                self.review_open = false;
                 self.clear();
             }
             if pressed(Key::F) || pressed(Key::Home) {
@@ -144,7 +153,24 @@ impl View {
             .unwrap_or(ctx.available_rect().width() >= 540.)
     }
 
-    fn clear(&mut self) {
+    pub(super) fn review_focus(&mut self, bounds: Bounds, id: Option<usize>, board: &Board) {
+        self.clear();
+        self.framed = Some(bounds);
+        self.display.selected = id;
+        if let Some(id) = id {
+            let o = &board.objects[id];
+            self.display.kinds[o.kind as usize] = true;
+            if self.display.layer(o).is_none() {
+                if let Some(&layer) = o.layers.first() {
+                    self.before_solo = None;
+                    self.display.visible[layer] = true;
+                    self.display.active = layer;
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
         self.display.selected = None;
         self.display.highlight = None;
         self.component = None;
