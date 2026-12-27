@@ -6,12 +6,18 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod aperture;
 mod dimension;
 mod geometry;
+#[cfg(test)]
+mod geometry_tests;
 mod models;
 mod pads;
+mod rings;
 mod split;
+mod stroke;
 mod syntax;
+mod table;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -19,6 +25,7 @@ use geometry::Transform;
 use syntax::{decoded, directory, nm, unquote, Expr, Fields};
 
 const CANCELLED: &str = "Cancelled";
+const BUDGET: usize = 1 << 20; // generated dashes and hatch lines of a board
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
     parse_on(parallel::threads(bytes.len(), 128 << 10), bytes, cancel)
@@ -37,6 +44,9 @@ pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Res
         names: HashMap::new(),
         codes: HashMap::new(),
         source: bytes.as_ptr() as usize,
+        setup: Default::default(),
+        margins: Default::default(),
+        budget: BUDGET,
         cancel,
         recent: 0,
         fork: None,
@@ -65,7 +75,10 @@ pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Res
                 reader.net(e, "");
             }
             "setup" => {
-                reader.check_margins(e.entries());
+                reader.setup = aperture::Setup::read(e);
+                if e.field("solder_mask_min_width").nm().unwrap_or(0) > 0 {
+                    reader.warn("Narrow solder mask webs shown; minimum web width not applied");
+                }
                 reader.stackup(e.field("stackup"));
             }
             "embedded_files" => files.push(e),
@@ -86,7 +99,17 @@ pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Res
     if reader.cancelled() {
         return Err(CANCELLED.into());
     }
-    Ok(reader.board)
+    let mut board = reader.board;
+    finish(&mut board, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+    Ok(board)
+}
+
+/// Whatever depends on more than one item, once all of them are decoded.
+fn finish(board: &mut Board, cancel: &AtomicBool) {
+    rings::remove_unused(board, cancel);
 }
 
 fn copper_order(s: &str) -> u32 {
@@ -120,7 +143,10 @@ struct Reader<'a> {
     board: Board,
     names: HashMap<String, usize>,
     codes: HashMap<u32, usize>,
-    source: usize, // address of the input, to report embedded data by offset
+    source: usize,          // address of the input, to report embedded data by offset
+    setup: aperture::Setup, // board-wide, complete before any item is read
+    margins: aperture::Margins, // of the current footprint, else the board's
+    budget: usize,          // generated dashes and hatch lines still allowed
     cancel: &'a AtomicBool,
     recent: usize,                 // the layer found last
     fork: Option<split::Fork<'a>>, // a worker: `board.nets` has only its own
@@ -144,22 +170,6 @@ impl Reader<'_> {
                 warnings.push(msg.to_owned());
             }
             self.note_warning();
-        }
-    }
-
-    fn check_margins<'a>(&mut self, mut fields: impl Iterator<Item = Expr<'a>>) {
-        if fields.any(|f| {
-            matches!(
-                f.key,
-                "pad_to_mask_clearance"
-                    | "pad_to_paste_clearance"
-                    | "pad_to_paste_clearance_ratio"
-                    | "solder_mask_margin"
-                    | "solder_paste_margin"
-                    | "solder_paste_margin_ratio"
-            ) && f.number().is_some_and(|n| n != 0.)
-        }) {
-            self.warn("Mask and paste shown at nominal size, without clearance adjustments");
         }
     }
 
@@ -269,10 +279,10 @@ impl Reader<'_> {
             }
             match e.key {
                 "segment" | "arc" | "via" | "footprint" | "module" | "pad" | "zone" | "target"
-                | "point" | "dimension" => (),
+                | "point" | "dimension" | "table" => (),
                 "property" if component.is_some() => (),
                 key if key.starts_with("gr_") || key.starts_with("fp_") => (),
-                "table" | "image" | "barcode" | "teardrop" | "track" => {
+                "image" | "barcode" | "teardrop" | "track" => {
                     self.warn(&format!("Unsupported KiCad {} geometry", e.key));
                     continue;
                 }
@@ -298,6 +308,7 @@ impl Reader<'_> {
             let result = match e.key {
                 "footprint" | "module" if component.is_none() => self.footprint(e, f),
                 "dimension" => self.dimension(f, component),
+                "table" => self.table(f, component),
                 "pad" | "via" => self.pad_or_via(e, f, xf, component),
                 "zone" => self.zone(f, component),
                 "gr_text" | "fp_text" | "property" | "gr_text_box" | "fp_text_box" => {
@@ -323,7 +334,6 @@ impl Reader<'_> {
     }
 
     fn footprint(&mut self, e: Expr<'_>, f: Fields<'_, '_>) -> Option<()> {
-        self.check_margins(f.0.iter().copied());
         // KiCad 11 rewrites legacy (at x y angle) placements on save.
         // Only the footprint placement changes, not child pad coordinates.
         let transform = f.get("transform");
@@ -380,6 +390,7 @@ impl Reader<'_> {
         self.board.components.push(part);
         // On B.Cu KiCad has already flipped the local coordinates and layer
         // names. Applying a second reflection here would mirror the part.
+        self.margins = self.setup.margins.read(f);
         self.items(f.0, Transform::new(at, angle), Some(id));
         Some(())
     }

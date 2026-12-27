@@ -9,6 +9,8 @@ struct Camera {
     half_screen: vec2f,
     grid_shift: vec2f,
     background: vec4f,
+    hole: vec4f,
+    rim: vec4f,
     dots: vec4f,
     net_color: vec4f,
     focus_color: vec4f,
@@ -48,9 +50,9 @@ fn paint(id: u32) -> vec4f {
     if layer.a == 0.0 || (cam.kinds & (1u << kind)) == 0u || cam.opacity <= 0.0 {
         return vec4f(0.0);
     }
-    if cam.phase == 3u { return cam.background; }
     let picked = id == cam.selected;
     let on_net = cam.net != 0u && object.x == cam.net;
+    if cam.phase == 3u { return bore(layer.a, picked, on_net); }
     let phase = select(select(0u, 1u, on_net), 2u, picked);
     if phase != cam.phase { return vec4f(0.0); }
     let fill = kind == 0u;
@@ -58,6 +60,14 @@ fn paint(id: u32) -> vec4f {
     if on_net { return vec4f(cam.net_color.rgb, cam.opacity * select(1.0, 0.65, fill)); }
     let dim = select(1.0, 0.17, cam.net != 0u);
     return vec4f(layer.rgb, layer.a * cam.opacity * dim * select(1.0, 0.55, fill));
+}
+// Color of a hole's rim, if it gets one, and how far the hole stands out
+// from the canvas. The punch itself is always opaque.
+fn bore(alpha: f32, picked: bool, on_net: bool) -> vec4f {
+    let rim = select(select(cam.rim, cam.net_color, on_net), cam.focus_color, picked);
+    let dim = select(1.0, 0.4, cam.net != 0u && !on_net && !picked);
+    let shown = select(min(abs(alpha) + 0.22, 1.0), 1.0, picked || on_net);
+    return vec4f(rim.rgb, shown * dim * cam.opacity);
 }
 fn screen(p: vec2i) -> vec2f {
     return vec2f(p - cam.center) * cam.zoom + cam.pan;
@@ -97,14 +107,28 @@ fn box_vertex(i: u32, mid: vec2f, half_size: vec2f, axis: vec2f, radius: f32, id
     let d = vec2f(b - a);
     let len = length(d);
     let axis = select(vec2f(1.0, 0.0), d / max(1.0, len), len > 0.0);
-    let half_size = vec2f(0.5 * len + radius, radius) * cam.zoom;
-    return box_vertex(i, (screen(a) + screen(b)) * 0.5, half_size, axis, radius * cam.zoom, id);
+    let r = abs(radius);
+    let half_size = vec2f(0.5 * len + r, r) * cam.zoom;
+    var ink = box_vertex(i, (screen(a) + screen(b)) * 0.5, half_size, axis, r * cam.zoom, id);
+    if cam.phase == 3u {
+        // Non-plated holes always have a rim. Others have it only in place of
+        // a ring that could show the highlight.
+        let object = objects[id];
+        let lit = id == cam.selected || (cam.net != 0u && object.x == cam.net);
+        let bare = layers[object.y >> 3u].a < 0.0;
+        ink.dims.w = select(0.0, select(1.25, 2.0, lit), radius < 0.0 || (bare && lit));
+    }
+    return ink;
 }
 @fragment fn box_fs(v: Ink) -> @location(0) vec4f {
     let d = abs(v.local) - v.dims.xy + v.dims.z;
     let sd = length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0) - v.dims.z;
     let coverage = clamp(0.5 - sd, 0.0, min(1.0, 2.0 * min(v.dims.x, v.dims.y)));
-    if cam.phase == 3u { return vec4f(backdrop(v.pos.xy), coverage); }
+    if cam.phase == 3u {
+        let rim = select(0.0, clamp(0.5 + sd + v.dims.w, 0.0, 1.0), v.dims.w > 0.0);
+        let ink = mix(cam.hole.rgb, v.color.rgb, rim);
+        return vec4f(mix(backdrop(v.pos.xy), ink, v.color.a), coverage);
+    }
     return vec4f(v.color.rgb, v.color.a * coverage);
 }
 

@@ -294,7 +294,7 @@ pub(super) trait Instance: Pod {
 }
 impl Instance for Stroke {
     fn extent(self) -> (Aabb, u32) {
-        (bounds(self.a, self.b, self.radius), self.id)
+        (bounds(self.a, self.b, self.radius.abs()), self.id)
     }
 }
 impl Instance for Rectangle {
@@ -552,6 +552,7 @@ struct Merges {
 
 pub(super) struct Bucket {
     pub layers: Vec<usize>,
+    pub bare: Vec<usize>, // subset without rings, where only drills show
     pub kind: Kind,
     pub fills: Stream<Strip>,
     pub rects: Stream<Rectangle>,
@@ -563,6 +564,7 @@ impl Bucket {
     fn new(layers: &[usize], kind: Kind) -> Self {
         Self {
             layers: layers.to_vec(),
+            bare: Vec::new(),
             kind,
             fills: Default::default(),
             rects: Default::default(),
@@ -614,10 +616,11 @@ impl Bucket {
 }
 
 // Number the distinct sets of layers and kinds. Neighbours mostly agree.
-type Group<'a> = (Kind, &'a [usize]);
+// The second list holds layers without a ring, where only a drill shows.
+type Group<'a> = (Kind, &'a [usize], &'a [usize]);
 #[derive(Default)]
 struct Groups<'a> {
-    numbers: HashMap<(u32, &'a [usize]), usize>,
+    numbers: HashMap<(u32, &'a [usize], &'a [usize]), usize>,
     last: Option<(Group<'a>, usize)>,
     all: Vec<Group<'a>>,
 }
@@ -629,7 +632,7 @@ impl<'a> Groups<'a> {
         let all = &mut self.all;
         let number = *self
             .numbers
-            .entry((group.0 as u32, group.1))
+            .entry((group.0 as u32, group.1, group.2))
             .or_insert_with(|| {
                 all.push(group);
                 all.len() - 1
@@ -728,18 +731,24 @@ impl<'a> Part<'a> {
                 ));
             }
             let kind = obj.kind as u32;
-            let group = groups.number((obj.kind, &obj.layers));
+            let group = groups.number((obj.kind, &obj.layers, obj.bare()));
             if group > (u32::MAX >> 3) as usize || obj.net >= u32::MAX as usize {
                 return Err("PCB exceeds renderer layer or net limits".into());
             }
             if group == buckets.len() {
-                buckets.push(Bucket::new(&obj.layers, obj.kind));
+                let mut bucket = Bucket::new(&obj.layers, obj.kind);
+                bucket.bare = obj.bare().to_vec();
+                buckets.push(bucket);
             }
             let batch = &mut buckets[group];
             if first == 0 {
                 records.push([obj.net as u32, (group as u32) << 3 | kind]);
                 if let Some((a, b, diameter)) = obj.drill {
-                    batch.drills.data.push(space.stroke(a, b, diameter, id));
+                    let mut hole = space.stroke(a, b, diameter, id);
+                    if !obj.plated() {
+                        hole.radius = -hole.radius; // drawn with a rim, see board.wgsl
+                    }
+                    batch.drills.data.push(hole);
                 }
             }
             for (i, shape) in obj.shapes[first..end].iter().enumerate() {
@@ -977,8 +986,9 @@ impl Geometry {
         jobs.run(threads, cancel)?;
         let mut bytes = records.len() * size_of::<[u32; 2]>();
         let mut buckets = Vec::with_capacity(merges.len());
-        for ((kind, layers), m) in groups.all.into_iter().zip(merges) {
+        for ((kind, layers, bare), m) in groups.all.into_iter().zip(merges) {
             let mut b = Bucket::new(layers, kind);
+            b.bare = bare.to_vec();
             // SAFETY: all jobs succeeded.
             unsafe {
                 b.fills = m.fills.finish();

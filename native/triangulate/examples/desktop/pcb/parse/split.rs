@@ -10,7 +10,7 @@ use super::{
     super::Embedded,
     parallel,
     syntax::{Ahead, Piece},
-    Board, Component, Expr, HashMap, Object, Reader, Transform, CANCELLED,
+    Board, Component, Expr, HashMap, Object, Reader, Transform, BUDGET, CANCELLED,
 };
 
 #[cfg(test)]
@@ -38,7 +38,8 @@ struct Part {
     components: Vec<Component>,
     embedded: Vec<Embedded>,
     notes: Vec<Note>,
-    grown: bool, // needs a layer that is not in the header
+    grown: bool,  // needs a layer that is not in the header
+    spent: usize, // of the budget for generated pieces
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +136,9 @@ impl Reader<'_> {
             names: HashMap::new(),
             codes: HashMap::new(),
             source: self.source,
+            setup: self.setup.clone(),
+            margins: Default::default(),
+            budget: BUDGET,
             cancel: self.cancel,
             recent: 0,
             fork: Some(Fork {
@@ -159,7 +163,9 @@ impl Reader<'_> {
         if let Some(fork) = &mut self.fork {
             fork.task += 1;
         }
+        self.budget = BUDGET;
         self.task(task);
+        let spent = BUDGET - self.budget;
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -188,6 +194,7 @@ impl Reader<'_> {
                 .map(|fork| std::mem::take(&mut fork.notes))
                 .unwrap_or_default(),
             grown,
+            spent,
         })
     }
 
@@ -284,12 +291,14 @@ impl Reader<'_> {
         let mut objects = Vec::with_capacity(parts.len());
         for (part, &task) in parts.into_iter().zip(&tasks) {
             let (worker, mut part) = part.ok_or("PCB worker lost a task")?;
-            if part.grown || self.board.layers.len() != layers {
+            // One reader has only what the tasks before left of the budget.
+            if part.grown || part.spent > self.budget || self.board.layers.len() != layers {
                 self.task(task);
                 let read = std::mem::take(&mut self.board.objects);
                 objects.push((read.len(), (read, None)));
                 continue;
             }
+            self.budget -= part.spent;
             for note in part.notes {
                 match note {
                     Note::Warning(text) => self.warn(&text),

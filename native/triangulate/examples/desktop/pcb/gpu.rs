@@ -41,6 +41,8 @@ struct Camera {
     half_screen: [f32; 2],
     grid_shift: [f32; 2],
     background: [f32; 4],
+    hole: [f32; 4],
+    rim: [f32; 4],
     dots: [f32; 4],
     net_color: [f32; 4],
     focus_color: [f32; 4],
@@ -110,6 +112,9 @@ impl Camera {
             half_screen,
             grid_shift,
             background: rgba([18, 23, 31], srgb),
+            // Holes are not board, but not empty canvas either.
+            hole: rgba([54, 64, 78], srgb),
+            rim: rgba([186, 197, 211], srgb),
             dots,
             net_color: rgba([255, 213, 62], srgb),
             focus_color: rgba([95, 255, 247], srgb),
@@ -139,6 +144,7 @@ struct Page {
 struct Group {
     kind: Kind,
     layers: Vec<usize>,
+    bare: Vec<usize>,
     pages: Vec<Page>,
 }
 impl Group {
@@ -165,12 +171,7 @@ impl Group {
     // Same single-layer choice as Display::layer, evaluated once per group,
     // including through pads with many copper/mask memberships.
     fn layer(&self, d: &Display) -> Option<usize> {
-        let visible = |&l: &usize| d.visible.get(l).copied().unwrap_or(false);
-        if visible(&d.active) && self.layers.contains(&d.active) {
-            Some(d.active)
-        } else {
-            self.layers.iter().copied().find(visible)
-        }
+        d.pick(&self.layers, &self.bare)
     }
 
     fn priority(&self) -> u8 {
@@ -428,6 +429,7 @@ impl Gpu {
             let mut group = Group {
                 kind: b.kind,
                 layers: b.layers.clone(),
+                bare: b.bare.clone(),
                 pages: Vec::new(),
             };
             group.upload(device, Draw::Fill, &b.fills);
@@ -520,6 +522,12 @@ impl Gpu {
             if !active {
                 c[3] = if display.dim { 0.18 } else { 0.78 };
             }
+            // Removed rings: only the drill pass applies, with a negative
+            // alpha to outline holes that have no copper to highlight.
+            let bare = group.bare.contains(&layer);
+            if bare {
+                c[3] = -c[3];
+            }
             colors[id] = c;
             if display.kinds[group.kind as usize] {
                 order.push((
@@ -528,6 +536,7 @@ impl Gpu {
                     std::cmp::Reverse(layer),
                     group.kind as u32,
                     id,
+                    bare,
                 ));
             }
         }
@@ -570,8 +579,8 @@ impl Gpu {
                 pass.set_pipeline(&self.grid);
                 pass.draw(0..3, 0..1);
             }
-            for &(_, _, _, _, id) in &order {
-                if phase == 2 && selected_group != Some(id) {
+            for &(_, _, _, _, id, bare) in &order {
+                if (phase == 2 && selected_group != Some(id)) || (phase != 3 && bare) {
                     continue;
                 }
                 for page in &self.groups[id].pages {

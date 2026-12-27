@@ -289,14 +289,16 @@ impl Pcb {
                 });
                 let obj=index.pick(b,&d,xy.map(|x|(x*MM).round() as i64),0).map(|id|{
                     let o=&b.objects[id];
-                    json!({
+                    let mut row=json!({
                         "kind":format!("{:?}",o.kind),"description":index.describe(b,id),
                         "component_id":o.component.map(|i|i+1),"ref":o.component.map(|i|&b.components[i].reference),
                         "pad":o.contact.as_ref().filter(|p|!p.number.is_empty()).map(|p|&p.number),
                         "net":(o.net!=0).then(||&b.nets[o.net]),
                         "layers":o.layers.iter().map(|&l|&b.layers[l]).collect::<Vec<_>>(),
                         "bounds_mm":index.object_bounds(id).map(|n|n as f64/MM)
-                    })
+                    });
+                    query::without_ring(&mut row,b,o);
+                    row
                 });
                 hits.push(json!({"at":pixel,"xy_mm":xy,"object":obj}));
             }
