@@ -322,7 +322,7 @@ fn fit_uses_outline_and_net_and_component_unions_ignore_unassigned_items() {
 
 #[test]
 fn packed_tree_matches_exhaustive_query_for_uneven_and_empty_leaves() {
-    for n in [0, 1, 8, 9, 16, 17, 65, 257, 1003] {
+    for n in [0, 1, 8, 9, 16, 17, 65, 257, 1003, 70_001] {
         let boxes = (0..n)
             .map(|i| {
                 let a = [i * 127 % 941, i * 37 % 503];
@@ -362,4 +362,19 @@ fn cancelled_and_empty_boards() {
     assert_eq!(ix.pick(&b, &display(), [0; 2], 0), None);
     assert_eq!(ix.net_bounds(0), None);
     assert!(ix.describe(&b, 0).is_empty());
+}
+
+impl Index {
+    /// Equal bounds everywhere and equal answers along a diagonal.
+    pub(in super::super) fn same(&self, other: &Self, board: &Board) -> bool {
+        let d = Display::initial(board);
+        let b = self.bounds();
+        let at = |i: i64| [0, 1].map(|j| b[j] + (b[j + 2] - b[j]) / 200 * i);
+        (self.fit, &self.objects.boxes) == (other.fit, &other.objects.boxes)
+            && (&self.components, &self.nets) == (&other.components, &other.nets)
+            && (0..200).all(|i| {
+                let pick = |index: &Self| index.pick(board, &d, at(i), 100_000);
+                pick(self) == pick(other)
+            })
+    }
 }

@@ -236,6 +236,12 @@ impl Details {
         Ok(bounds)
     }
 
+    /// Take over the objects of another part of the board.
+    pub fn append(&mut self, other: Self) {
+        self.shapes.extend(other.shapes);
+        self.contours.extend(other.contours);
+    }
+
     fn polygon(
         &mut self,
         key: (usize, usize),

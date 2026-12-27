@@ -190,6 +190,9 @@ fn polygon_arc(out: &mut Vec<Pt>, a: Pt, b: Pt, c: Pt) -> Option<()> {
 impl Reader<'_> {
     pub(super) fn points(&self, mut pts: Expr<'_>, xf: Transform) -> Option<Vec<Pt>> {
         let mut out = Vec::with_capacity((pts.len() / 26).min(65536));
+        while let Some(run) = pts.run() {
+            out.extend(run.iter().map(|&p| xf.apply(p)));
+        }
         loop {
             if out.len() & 0x3ff == 0 && self.cancelled() {
                 return None;

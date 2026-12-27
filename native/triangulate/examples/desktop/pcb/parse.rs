@@ -1,6 +1,6 @@
 //! Read-only KiCad 6–10 PCB import. Section order isn't significant: resolve
 //! the layer stack and legacy net codes before decoding the borrowed items.
-use super::{Board, Component, Kind, Object, Pt, Shape};
+use super::{parallel, Board, Component, Kind, Object, Pt, Shape};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
@@ -10,6 +10,7 @@ mod dimension;
 mod geometry;
 mod models;
 mod pads;
+mod split;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -20,10 +21,14 @@ use syntax::{decoded, directory, nm, unquote, Expr, Fields};
 const CANCELLED: &str = "Cancelled";
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
+    parse_on(parallel::threads(bytes.len(), 128 << 10), bytes, cancel)
+}
+
+pub(super) fn parse_on(threads: usize, bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(CANCELLED.into());
     }
-    let items = directory(bytes, cancel)?;
+    let directory = directory(bytes, threads, cancel)?;
     let mut reader = Reader {
         board: Board {
             nets: vec![String::new()],
@@ -33,8 +38,11 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
         codes: HashMap::new(),
         source: bytes.as_ptr() as usize,
         cancel,
+        recent: 0,
+        fork: None,
     };
-    for &e in &items {
+    let mut files = Vec::new();
+    for &e in &directory.header {
         if reader.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -60,7 +68,7 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
                 reader.check_margins(e.entries());
                 reader.stackup(e.field("stackup"));
             }
-            "embedded_files" => reader.embedded(e),
+            "embedded_files" => files.push(e),
             _ => (),
         }
     }
@@ -74,7 +82,7 @@ pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Board, String> {
     if reader.board.version < 20210000 || reader.board.version >= 20270000 {
         reader.warn("Unrecognized KiCad version; reading supported items only");
     }
-    reader.items(&items, Transform::identity(), None);
+    reader.sections(threads, &files, &directory.items)?;
     if reader.cancelled() {
         return Err(CANCELLED.into());
     }
@@ -114,6 +122,8 @@ struct Reader<'a> {
     codes: HashMap<u32, usize>,
     source: usize, // address of the input, to report embedded data by offset
     cancel: &'a AtomicBool,
+    recent: usize,                 // the layer found last
+    fork: Option<split::Fork<'a>>, // a worker: `board.nets` has only its own
 }
 
 impl Reader<'_> {
@@ -133,6 +143,7 @@ impl Reader<'_> {
             } else {
                 warnings.push(msg.to_owned());
             }
+            self.note_warning();
         }
     }
 
@@ -156,11 +167,10 @@ impl Reader<'_> {
         if name.is_empty() {
             return 0;
         }
-        if let Some(&id) = self.names.get(name) {
+        if let Some(id) = self.known_name(name) {
             return id;
         }
-        let id = self.board.nets.len();
-        self.board.nets.push(name.to_owned());
+        let id = self.new_net(name);
         self.names.insert(name.to_owned(), id);
         id
     }
@@ -177,18 +187,11 @@ impl Reader<'_> {
         if code == 0 {
             return 0;
         }
-        if let Some(&id) = self.codes.get(&code) {
+        if let Some(id) = self.declared(code) {
             return id;
         }
         let name = decoded(args.next().unwrap_or(fallback));
-        let id = if name.is_empty() {
-            self.warn("Undeclared numeric net; using its code");
-            self.named_net(&format!("Net {code}"))
-        } else {
-            self.named_net(&name)
-        };
-        self.codes.insert(code, id);
-        id
+        self.coded_net(code, &name)
     }
 
     fn layer(&mut self, name: &str) -> Option<usize> {
@@ -196,7 +199,11 @@ impl Reader<'_> {
             return None;
         }
         let all = &mut self.board.layers;
+        if all.get(self.recent).is_some_and(|s| s == name) {
+            return Some(self.recent);
+        }
         if let Some(id) = all.iter().position(|s| s == name) {
+            self.recent = id;
             return Some(id);
         }
         if all.len() >= 256 {

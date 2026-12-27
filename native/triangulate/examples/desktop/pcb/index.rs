@@ -1,6 +1,6 @@
 //! Read-only board-space picking and name lookup. Built on the loader thread;
 //! no visibility, layer fan-out, zoom or camera state is baked into the index.
-use super::{Board, Bounds, Display, Kind, Object, Pt, Shape, MM};
+use super::{parallel, Board, Bounds, Display, Kind, Object, Pt, Shape, MM};
 use std::{
     cmp::Reverse,
     sync::atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ mod tests;
 mod tree;
 use geometry::{capsule, Details};
 use search::Names;
-use tree::{include, overlaps, span, Tree, EMPTY};
+use tree::{include, items, overlaps, span, Item, Tree, EMPTY};
 
 fn check(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
@@ -42,8 +42,80 @@ pub struct Index {
     names: Names,
 }
 
+const CHUNK: usize = 2048;
+
+// Everything one pass over some of the objects finds out.
+struct Extents {
+    all: Bounds,
+    cuts: Bounds,
+    copper: Bounds,
+    pen: i64,
+    components: Vec<Bounds>,
+    nets: Vec<Bounds>,
+    details: Details,
+}
+
+impl Extents {
+    fn new(board: &Board) -> Self {
+        Self {
+            all: EMPTY,
+            cuts: EMPTY,
+            copper: EMPTY,
+            pen: 0,
+            components: vec![EMPTY; board.components.len()],
+            nets: vec![EMPTY; board.nets.len()],
+            details: Details::default(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        board: &Board,
+        edge: Option<usize>,
+        range: std::ops::Range<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<Bounds>, Vec<Item>), String> {
+        let first = range.start;
+        let mut boxes = Vec::with_capacity(range.len());
+        for id in range {
+            let obj = &board.objects[id];
+            let b = self.details.add(id, obj, cancel)?;
+            boxes.push(b);
+            include(&mut self.all, b);
+            if let Some(part) = obj.component.and_then(|i| self.components.get_mut(i)) {
+                include(part, b);
+            }
+            if obj.net != 0 {
+                if let Some(net) = self.nets.get_mut(obj.net) {
+                    include(net, b);
+                }
+            }
+            if matches!(obj.kind, Kind::Pad | Kind::Track | Kind::Via) {
+                include(&mut self.copper, b);
+            } else if matches!(obj.kind, Kind::Graphic | Kind::Footprint)
+                && edge.is_some_and(|l| obj.layers.contains(&l))
+            {
+                include(&mut self.cuts, b);
+                self.pen = self.pen.max(obj.width);
+            }
+        }
+        let items = items(first, &boxes);
+        Ok((boxes, items))
+    }
+}
+
 impl Index {
     pub fn build(board: &Board, cancel: &AtomicBool) -> Result<Self, String> {
+        let threads = parallel::threads(board.objects.len(), 2 * CHUNK);
+        Self::build_on(threads, board, cancel)
+    }
+
+    /// The same on any number of threads.
+    pub(super) fn build_on(
+        threads: usize,
+        board: &Board,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
         check(cancel)?;
         if [
             board.objects.len(),
@@ -56,34 +128,44 @@ impl Index {
             return Err("PCB exceeds 32-bit index space".into());
         }
         let edge = board.layers.iter().position(|s| s == "Edge.Cuts");
-        let (mut all, mut cuts, mut copper) = (EMPTY, EMPTY, EMPTY);
-        let mut pen = 0;
-        let mut components = vec![EMPTY; board.components.len()];
-        let mut nets = vec![EMPTY; board.nets.len()];
-        let mut boxes = Vec::with_capacity(board.objects.len());
-        let mut details = Details::default();
-        for (id, obj) in board.objects.iter().enumerate() {
-            check(cancel)?;
-            let b = details.add(id, obj, cancel)?;
-            boxes.push(b);
-            include(&mut all, b);
-            if let Some(part) = obj.component.and_then(|i| components.get_mut(i)) {
-                include(part, b);
+        let ranges = (0..board.objects.len().div_ceil(CHUNK)).map(|i| {
+            let start = i * CHUNK;
+            start..board.objects.len().min(start + CHUNK)
+        });
+        let shares = parallel::share(
+            threads,
+            ranges,
+            |_| 0,
+            cancel,
+            || Extents::new(board),
+            |extents, range| extents.add(board, edge, range, cancel),
+        )?;
+        let mut parts = Vec::with_capacity(shares.len());
+        let Extents {
+            mut all,
+            mut cuts,
+            mut copper,
+            mut pen,
+            mut components,
+            mut nets,
+            mut details,
+        } = Extents::new(board);
+        for (part, done) in shares {
+            parts.extend(done);
+            include(&mut all, part.all);
+            include(&mut cuts, part.cuts);
+            include(&mut copper, part.copper);
+            pen = pen.max(part.pen);
+            for (b, p) in components.iter_mut().zip(part.components) {
+                include(b, p);
             }
-            if obj.net != 0 {
-                if let Some(net) = nets.get_mut(obj.net) {
-                    include(net, b);
-                }
+            for (b, p) in nets.iter_mut().zip(part.nets) {
+                include(b, p);
             }
-            if matches!(obj.kind, Kind::Pad | Kind::Track | Kind::Via) {
-                include(&mut copper, b);
-            } else if matches!(obj.kind, Kind::Graphic | Kind::Footprint)
-                && edge.is_some_and(|l| obj.layers.contains(&l))
-            {
-                include(&mut cuts, b);
-                pen = pen.max(obj.width);
-            }
+            details.append(part.details);
         }
+        parts.sort_unstable_by_key(|&(i, _)| i);
+        let parts = parts.into_iter().map(|(_, part)| part).collect();
         let mut anchors = EMPTY;
         for (b, part) in components.iter_mut().zip(&board.components) {
             if *b == EMPTY {
@@ -107,8 +189,11 @@ impl Index {
         } else {
             [-1_000_000, -1_000_000, 1_000_000, 1_000_000]
         };
-        let objects = Tree::build(boxes, cancel)?;
-        let names = Names::build(board, cancel)?;
+        let (names, objects) = parallel::join(
+            threads,
+            || Names::build(board, cancel),
+            || Tree::join(threads, parts, cancel),
+        )?;
         check(cancel)?;
         Ok(Self {
             fit,
