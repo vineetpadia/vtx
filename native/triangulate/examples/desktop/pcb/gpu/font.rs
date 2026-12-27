@@ -19,8 +19,10 @@ const SUPERSCRIPT: f64 = -0.28;
 const BAR: f64 = -1.23; // overbar height, and trim at both of its ends
 const BAR_TRIM: f64 = 0.1;
 const SLANT: f64 = 0.125;
-const BOX: &[u8] = b"F^K[KFYFY[K["; // the author's stand-in for a missing glyph
-                                   // Thick pens displace the text slightly from its nominal anchor.
+// Stand-ins for missing glyphs: the author's, and one as wide as KiCad's Han.
+const BOX: &[u8] = b"F^K[KFYFY[K[";
+const WIDE_BOX: &[u8] = b"CbG[GF]F][G[";
+// Thick pens displace the text slightly from its nominal anchor.
 const PEN_X: f64 = 1. / 1.52;
 const PEN_Y: f64 = -0.052;
 
@@ -69,6 +71,21 @@ pub(in super::super) fn pen([w, h]: Pt, thickness: i64, bold: bool) -> i64 {
     pen.min(w.min(h) / 4).max(1)
 }
 
+/// Byte positions of the braces around each markup run, by closing brace.
+pub(in super::super) fn markup(line: &str) -> Vec<[usize; 2]> {
+    let bytes = line.as_bytes();
+    let marked = |i: usize| i > 0 && matches!(bytes[i - 1], b'~' | b'^' | b'_');
+    let (mut open, mut pairs) = (Vec::new(), Vec::new());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            open.push(i);
+        } else if b == b'}' {
+            pairs.extend(open.pop().filter(|&s| marked(s)).map(|start| [start, i]));
+        }
+    }
+    pairs
+}
+
 enum Item {
     Glyph(&'static [u8], f64, f64, f64), // x, y of its own origin, scale
     Bar(f64, f64),
@@ -91,22 +108,8 @@ fn layout(
         sup: bool,
     }
     let bytes = line.as_bytes();
-    let marker = |i: usize| i > 0 && matches!(bytes[i - 1], b'~' | b'^' | b'_');
-    // Byte positions of the braces that open and close a markup run.
-    let mut pairs = Vec::new();
-    if bytes.windows(2).any(|w| w[1] == b'{' && b"~^_".contains(&w[0])) {
-        let mut open = Vec::new();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'{' {
-                open.push(i);
-            } else if b == b'}' {
-                if let Some(start) = open.pop().filter(|&s| marker(s)) {
-                    pairs.extend([start, i]);
-                }
-            }
-        }
-        pairs.sort_unstable();
-    }
+    let mut pairs: Vec<_> = markup(line).into_iter().flatten().collect();
+    pairs.sort_unstable();
     let mut pairs = pairs.into_iter().peekable();
     let mut stack: Vec<Run> = Vec::new();
     let mut run = Run {
@@ -162,7 +165,10 @@ fn layout(
                 _ if c < ' ' => glyph('?').unwrap_or(BOX),
                 _ => {
                     *known = false;
-                    BOX
+                    match c {
+                        '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => WIDE_BOX,
+                        _ => BOX,
+                    }
                 }
             },
         };
@@ -187,11 +193,7 @@ fn layout(
 }
 
 /// Advance of one line, in nanometres.
-pub(in super::super) fn advance(
-    line: &str,
-    size: Pt,
-    cancel: &AtomicBool,
-) -> Result<f64, String> {
+pub(in super::super) fn advance(line: &str, size: Pt, cancel: &AtomicBool) -> Result<f64, String> {
     Ok(layout(line, &mut true, cancel, |_| ())? * size[0] as f64)
 }
 
@@ -230,10 +232,7 @@ pub(in super::super) fn strokes(
                 x = -x;
             }
             let y = y0 + y;
-            [
-                at[0] as f64 + c * x + s * y,
-                at[1] as f64 + c * y - s * x,
-            ]
+            [at[0] as f64 + c * x + s * y, at[1] as f64 + c * y - s * x]
         };
         for (n, item) in items.iter().enumerate() {
             if n & 255 == 0 {

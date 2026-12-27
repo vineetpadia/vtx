@@ -159,10 +159,11 @@ fn ccw_rounded_pad_and_mirrored_glyph_use_ink_not_the_box() {
     assert_eq!(pick([60, 60], 0), None);
     assert_eq!(pick([91, -44], 0), None);
     assert_eq!(pick([91, -44], 1), Some(0));
-    assert_eq!(ix.object_bounds(1), [58, 168, 142, 232]);
-    assert_eq!(pick([100, 170], 0), Some(1));
-    assert_eq!(pick([100, 200], 0), None);
-    assert_eq!(pick([100, 230], 0), None);
+    assert_eq!(ix.object_bounds(1), [55, 185, 139, 227]);
+    assert_eq!(pick([100, 187], 0), Some(1));
+    assert_eq!(pick([137, 210], 0), Some(1));
+    assert_eq!(pick([100, 210], 0), None);
+    assert_eq!(pick([57, 210], 0), None);
 }
 
 #[test]

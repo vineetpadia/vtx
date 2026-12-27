@@ -2,6 +2,7 @@
 use super::Pt;
 use i_overlay::core::{fill_rule::FillRule, overlay::Overlay, overlay_rule::OverlayRule};
 use i_overlay::i_float::int::point::IntPoint;
+use std::iter::once;
 
 /// Join an outline and its holes into the single doubled-bridge contour that
 /// KiCad stores for pours and everything downstream expects.
@@ -41,7 +42,10 @@ pub(super) fn fracture(contours: Vec<Vec<Pt>>) -> Option<Vec<Pt>> {
         let bridge = [hit, y];
         path.splice(
             i + 1..i + 1,
-            [bridge].into_iter().chain(hole.iter().copied()).chain([[x, y], bridge]),
+            once(bridge)
+                .chain(hole.iter().copied())
+                .chain(once([x, y]))
+                .chain(once(bridge)),
         );
     }
     Some(path)
@@ -65,16 +69,26 @@ pub(super) fn capsule([a, b]: [f64; 2], [c, d]: [f64; 2], width: f64) -> Vec<Pt>
         .collect()
 }
 
+/// Twice the signed area.
+pub(super) fn area(contour: &[Pt]) -> i128 {
+    let Some(&[x, y]) = contour.first() else {
+        return 0;
+    };
+    contour
+        .windows(2)
+        .map(|w| [w[0][0] - x, w[0][1] - y, w[1][0] - x, w[1][1] - y].map(i128::from))
+        .map(|[a, b, c, d]| a * d - b * c)
+        .sum()
+}
+
 fn wound(mut contour: Vec<Pt>) -> Vec<IntPoint<i64>> {
-    let area: f64 = contour
-        .iter()
-        .zip(contour.iter().cycle().skip(1))
-        .map(|(a, b)| a[0] as f64 * b[1] as f64 - a[1] as f64 * b[0] as f64)
-        .sum();
-    if area < 0. {
+    if area(&contour) < 0 {
         contour.reverse();
     }
-    contour.into_iter().map(|[x, y]| IntPoint::new(x, y)).collect()
+    contour
+        .into_iter()
+        .map(|[x, y]| IntPoint::new(x, y))
+        .collect()
 }
 
 /// Everything of `plate` not covered by the `ink`.

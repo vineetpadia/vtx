@@ -133,14 +133,16 @@ impl View {
                         .join(", ");
                     field(ui, "Layers", layers, false);
                     if o.width > 0 {
-                        let label = if o.kind == Kind::Via {
-                            "Diameter"
-                        } else {
-                            "Width"
+                        let label = match o.kind {
+                            Kind::Via => "Diameter",
+                            Kind::Text => "Pen",
+                            _ => "Width",
                         };
                         field(ui, label, self.length(o.width as f64), false);
                     }
-                    match o.shapes.first() {
+                    // A box border or glyph outlines may precede the text.
+                    let text = |s: &&Shape| matches!(s, Shape::Text { .. });
+                    match o.shapes.iter().find(text).or(o.shapes.first()) {
                         Some(Shape::Rect {
                             size,
                             angle,
@@ -171,9 +173,19 @@ impl View {
                             }
                             field(ui, "End", self.position(*b), false);
                         }
-                        Some(Shape::Text { text, at, .. }) => {
+                        Some(Shape::Text {
+                            text,
+                            at,
+                            size: [w, h],
+                            angle,
+                            ..
+                        }) => {
                             field(ui, "Text", text, false);
-                            field(ui, "Center", self.position(*at), false);
+                            field(ui, "Anchor", self.position(*at), false);
+                            field(ui, "Size", self.size(*w as f64, *h as f64), false);
+                            if *angle != 0. {
+                                field(ui, "Angle", format!("{angle}°"), false);
+                            }
                         }
                         _ => (),
                     }

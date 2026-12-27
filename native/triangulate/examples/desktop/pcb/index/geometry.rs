@@ -159,9 +159,19 @@ fn text_strokes(
     };
     let width = font::pen(size, width, false);
     let round = |n: f64| n.round() as i64;
-    font::strokes(at, size, angle, mirror, style, width, text, cancel, |a, b| {
-        visit((a.map(round), b.map(round), width));
-    })?;
+    font::strokes(
+        at,
+        size,
+        angle,
+        mirror,
+        style,
+        width,
+        text,
+        cancel,
+        |a, b| {
+            visit((a.map(round), b.map(round), width));
+        },
+    )?;
     Ok(())
 }
 

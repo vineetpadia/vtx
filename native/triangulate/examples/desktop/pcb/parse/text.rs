@@ -1,9 +1,9 @@
 use super::super::gpu::font;
+use super::super::TextStyle;
 use super::{
     decoded, geometry::stroke_path, object, outline, Expr, Fields, Kind, Pt, Reader, Shape,
     Transform,
 };
-use super::super::TextStyle;
 use std::{borrow::Cow, collections::HashMap};
 
 const LIMIT: usize = 65536;
@@ -141,7 +141,10 @@ impl Reader<'_> {
         }
         if let Some(id) = component {
             let part = &self.board.components[id];
-            let (library, name) = part.footprint.split_once(':').unwrap_or(("", &part.footprint));
+            let (library, name) = part
+                .footprint
+                .split_once(':')
+                .unwrap_or(("", &part.footprint));
             match key {
                 "REFERENCE" => return Some(unescape(&part.reference).into_owned()),
                 "VALUE" => return Some(unescape(&part.value).into_owned()),
@@ -149,17 +152,29 @@ impl Reader<'_> {
                 "FOOTPRINT_LIBRARY" => return Some(library.to_owned()),
                 _ => (),
             }
+            // "NET_NAME(1)" and friends name one of the footprint's pads.
+            if let Some((what, number)) = key.strip_suffix(')').and_then(|s| s.split_once('(')) {
+                let field = match what {
+                    "NET_NAME" | "SHORT_NET_NAME" => "net",
+                    "PIN_NAME" => "pinfunction",
+                    _ => return None,
+                };
+                let pad = siblings.iter().find(|e| {
+                    e.key == "pad" && e.words().next().is_some_and(|s| decoded(s) == number)
+                })?;
+                let name = decoded(pad.field(field).words().last()?).into_owned();
+                return Some(match name.rsplit_once('/') {
+                    Some((_, short)) if what == "SHORT_NET_NAME" => short.to_owned(),
+                    _ => name,
+                });
+            }
             if self.vars.fields.0 != Some(id) {
                 let mut fields = HashMap::new();
                 for e in siblings.iter().filter(|e| e.key == "property") {
                     let mut words = e.words().filter(|w| *w != "private");
                     if let (Some(name), Some(value)) = (words.next(), words.next()) {
                         let value = unescape(&decoded(value)).into_owned();
-                        let name = decoded(name);
-                        if matches!(&*name, "Datasheet" | "Description" | "Footprint") {
-                            fields.insert(name.to_uppercase(), value.clone());
-                        }
-                        fields.insert(name.into_owned(), value);
+                        fields.insert(decoded(name).into_owned(), value);
                     }
                 }
                 self.vars.fields = (Some(id), fields);
@@ -223,9 +238,9 @@ impl Reader<'_> {
         Some(out)
     }
 
-    // Break lines at spaces the way KiCad fills a text box: a word that no
-    // longer fits starts a line and swallows the spaces before it. A word
-    // wider than the box is not broken, nor is a markup run.
+    // Break lines at spaces the way KiCad fills a text box. What doesn't fit
+    // starts a line and swallows the spaces before it, but nothing is broken
+    // without a space, and markup runs count as part of a word.
     fn wrap(&self, text: &str, size: Pt, width: f64) -> Option<String> {
         let space = font::advance(" ", size, self.cancel).ok()?;
         let mut out = String::with_capacity(text.len() + 16);
@@ -233,42 +248,57 @@ impl Reader<'_> {
             if row > 0 {
                 out.push('\n');
             }
-            let (mut used, mut spaces, mut start) = (0., 0usize, 0);
-            let mut depth = 0usize;
-            let marked = line.contains('{');
-            for (i, b) in line.bytes().chain([b' ']).enumerate() {
-                match b {
-                    b'{' if marked && (depth > 0 || line[..i].ends_with(['~', '^', '_'])) => {
-                        depth += 1
-                    }
-                    b'}' => depth = depth.saturating_sub(1),
-                    _ => (),
-                }
-                if b != b' ' || (depth > 0 && i < line.len()) {
-                    continue;
-                }
-                let word = &line[start..i];
-                start = i + 1;
-                if !word.is_empty() {
-                    let wide = font::advance(word, size, self.cancel).ok()?;
-                    if spaces > 0 && used + spaces as f64 * space + wide > width {
-                        out.push('\n');
-                        used = 0.;
-                    } else {
-                        out.extend(std::iter::repeat_n(' ', spaces));
-                        used += spaces as f64 * space;
-                    }
-                    spaces = 0;
-                    out.push_str(word);
-                    used += wide;
-                }
-                if i < line.len() {
+            let mut runs = font::markup(line);
+            runs.sort_unstable();
+            let mut runs = runs.into_iter().peekable();
+            // Spaces since the last word, and how many of them to write.
+            let (mut i, mut used, mut spaces, mut shown) = (0, 0., 0, 0);
+            while i < line.len() {
+                let blank = line[i..].len() - line[i..].trim_start_matches(' ').len();
+                i += blank;
+                // Quirk: one space at most is kept in front of a markup run.
+                let count = match runs.peek() {
+                    Some(run) if run[0] == i + 1 => blank.min(1),
+                    _ => blank,
+                };
+                for _ in 0..count {
                     if spaces > 0 && used + (spaces + 1) as f64 * space > width {
                         out.push('\n');
-                        (used, spaces) = (0., 0);
+                        (used, spaces, shown) = (0., 0, count);
                     }
                     spaces += 1;
                 }
+                shown = count - shown;
+                let start = i;
+                let mut marked = false;
+                while i < line.len() && !line[i..].starts_with(' ') {
+                    marked = false;
+                    let next = runs.peek().map_or(line.len(), |run| run[0] - 1);
+                    if i < next {
+                        i += line[i..next].find(' ').unwrap_or(next - i);
+                    } else if let Some([_, end]) = runs.next() {
+                        i = end + 1;
+                        marked = true;
+                        while runs.next_if(|run| run[0] < i).is_some() {} // nested
+                    }
+                }
+                if i == start {
+                    break;
+                }
+                let mut wide = font::advance(&line[start..i], size, self.cancel).ok()?;
+                if marked && i < line.len() {
+                    wide += space; // another quirk of spaces after a run
+                }
+                if spaces > 0 && used + spaces as f64 * space + wide > width {
+                    out.push('\n');
+                    used = 0.;
+                } else if shown > 0 {
+                    out.extend(std::iter::repeat_n(' ', shown));
+                    used += spaces as f64 * space;
+                }
+                (spaces, shown) = (0, 0);
+                out.push_str(&line[start..i]);
+                used += wide;
             }
         }
         Some(out)
@@ -332,7 +362,8 @@ impl Reader<'_> {
         let size = [w, h];
         let stored = fonts.get("thickness").nm().unwrap_or(0).max(0);
         let mut item = object(Kind::Text, layers, 0, component);
-        item.width = font::pen(size, stored, fonts.flag("bold"));
+        let bold = fonts.flag("bold");
+        item.width = font::pen(size, stored, bold);
         let mut style = TextStyle {
             italic: fonts.flag("italic"),
             line_spacing: fonts.get("line_spacing").number().unwrap_or(1.),
@@ -367,10 +398,8 @@ impl Reader<'_> {
             // Work upright, about the first corner.
             let turn = Transform::new(corners[0], angle);
             let back = Transform::new([0; 2], -angle);
-            let [width, height] = back.apply([
-                corners[2][0] - corners[0][0],
-                corners[2][1] - corners[0][1],
-            ]);
+            let [width, height] =
+                back.apply([corners[2][0] - corners[0][0], corners[2][1] - corners[0][1]]);
             let margins = f.get("margins");
             let mut margin = [border / 2 + h * 3 / 4; 4]; // left, top, right, bottom
             if margins.present() {
@@ -380,17 +409,28 @@ impl Reader<'_> {
                 }
             }
             let [left, top, right, bottom] = margin;
-            let room = (width - left - right - item.width) as f64;
-            text = self.wrap(&text, size, room)?;
-            let place = |align: i8, start: i64, end: i64| match align {
-                -1 => start,
-                0 => start + (end - start) / 2,
-                _ => end,
+            // Unless it is horizontal, KiCad fits text to the other two margins.
+            let sides = if angle % 180. == 0. {
+                left + right
+            } else {
+                top + bottom
             };
-            let across = if mirror { -style.align[0] } else { style.align[0] };
+            let room = (width - sides - item.width) as f64;
+            text = self.wrap(&text, size, room)?;
+            // Centered text ignores the margins, even uneven ones.
+            let place = |align: i8, start: i64, size: i64, end: i64| match align {
+                -1 => start,
+                0 => size / 2,
+                _ => size - end,
+            };
+            let across = if mirror {
+                -style.align[0]
+            } else {
+                style.align[0]
+            };
             let at = turn.apply([
-                place(across, left, width - right),
-                place(style.align[1], top, height - bottom),
+                place(across, left, width, right),
+                place(style.align[1], top, height, bottom),
             ]);
             (at, angle, angle)
         } else {
@@ -407,13 +447,21 @@ impl Reader<'_> {
             (xf.apply(local), angle, stored)
         };
         if !text.is_empty() {
-            // Outline fonts come with the exact contours KiCad last drew.
+            // Outline fonts come with the exact contours KiCad last drew. They
+            // stay valid for this text, however its own font wraps in a box.
             let cache = f.get("render_cache");
             let mut words = cache.words();
-            let turned = |a: f64| (a - angle).rem_euclid(360.).min((angle - a).rem_euclid(360.)) < 0.01;
+            let turned = |a: f64| {
+                (a - angle)
+                    .rem_euclid(360.)
+                    .min((angle - a).rem_euclid(360.))
+                    < 0.01
+            };
             let mut contours: Option<Vec<Vec<Pt>>> = None;
             if cache.present()
-                && words.next().is_some_and(|s| decoded(s) == text.as_str())
+                && words
+                    .next()
+                    .is_some_and(|s| decoded(s).split_whitespace().eq(text.split_whitespace()))
                 && words
                     .next()
                     .and_then(|a| a.parse().ok())
@@ -435,7 +483,10 @@ impl Reader<'_> {
                 text,
             };
             if f.get("layer").words().any(|s| s == "knockout") || f.flag("knockout") {
+                // Only here, KiCad places text by a pen it neither caps nor
+                // thickens for bold.
                 let pen = if stored > 0 { stored } else { item.width };
+                let pen = if bold { pen * 5 / 8 } else { pen };
                 match self.knock_out(&label, item.width, pen, plate, contours.as_deref()) {
                     Some(cut) => contours = Some(cut),
                     None => self.warn("Knockout text displayed as ordinary text"),
@@ -479,22 +530,32 @@ impl Reader<'_> {
         if let Some(outlines) = outlines {
             ink.extend_from_slice(outlines);
         } else {
-            font::strokes(at, size, angle, mirror, style, pen, text, self.cancel, |a, b| {
-                if ink.len() <= STROKES {
-                    ink.push(outline::capsule(a, b, width as f64));
-                }
-            })
+            font::strokes(
+                at,
+                size,
+                angle,
+                mirror,
+                style,
+                pen,
+                text,
+                self.cancel,
+                |a, b| {
+                    if ink.len() <= STROKES {
+                        ink.push(outline::capsule(a, b, width as f64));
+                    }
+                },
+            )
             .ok()?;
         }
         if ink.is_empty() || ink.iter().map(Vec::len).sum::<usize>() > 32 * STROKES {
             return None;
         }
         let plate = plate.unwrap_or_else(|| {
-            // The upright bounds of the ink and a ninth of the text height.
+            // The upright bounds of the ink and a measured margin.
             let back = Transform::new([0; 2], -angle);
             let turn = Transform::new([0; 2], angle);
             let ink = ink.iter().flatten().map(|&p| back.apply(p));
-            corners(ink, size[1] / 9)
+            corners(ink, (size[1] / 9).max(width / 2))
                 .map(|p| turn.apply(p))
                 .to_vec()
         });
@@ -528,7 +589,8 @@ impl Reader<'_> {
         Some(upright.map(|p| xf.apply(turn.apply([p[0] - center[0], p[1] - center[1]]))))
     }
 
-    // Each polygon is an outline followed by any holes.
+    // Each polygon is an outline followed by any holes. Fonts do contain
+    // specks without an area.
     fn cached(&self, cache: Expr<'_>) -> Option<Vec<Vec<Pt>>> {
         let mut out = Vec::new();
         for polygon in cache.entries().filter(|e| e.key == "polygon") {
@@ -537,7 +599,14 @@ impl Reader<'_> {
                 contours.push(self.points(pts, Transform::identity())?);
             }
             out.push(outline::fracture(contours)?);
+            if outline::area(&out[out.len() - 1]) == 0 {
+                out.pop();
+            }
         }
         (!out.is_empty()).then_some(out)
     }
 }
+
+#[cfg(test)]
+#[path = "text_tests.rs"]
+mod tests;

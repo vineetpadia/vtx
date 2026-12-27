@@ -184,6 +184,7 @@ fn text_mirror_follows_local_not_board_axes() {
             90.,
             mirror,
             Default::default(),
+            0,
             "L",
             &AtomicBool::new(false),
             |a, b| strokes.push((a, b))
@@ -191,8 +192,12 @@ fn text_mirror_follows_local_not_board_axes() {
         .unwrap());
         strokes[0]
     };
-    assert_eq!(line(false), ([60., 230.], [140., 230.]));
-    assert_eq!(line(true), ([60., 170.], [140., 170.]));
+    // The foot of a letter that reads upwards. Its mirror reads downwards.
+    let ((a, b), (c, d)) = (line(false), line(true));
+    assert!(a[0] == b[0] && a[0] > 130. && a[1] < b[1]);
+    for (p, q) in [(a, c), (b, d)] {
+        assert!((p[0] - q[0]).abs() < 1e-9 && (p[1] + q[1] - 400.).abs() < 1e-9);
+    }
 }
 
 #[test]
