@@ -70,6 +70,9 @@ fn library(name: &str) -> (Tree, Resolver) {
         ],
     );
     let roots = Roots {
+        // Exercise the same drive-letter handling as Roots::detect when the
+        // temporary project and its absolute paths are on a Windows volume.
+        windows: cfg!(windows),
         project: tree.dir("project"),
         vars: vars(&[
             ("KICAD9_3DMODEL_DIR", tree.text("v9")),
