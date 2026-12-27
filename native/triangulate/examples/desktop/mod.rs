@@ -45,6 +45,7 @@ mod model;
 mod markup;
 mod navigation;
 mod parts;
+mod pcb;
 mod picking;
 mod quad;
 mod readback;
@@ -227,15 +228,16 @@ const EMPTY_TITLE: &str = if cfg!(target_os = "macos") {
     "VTX  ·  Drop a 3D file or press Ctrl+O"
 };
 
-struct Loaded {
+struct Loaded<T = Scene> {
     name: String,
     path: PathBuf,
     model_stamp: Option<(u64, std::time::SystemTime)>,
     started: Instant,
-    result: std::result::Result<Scene, ImportError>,
+    result: std::result::Result<T, ImportError>,
 }
 enum Event {
     Loaded(Loaded),
+    Board(Arc<std::sync::atomic::AtomicBool>, Box<Loaded<pcb::Document>>),
     Update(updates::Notice),
     FileChanged(u64, file_review::Stamp),
     FolderFile(PathBuf, std::io::Result<Option<PathBuf>>),
@@ -435,6 +437,7 @@ struct Viewer {
     renderer: Renderer,
     depth: wgpu::TextureView,
     scene: Option<Scene>,
+    pcb: Option<pcb::Document>,
     camera: Camera,
     cursor: Option<PhysicalPosition<f64>>,
     dragging: Option<MouseButton>,
@@ -557,6 +560,7 @@ impl Viewer {
             renderer,
             depth,
             scene: None,
+            pcb: None,
             camera: Camera::default(),
             cursor: None,
             dragging: None,
@@ -753,7 +757,7 @@ impl Viewer {
         // Framing commands fit the pane that shows the document camera.
         let view_size = self.navigation_size();
         let ui_frame = match &mut self.ui {
-            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), &mut self.camera, view_size, &self.name)),
+            Some(ui) => Some(ui.begin(Some(&self.window), self.scene.as_ref(), self.pcb.as_mut(), &mut self.camera, view_size, &self.name)),
             None => None,
         };
         if let (Some(ui),Some(scene)) = (&mut self.ui,&self.scene) {
@@ -790,7 +794,9 @@ impl Viewer {
         self.observe();
         let comparison_tab = self.ui.as_ref().and_then(|ui| ui.tools.bar.compare);
         let workspace = &mut self.workspace;
-        if let (Some((compare, other)), Some(scene), Some(ui)) = (comparison_tab.and_then(|i| workspace.comparison_pair(i)), &self.scene, &self.ui) {
+        if let Some(pcb) = &self.pcb {
+            pcb.draw(&self.renderer.uploader.queue, &mut encoder, &view, surface_size);
+        } else if let (Some((compare, other)), Some(scene), Some(ui)) = (comparison_tab.and_then(|i| workspace.comparison_pair(i)), &self.scene, &self.ui) {
             let bar = &ui.tools.bar;
             if self.scene_dirty || !compare.present_cached(&self.renderer.uploader.queue, &mut encoder, &view, surface_size, &bar.options) {
                 compare.draw(&self.renderer, &view, surface_size, scene, other, &self.camera, &bar.options);
@@ -835,7 +841,7 @@ impl Viewer {
         frame.present();
         trace(format_args!(
             "present scene={} ui={} {}x{} cpu={:.2}ms",
-            self.scene.is_some(),
+            self.scene.is_some() || self.pcb.is_some(),
             self.ui.is_some(),
             self.config.width,
             self.config.height,
@@ -968,7 +974,7 @@ impl Viewer {
 
     /// Also catches undo and redo, so the next open matches what was last seen.
     fn save_orientation(&mut self) {
-        if self.camera.base == self.saved_base || self.comparing() {
+        if self.pcb.is_some() || self.camera.base == self.saved_base || self.comparing() {
             return;
         }
         self.saved_base = self.camera.base;
@@ -1466,6 +1472,7 @@ struct App {
     startup: Option<PathBuf>,
     queued: std::collections::VecDeque<PathBuf>,
     loading: bool,
+    pcb_loader: pcb::Loader,
     fatal: Option<Box<dyn Error>>,
     preview: Option<Preview>,
     updater: updates::Controller,
@@ -1483,6 +1490,9 @@ struct App {
 impl App {
     fn start_load(&mut self, path: PathBuf, uploader: UploadTarget) -> std::io::Result<()> {
         cad_import::cancel_all();
+        if self.preview.is_none() && pcb::matches(&path) {
+            return self.start_pcb(path, uploader);
+        }
         let proxy = self.proxy.clone();
         spawn_import(path, uploader, move |loaded| {
             let _ = proxy.send_event(Event::Loaded(loaded));
@@ -1549,7 +1559,10 @@ impl App {
             .add_filter("Models and drawings", model::FORMATS)
             .set_parent(&*viewer.window)
             .pick_files();
-        if let Some(paths) = paths { self.queued.extend(paths); }
+        if let Some(paths) = paths {
+            self.cancel_pcb();
+            self.queued.extend(paths);
+        }
     }
 
     fn reset_watch(&mut self) {
@@ -1655,6 +1668,10 @@ impl ApplicationHandler<Event> for App {
             hot.changed();
         }
         let loaded = match event {
+            Event::Board(token, loaded) => {
+                self.finish_pcb(token, *loaded);
+                return;
+            }
             Event::Loaded(loaded) => {
                 trace(format_args!("loaded {}", loaded.name));
                 loaded
@@ -1698,7 +1715,7 @@ impl ApplicationHandler<Event> for App {
         }
         match loaded.result {
             Ok(scene) => {
-                if reload.is_none() && viewer.scene.is_some() && viewer.ui.is_some() {
+                if reload.is_none() && (viewer.scene.is_some() || viewer.pcb.is_some()) && viewer.ui.is_some() {
                     if let Some(path) = self.current_file.take() { viewer.park_for_open(path,self.current_stamp.take()); }
                 }
                 viewer.renderer.set_markers(&[]);
@@ -1947,6 +1964,19 @@ impl ApplicationHandler<Event> for App {
                 hot.changed();
             }
         }
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            use winit::keyboard::{Key, NamedKey};
+            if key.state.is_pressed() && !key.repeat {
+                if key.logical_key == Key::Named(NamedKey::Escape) {
+                    self.cancel_pcb();
+                }
+                // Handle the document shortcut before egui treats Tab as
+                // focus traversal, including while a PCB import is pending.
+                if key.logical_key == Key::Named(NamedKey::Tab) && self.cycle_tab() {
+                    return;
+                }
+            }
+        }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
@@ -1968,7 +1998,7 @@ impl ApplicationHandler<Event> for App {
         }
         if let WindowEvent::KeyboardInput {event: key, ..} = &event {
             use winit::keyboard::{Key, NamedKey};
-            if key.state.is_pressed() && !key.repeat {
+            if viewer.pcb.is_none() && key.state.is_pressed() && !key.repeat {
                 if let Some(ui) = &mut viewer.ui {
                     if key.logical_key == Key::Named(NamedKey::F11)
                         || (ui.tools.focused() && key.logical_key == Key::Named(NamedKey::Escape)) {
@@ -2007,6 +2037,10 @@ impl ApplicationHandler<Event> for App {
                 return;
             }
         }
+        // The PCB canvas owns pointer input via egui, not the CAD orbit/picker.
+        if viewer.pcb.is_some() && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            return;
+        }
         match event {
             WindowEvent::DroppedFile(path) => {
                 if self.preview.is_none() {
@@ -2015,7 +2049,8 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Resized(size) => viewer.resize(size),
             WindowEvent::RedrawRequested => match {
-                if let Some(ui)=&mut viewer.ui { ui.tools.bar.loading=self.loading; }
+                // PCB imports can be interrupted by selecting another tab.
+                if let Some(ui)=&mut viewer.ui { ui.tools.bar.loading=self.loading && !self.pcb_loader.pending(); }
                 viewer.redraw()
             } {
                 Ok(()) => (),
@@ -2046,10 +2081,8 @@ impl ApplicationHandler<Event> for App {
                     if command && !viewer.modifiers.alt_key() {
                         if let Some(ui) = &viewer.ui {
                             let bar = &ui.tools.bar;
-                            let n = bar.names.len();
                             let shift = viewer.modifiers.shift_key();
                             let action = match key {
-                                Key::Named(NamedKey::Tab) if n > 1 => Some(tabs::Action::Select((bar.active + if shift {n-1} else {1}) % n)),
                                 Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(tabs::Action::Close(bar.active)),
                                 Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(tabs::Action::Undo(shift)),
                                 Key::Character(k) if k.eq_ignore_ascii_case("y") => Some(tabs::Action::Undo(true)),
@@ -2100,6 +2133,12 @@ impl ApplicationHandler<Event> for App {
                         self.file_action(action);
                         return;
                     }
+                }
+                if viewer.pcb.is_some() {
+                    if event.logical_key.to_text().and_then(|key| shortcut(key, viewer.modifiers)) == Some(Shortcut::Open) {
+                        self.choose_and_open();
+                    }
+                    return;
                 }
                 if event.logical_key
                     == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
@@ -2571,6 +2610,7 @@ impl App {
             startup,
             queued: Default::default(),
             loading: false,
+            pcb_loader: Default::default(),
             fatal: None,
             preview,
             updater: updates::Controller::default(),

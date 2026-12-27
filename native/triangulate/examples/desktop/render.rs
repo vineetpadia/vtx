@@ -711,6 +711,7 @@ impl Renderer {
             visibility: Default::default(),
             markers: Default::default(),
             uploader: Uploader {
+                format,
                 device,
                 queue,
                 layout,
@@ -2551,7 +2552,7 @@ pub fn inspect_check(path: &Path, output: &Path, mode: &str) -> Result<()> {
         }
     }
     for _ in 0..3 {
-        let frame = ui.begin(None, Some(&scene), &mut camera, [width, height], &name);
+        let frame = ui.begin(None, Some(&scene), None, &mut camera, [width, height], &name);
         let mut encoder = device.create_command_encoder(&Default::default());
         if let Some((compare,b))=&mut pair {
             let opts = &ui.tools.bar.options;

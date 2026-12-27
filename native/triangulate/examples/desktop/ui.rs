@@ -1930,6 +1930,7 @@ impl Ui {
         &mut self,
         window: Option<&Window>,
         scene: Option<&Scene>,
+        mut pcb: Option<&mut super::pcb::Document>,
         camera: &mut Camera,
         size: [u32; 2],
         name: &str,
@@ -1958,6 +1959,21 @@ impl Ui {
         let ctx = self.ctx.clone();
         let mut changed = false;
         let output = ctx.run(raw, |ctx| {
+            if let Some(board) = pcb.as_deref_mut() {
+                self.tools.bar.strip(ctx);
+                if let Some(file) = self.activity.opening_shown(ctx) {
+                    egui::TopBottomPanel::top("pcb.loading").show(ctx, |ui| {
+                        ui.label(format!("Opening {file}…"));
+                    });
+                } else if let Activity::Failed { name, message } = &self.activity {
+                    egui::TopBottomPanel::top("pcb.failed").show(ctx, |ui| {
+                        ui.colored_label(palette(ctx).warning, format!("Couldn’t open {name}: {message}"));
+                    });
+                }
+                self.tools.canvas = board.show(ctx, size);
+                self.tools.open |= std::mem::take(&mut board.view.open);
+                return;
+            }
             changed |= self.tools.show(ctx, scene, camera, size, name, &self.activity);
             if self.tools.updates_open && !self.tools.focused() {
                 let mut updates_open = true;

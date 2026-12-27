@@ -23,6 +23,7 @@ pub enum Action {
 pub struct Bar {
     pub active: usize,
     pub names: Vec<String>,
+    pcb: Vec<bool>,
     pub compare: Option<usize>,
     pub options: comparison::Options,
     pub action: Option<Action>,
@@ -46,16 +47,18 @@ impl Bar {
                 ui.add_enabled_ui(!self.loading, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.;
-                        ui.menu_button("Compare", |ui| {
-                            ui.weak("Compare the current model with");
-                            for i in 0..self.names.len() {
-                                if i != self.active && ui.button(&self.names[i]).clicked() {
-                                    self.action = Some(Action::Compare(i));
-                                    ui.close();
+                        if self.pcb.get(self.active) == Some(&false) && self.pcb.iter().filter(|&&p| !p).count() > 1 {
+                            ui.menu_button("Compare", |ui| {
+                                ui.weak("Compare the current model with");
+                                for i in 0..self.names.len() {
+                                    if i != self.active && !self.pcb[i] && ui.button(&self.names[i]).clicked() {
+                                        self.action = Some(Action::Compare(i));
+                                        ui.close();
+                                    }
                                 }
-                            }
-                        });
-                        ui.separator();
+                            });
+                            ui.separator();
+                        }
                         egui::ScrollArea::horizontal()
                             .id_salt("tabs")
                             .show(ui, |ui| {
@@ -117,10 +120,24 @@ impl Bar {
     }
 }
 
+enum Contents {
+    Cad(Scene),
+    Board(super::pcb::Document),
+}
+
+impl Contents {
+    fn cad(&self) -> Option<&Scene> {
+        match self {
+            Self::Cad(scene) => Some(scene),
+            Self::Board(_) => None,
+        }
+    }
+}
+
 struct Document {
     path: PathBuf,
     stamp: Option<file_review::Stamp>,
-    scene: Scene,
+    contents: Contents,
     camera: Camera,
     tools: ui::Tools,
     journal: undo::Journal,
@@ -150,7 +167,7 @@ impl Workspace {
                 .parked
                 .iter()
                 .map(|d| {
-                    hot::Tab::capture(Some(&d.path), &d.camera, Some(&d.scene), Some(&d.tools))
+                    hot::Tab::capture(Some(&d.path), &d.camera, d.contents.cad(), Some(&d.tools))
                 })
                 .collect(),
         });
@@ -181,7 +198,7 @@ impl Workspace {
             parked.push(Document {
                 path,
                 stamp,
-                scene,
+                contents: Contents::Cad(scene),
                 camera,
                 tools,
                 journal: Default::default(),
@@ -199,17 +216,15 @@ impl Workspace {
             return None;
         }
         let doc = self.parked.get(parked_index(tab, self.active))?;
-        Some((
-            &doc.scene,
-            doc.scene.meters_per_unit.or(doc.tools.source_units),
-        ))
+        let scene = doc.contents.cad()?;
+        Some((scene, scene.meters_per_unit.or(doc.tools.source_units)))
     }
     pub fn comparison_pair(&mut self, tab: usize) -> Option<(&mut comparison::Comparison, &Scene)> {
         if tab == self.active {
             return None;
         }
         let other = self.parked.get(parked_index(tab, self.active))?;
-        Some((self.comparison.as_mut()?, &other.scene))
+        Some((self.comparison.as_mut()?, other.contents.cad()?))
     }
     pub fn unsaved(&self) -> bool {
         self.parked.iter().any(|d| d.tools.markup.unsaved())
@@ -250,9 +265,12 @@ impl Viewer {
             .iter()
             .map(|d| super::model_name(&d.path))
             .collect();
-        if self.scene.is_some() {
+        let mut pcb: Vec<_> = self.workspace.parked.iter().map(|d| matches!(d.contents, Contents::Board(_))).collect();
+        if self.scene.is_some() || self.pcb.is_some() {
             names.insert(self.workspace.active, self.name.clone());
+            pcb.insert(self.workspace.active, self.pcb.is_some());
         }
+        ui.tools.bar.pcb = pcb;
         // Different revisions often have the same filename in different folders.
         let workspace = &self.workspace;
         let labels: Vec<_> = names
@@ -307,7 +325,10 @@ impl Viewer {
         Document {
             path,
             stamp,
-            scene: self.scene.take().unwrap(),
+            contents: match self.pcb.take() {
+                Some(board) => Contents::Board(board),
+                None => Contents::Cad(self.scene.take().unwrap()),
+            },
             camera: self.camera.clone(),
             tools,
             journal: mem::take(&mut self.journal),
@@ -344,6 +365,20 @@ impl Viewer {
 }
 
 impl App {
+    pub fn cycle_tab(&mut self) -> bool {
+        let Some(v) = self.viewer.as_ref() else { return false };
+        let Some(ui) = v.ui.as_ref() else { return false };
+        let m = v.modifiers;
+        let bar = &ui.tools.bar;
+        let n = bar.names.len();
+        if v.comparing() || n < 2 || m.alt_key() || !(m.control_key() || m.super_key()) {
+            return false;
+        }
+        let next = (bar.active + if m.shift_key() { n - 1 } else { 1 }) % n;
+        self.tab_action(Action::Select(next));
+        true
+    }
+
     pub fn reuse_tab(&mut self, path: &std::path::Path) -> bool {
         let Some(v) = &self.viewer else { return false };
         if self.current_file.as_deref() == Some(path) {
@@ -365,10 +400,13 @@ impl App {
         false
     }
     pub fn tab_action(&mut self, action: Action) {
+        if matches!(action, Action::Select(_) | Action::Close(_)) {
+            self.cancel_pcb();
+        }
         let Some(v) = self.viewer.as_mut() else {
             return;
         };
-        if v.ui.is_none() || v.scene.is_none() || self.loading {
+        if v.ui.is_none() || (v.scene.is_none() && v.pcb.is_none()) || self.loading {
             return;
         }
         v.window.request_redraw();
@@ -380,7 +418,7 @@ impl App {
                 return;
             }
             Action::Compare(index) => {
-                if index >= count || active == index {
+                if index >= count || active == index || v.scene.is_none() || v.workspace.reference(index).is_none() {
                     return;
                 }
                 v.end_compare();
@@ -397,7 +435,7 @@ impl App {
                 return;
             }
             Action::Undo(redo) => {
-                if v.comparing() {
+                if v.comparing() || v.scene.is_none() {
                     return;
                 }
                 v.observe();
@@ -473,7 +511,10 @@ impl App {
                     v.name = super::model_name(&doc.path);
                     v.window.set_title(&format!("VTX  ·  {}", v.name));
                     self.current_file = Some(doc.path);
-                    v.scene = Some(doc.scene);
+                    match doc.contents {
+                        Contents::Cad(scene) => v.scene = Some(scene),
+                        Contents::Board(board) => v.pcb = Some(board),
+                    }
                     if let Some(quad) = &mut v.quad { quad.reset(); }
                     v.camera = doc.camera;
                     v.saved_base = v.camera.base;

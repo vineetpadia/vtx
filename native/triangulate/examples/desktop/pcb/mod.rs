@@ -1,0 +1,171 @@
+//! Read-only PCB document. All coordinates are absolute board nanometres, Y down.
+mod desktop;
+mod gpu;
+mod index;
+mod parse;
+pub mod query;
+mod view;
+pub(super) use desktop::{Document, Loader};
+
+pub fn matches(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb"))
+}
+
+/// Build the two independent products without serializing tessellation and indexing.
+pub(super) fn prepare(
+    board: &Board,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(Index, Geometry), String> {
+    std::thread::scope(|s| {
+        let job = std::thread::Builder::new()
+            .name("vtx pcb index".into())
+            .spawn_scoped(s, || Index::build(board, cancel))
+            .map_err(|e| e.to_string())?;
+        let geometry = Geometry::build(board, cancel);
+        let index = job.join().map_err(|_| "PCB indexing failed")??;
+        Ok((index, geometry?))
+    })
+}
+pub use gpu::{Geometry, Gpu};
+pub use index::Index;
+pub use parse::parse;
+pub use view::View;
+
+pub type Pt = [i64; 2];
+pub type Bounds = [i64; 4]; // x_min, y_min, x_max, y_max
+pub const MM: f64 = 1_000_000.;
+#[derive(Default, Debug)]
+pub struct Board {
+    pub version: u32,
+    pub thickness: Option<i64>,
+    pub layers: Vec<String>, // dense canonical names in stack order
+    pub nets: Vec<String>,   // dense, 0 = no net
+    pub components: Vec<Component>,
+    pub objects: Vec<Object>,
+    pub warnings: Vec<String>,
+}
+#[derive(Debug)]
+pub struct Component {
+    pub reference: String,
+    pub value: String,
+    pub footprint: String,
+    pub angle: f64,
+    pub at: Pt,
+    pub layer: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    Zone,
+    Graphic,
+    Track,
+    Pad,
+    Via,
+    Text,
+    Footprint,
+}
+/// Stored once per physical pad/via, even with per-layer padstack shapes.
+#[derive(Debug, Default)]
+pub struct Contact {
+    pub number: String,
+    pub at: Pt,
+    pub kind: String,
+    pub function: String,
+    pub electrical: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    #[default]
+    None,
+    Stored,
+    Outline,
+    Keepout,
+}
+
+#[derive(Debug)]
+pub struct Object {
+    pub kind: Kind,         // Footprint = footprint graphics; text independent
+    pub layers: Vec<usize>, // one or more; via span expanded, wildcard pads expanded
+    pub net: usize,
+    pub component: Option<usize>,
+    pub contact: Option<std::sync::Arc<Contact>>,
+    pub fill: Fill,
+    pub secondary: bool, // extra layer representation of an already-counted object
+    pub width: i64,      // track width or via diameter
+    pub drill: Option<(Pt, Pt, i64)>, // capsule endpoints and diameter
+    pub shapes: Vec<Shape>, // union, excluding drill
+}
+impl Object {
+    fn number(&self) -> &str {
+        self.contact.as_ref().map_or("", |p| &p.number)
+    }
+}
+
+#[derive(Debug)]
+pub enum Shape {
+    Stroke(Pt, Pt, i64),  // full width, round caps; coincident = disk
+    Arc(Pt, Pt, Pt, i64), // start,mid,end,width
+    Rect {
+        center: Pt,
+        size: Pt,
+        angle: f64,
+        radius: i64,
+    }, // degrees KiCad positive CCW (screen y down)
+    Polygon(Vec<Pt>),     // filled, stored fractured contour
+    Text {
+        at: Pt,
+        size: Pt,
+        angle: f64,
+        mirror: bool,
+        text: String,
+    }, // centered
+}
+pub struct Scene {
+    pub board: Board,
+    pub index: Index,
+    pub geometry: Geometry,
+}
+pub struct Display {
+    pub center: [f64; 2], // mm
+    pub scale: f64,       // physical px/mm
+    pub flip: bool,
+    pub visible: Vec<bool>,
+    pub active: usize,
+    pub dim: bool,
+    pub opacity: f32,
+    pub kinds: [bool; 7],
+    pub selected: Option<usize>,
+    pub highlight: Option<usize>,
+    pub grid: f64, // mm, 0 off
+}
+impl Display {
+    pub fn layer(&self, o: &Object) -> Option<usize> {
+        if !self.kinds[o.kind as usize] {
+            return None;
+        }
+        if self.visible[self.active] && o.layers.contains(&self.active) {
+            return Some(self.active);
+        }
+        o.layers.iter().copied().find(|&l| self.visible[l])
+    }
+}
+pub fn color(name: &str) -> [u8; 3] {
+    match name {
+        "F.Cu" => [224, 72, 72],
+        "B.Cu" => [76, 129, 235],
+        "Edge.Cuts" => [245, 207, 80],
+        "F.SilkS" | "F.Silkscreen" => [95, 235, 219],
+        "B.SilkS" | "B.Silkscreen" => [227, 135, 215],
+        s if s.ends_with(".Mask") => [165, 93, 204],
+        s if s.ends_with(".Paste") => [188, 193, 205],
+        s if s.ends_with(".Cu") => [
+            [99, 201, 96],
+            [235, 161, 68],
+            [184, 116, 232],
+            [78, 188, 211],
+        ][s.bytes().map(usize::from).sum::<usize>() % 4],
+        _ => [166, 181, 196],
+    }
+}
