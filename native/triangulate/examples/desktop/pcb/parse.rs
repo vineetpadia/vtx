@@ -299,7 +299,7 @@ impl Reader<'_> {
                 "pad" | "via" => self.pad_or_via(e, f, xf, component),
                 "zone" => self.zone(f, component),
                 "gr_text" | "fp_text" | "property" | "gr_text_box" | "fp_text_box" => {
-                    self.text(e, f, items, xf, component)
+                    self.text_among(e, f, items, xf, component)
                 }
                 "segment" | "arc" | "target" | "point" => self.graphic(e, f, xf, component),
                 key if matches!(

@@ -7,11 +7,11 @@ use super::{
 use std::{borrow::Cow, collections::HashMap};
 
 const LIMIT: usize = 65536;
-const STROKES: usize = 8192; // of one knocked out text
+const POINTS: usize = 1 << 18; // of the glyphs in one knocked out text
 
 /// Text variables stored in the board itself. Nothing is read from a project,
 /// the environment or the clock.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Variables {
     board: HashMap<String, String>,
     layers: HashMap<String, String>, // user names that differ
@@ -76,6 +76,37 @@ fn corners(points: impl IntoIterator<Item = Pt>, margin: i64) -> [Pt; 4] {
     }
     let [x0, y0, x1, y1] = [b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin];
     [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+// Everything else a footprint's text can refer to, by the name it uses.
+fn part_fields(items: &[Expr<'_>]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for e in items {
+        let mut words = e.words().filter(|w| *w != "private").map(decoded);
+        let Some(name) = words.next() else {
+            continue;
+        };
+        if e.key == "property" {
+            if let Some(value) = words.next() {
+                out.insert(name.into_owned(), unescape(&value).into_owned());
+            }
+        } else if e.key == "pad" && !name.is_empty() {
+            if let Some(net) = e.field("net").words().last() {
+                let net = decoded(net);
+                let short = net.rsplit('/').next().unwrap_or(&net);
+                out.insert(format!("SHORT_NET_NAME({name})"), short.to_owned());
+                out.insert(format!("NET_NAME({name})"), net.into_owned());
+            }
+            let pin = e.field("pinfunction");
+            if pin.present() {
+                out.insert(
+                    format!("PIN_NAME({name})"),
+                    decoded(pin.first()).into_owned(),
+                );
+            }
+        }
+    }
+    out
 }
 
 impl Reader<'_> {
@@ -152,32 +183,8 @@ impl Reader<'_> {
                 "FOOTPRINT_LIBRARY" => return Some(library.to_owned()),
                 _ => (),
             }
-            // "NET_NAME(1)" and friends name one of the footprint's pads.
-            if let Some((what, number)) = key.strip_suffix(')').and_then(|s| s.split_once('(')) {
-                let field = match what {
-                    "NET_NAME" | "SHORT_NET_NAME" => "net",
-                    "PIN_NAME" => "pinfunction",
-                    _ => return None,
-                };
-                let pad = siblings.iter().find(|e| {
-                    e.key == "pad" && e.words().next().is_some_and(|s| decoded(s) == number)
-                })?;
-                let name = decoded(pad.field(field).words().last()?).into_owned();
-                return Some(match name.rsplit_once('/') {
-                    Some((_, short)) if what == "SHORT_NET_NAME" => short.to_owned(),
-                    _ => name,
-                });
-            }
             if self.vars.fields.0 != Some(id) {
-                let mut fields = HashMap::new();
-                for e in siblings.iter().filter(|e| e.key == "property") {
-                    let mut words = e.words().filter(|w| *w != "private");
-                    if let (Some(name), Some(value)) = (words.next(), words.next()) {
-                        let value = unescape(&decoded(value)).into_owned();
-                        fields.insert(decoded(name).into_owned(), value);
-                    }
-                }
-                self.vars.fields = (Some(id), fields);
+                self.vars.fields = (Some(id), part_fields(siblings));
             }
             if let Some(value) = self.vars.fields.1.get(key) {
                 return Some(value.clone());
@@ -308,6 +315,17 @@ impl Reader<'_> {
         &mut self,
         e: Expr<'_>,
         f: Fields<'_, '_>,
+        xf: Transform,
+        component: Option<usize>,
+    ) -> Option<()> {
+        self.text_among(e, f, &[], xf, component)
+    }
+
+    /// Text that may refer to the other `siblings` of its footprint.
+    pub(super) fn text_among(
+        &mut self,
+        e: Expr<'_>,
+        f: Fields<'_, '_>,
         siblings: &[Expr<'_>],
         xf: Transform,
         component: Option<usize>,
@@ -366,7 +384,9 @@ impl Reader<'_> {
         item.width = font::pen(size, stored, bold);
         let mut style = TextStyle {
             italic: fonts.flag("italic"),
-            line_spacing: fonts.get("line_spacing").number().unwrap_or(1.),
+            line_spacing: (fonts.get("line_spacing").number())
+                .unwrap_or(1.)
+                .clamp(0., 10.),
             ..TextStyle::default()
         };
         let mut mirror = false;
@@ -451,12 +471,6 @@ impl Reader<'_> {
             // stay valid for this text, however its own font wraps in a box.
             let cache = f.get("render_cache");
             let mut words = cache.words();
-            let turned = |a: f64| {
-                (a - angle)
-                    .rem_euclid(360.)
-                    .min((angle - a).rem_euclid(360.))
-                    < 0.01
-            };
             let mut contours: Option<Vec<Vec<Pt>>> = None;
             if cache.present()
                 && words
@@ -465,7 +479,10 @@ impl Reader<'_> {
                 && words
                     .next()
                     .and_then(|a| a.parse().ok())
-                    .is_some_and(|a: f64| turned(a) || a == stored_angle)
+                    .is_some_and(|a: f64| {
+                        let turn = |b: f64| (a - b + 1.).rem_euclid(360.);
+                        (turn(angle) - 1.).abs() < 0.01 || (turn(stored_angle) - 1.).abs() < 0.01
+                    })
             {
                 contours = self.cached(cache);
             }
@@ -492,11 +509,9 @@ impl Reader<'_> {
                     None => self.warn("Knockout text displayed as ordinary text"),
                 }
             }
-            style.outlined = contours.is_some();
-            item.shapes
-                .extend(contours.into_iter().flatten().map(Shape::Polygon));
-            if let Shape::Text { style: s, .. } = &mut label {
-                *s = style;
+            if let (Some(contours), Shape::Text { style, .. }) = (contours, &mut label) {
+                style.outlined = true;
+                item.shapes.extend(contours.into_iter().map(Shape::Polygon));
             }
             item.shapes.push(label);
         }
@@ -526,10 +541,12 @@ impl Reader<'_> {
         else {
             return None;
         };
-        let mut ink = Vec::new();
-        if let Some(outlines) = outlines {
-            ink.extend_from_slice(outlines);
+        let ink = if let Some(outlines) = outlines {
+            outlines.to_vec()
         } else {
+            // Consecutive strokes of a glyph start where the last one ended.
+            let mut lines: Vec<Vec<Pt>> = Vec::new();
+            let mut last = [f64::NAN; 2];
             font::strokes(
                 at,
                 size,
@@ -540,14 +557,22 @@ impl Reader<'_> {
                 text,
                 self.cancel,
                 |a, b| {
-                    if ink.len() <= STROKES {
-                        ink.push(outline::capsule(a, b, width as f64));
+                    let [p, q] = [a, b].map(|p| p.map(|v| v.round() as i64));
+                    match lines.last_mut().filter(|_| a == last) {
+                        Some(line) => line.push(q),
+                        None => lines.push(vec![p, q]),
                     }
+                    last = b;
                 },
             )
             .ok()?;
-        }
-        if ink.is_empty() || ink.iter().map(Vec::len).sum::<usize>() > 32 * STROKES {
+            let pen = outline::pen(width);
+            lines
+                .iter()
+                .map(|line| outline::trace(&pen, line))
+                .collect()
+        };
+        if ink.is_empty() || ink.iter().map(Vec::len).sum::<usize>() > POINTS {
             return None;
         }
         let plate = plate.unwrap_or_else(|| {

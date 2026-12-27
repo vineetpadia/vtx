@@ -111,13 +111,7 @@ impl Reader<'_> {
         self.board.objects.push(item);
         if label.present() {
             let fields: Vec<_> = label.entries().collect();
-            self.text(
-                label,
-                Fields(&fields),
-                &[],
-                Transform::identity(),
-                component,
-            )?;
+            self.text(label, Fields(&fields), Transform::identity(), component)?;
         } else if kind != "center" {
             self.warn("Dimension has no saved label");
         }
