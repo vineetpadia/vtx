@@ -19,11 +19,12 @@ const MATERIAL_COLOR_SAMPLES: usize = 128;
 
 pub const FORMATS: &[&str] = &[
     "stl", "obj", "ply", "glb", "gltf", "fbx", "step", "stp", "p21", "3mf", "sldprt", "sldasm",
-    "ifc", "ifczip", "igs", "iges", "dxf", "x_t", "x_b", "xt", "xb", "xmt_txt", "xmt_bin", "brep", "f3d", "slddrw",
+    "ifc", "ifczip", "igs", "iges", "dxf", "x_t", "x_b", "xt", "xb", "xmt_txt", "xmt_bin", "brep", "f3d", "slddrw", "kicad_pcb",
 ];
 
 #[derive(Clone)]
 pub struct Uploader {
+    pub format: wgpu::TextureFormat,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub layout: wgpu::BindGroupLayout,
@@ -55,7 +56,7 @@ impl UploadTarget {
         )
     }
 
-    fn get(&self) -> Result<&Uploader> {
+    pub(super) fn get(&self) -> Result<&Uploader> {
         if let Some((uploader, _)) = self.ready.get() {
             return Ok(uploader);
         }

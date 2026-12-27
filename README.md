@@ -33,7 +33,8 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Display modes:** original colors, monochrome, component colors and X-ray. Use a single section with caps or an uncapped slab or box.
 - **Familiar navigation:** SolidWorks-style mouse controls and zoom toward the pointer.
 - **3D models and 2D drawings:** SolidWorks, STEP, STL, OBJ, PLY, glTF/GLB, FBX, 3MF, IFC, and DXF. IGES through an optional extension.
-- **Command line for scripts and agents:** measure, find holes and parts, and render labeled images without a window. `vtx session` loads a model once and answers many questions. [Command line guide →](docs/CLI.md)
+- **KiCad PCB layouts (preview):** open `.kicad_pcb` directly, inspect by coordinates or DRC UUID, highlight nets and external copper islands, and compare routing revisions. [Controls and limitations →](docs/PCB.md)
+- **Command line for scripts and agents:** trace board pins to nets, measure models, find holes and parts, and render images without a window. `vtx session` loads a model once and answers many questions. [Command line guide →](docs/CLI.md)
 - **Local viewing:** no model uploads or separate CAD application required. Large STEP files can reuse a [local geometry cache](docs/INSTALL.md#local-step-cache) on subsequent opens.
 - **Windows extras:** background auto-updates and an optional, separately installed [navigable Explorer preview](https://github.com/vineetpadia/vtx/releases/download/preview-v0.3.0/vtx-explorer-preview-windows-x64.zip).
 

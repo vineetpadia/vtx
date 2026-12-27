@@ -1,6 +1,8 @@
 //! Headless inspection for scripts and agents. Every command prints one JSON
 //! object per line; `session` keeps the model loaded between commands.
+mod board;
 use super::{
+    pcb,
     analysis::Study,
     axes,
     camera::{aspect, view_rotation, Camera, DisplayStyle},
@@ -28,7 +30,7 @@ use std::{
 use triangulate::analytic::Edge;
 
 pub const HELP: &str = "\
-VTX command line. Inspect 3D models without a window.
+VTX command line. Inspect 3D models and KiCad PCBs without a window.
 
 USAGE
   vtx MODEL                        open the viewer
@@ -75,7 +77,12 @@ SESSION
 Failures print {\"ok\":false,\"error\":...}; a single command then exits with status 1.
 ";
 
-const COMMANDS: [&str; 7] = ["info", "parts", "holes", "props", "distance", "render", "pick"];
+fn help() -> String {
+    format!("{HELP}\n{}{}", pcb::query::HELP, board::HELP)
+}
+
+const COMMANDS: [&str; 17] = ["info", "parts", "holes", "props", "distance", "render", "pick",
+    "components", "nets", "layers", "component", "net", "bench-pcb", "near", "locate", "islands", "compare"];
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn handles(first: &str) -> bool {
@@ -94,7 +101,7 @@ fn failure(command: &str, error: &str) -> Value {
 /// Run and return the process exit status.
 pub fn run(first: &str, args: impl Iterator<Item = OsString>) -> i32 {
     if matches!(first, "help" | "--help" | "-h") {
-        let _ = write!(std::io::stdout(), "{HELP}");
+        let _ = write!(std::io::stdout(), "{}", help());
         return 0;
     }
     let args: Vec<_> = args.collect();
@@ -112,7 +119,7 @@ pub fn run(first: &str, args: impl Iterator<Item = OsString>) -> i32 {
 
 fn start(first: &str, args: &[OsString]) -> Result<bool> {
     if args.first().is_some_and(|a| a == "--help" || a == "-h") {
-        let _ = write!(std::io::stdout(), "{HELP}");
+        let _ = write!(std::io::stdout(), "{}", help());
         return Ok(true);
     }
     let path = args.first().filter(|a| !a.to_string_lossy().starts_with('-'))
@@ -121,6 +128,10 @@ fn start(first: &str, args: &[OsString]) -> Result<bool> {
         .map(|a| a.to_str().map(str::to_owned).ok_or("Options must be valid UTF-8"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if first != "session" {
+        if pcb::matches(Path::new(path)) {
+            emit(&board::Pcb::open(Path::new(path))?.run(first, &rest)?);
+            return Ok(true);
+        }
         // Reject bad options before spending time on a large model.
         let options = Options::parse(first, &rest)?;
         let session = Session::open(Path::new(path))?;
@@ -130,7 +141,7 @@ fn start(first: &str, args: &[OsString]) -> Result<bool> {
     if let Some(extra) = rest.first() {
         return Err(format!("session takes no options, found {extra}. Send commands on stdin.").into());
     }
-    let mut session = Session::open(Path::new(path))?;
+    let mut session = Inspection::open(Path::new(path), None)?;
     emit(&session.summary("session"));
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -145,20 +156,47 @@ fn start(first: &str, args: &[OsString]) -> Result<bool> {
         let command = words.remove(0);
         let result = match command.as_str() {
             "quit" | "exit" => break,
-            "help" => Ok(json!({"ok": true, "command": "help", "help": HELP})),
+            "help" => Ok(json!({"ok": true, "command": "help", "help": help()})),
             "open" => match words.as_slice() {
                 // Keep the current model if the new one cannot be read.
-                [path] => session.reopen(Path::new(path)).map(|next| {
+                [path] => Inspection::open(Path::new(path), Some(&session)).map(|next| {
                     session = next;
                     session.summary("open")
                 }),
                 _ => Err("Usage: open MODEL".into()),
             },
-            _ => Options::parse(&command, &words).and_then(|options| session.run(&command, &options)),
+            _ => match &mut session {
+                Inspection::Cad(cad) => Options::parse(&command, &words).and_then(|options| cad.run(&command, &options)),
+                Inspection::Pcb(pcb) => pcb.run(&command, &words),
+            },
         };
         emit(&result.unwrap_or_else(|error| failure(&command, &error.to_string())));
     }
     Ok(true)
+}
+
+enum Inspection {
+    Cad(Box<Session>),
+    Pcb(Box<board::Pcb>),
+}
+impl Inspection {
+    fn open(path: &Path, previous: Option<&Self>) -> Result<Self> {
+        if pcb::matches(path) {
+            Ok(Self::Pcb(Box::new(board::Pcb::open(path)?)))
+        } else {
+            let model = match previous {
+                Some(Self::Cad(cad)) => cad.reopen(path)?,
+                _ => Session::open(path)?,
+            };
+            Ok(Self::Cad(Box::new(model)))
+        }
+    }
+    fn summary(&self, command: &str) -> Value {
+        match self {
+            Self::Pcb(pcb) => pcb.summary(command),
+            Self::Cad(cad) => cad.summary(command),
+        }
+    }
 }
 
 /// Shell-like words: whitespace separates, quotes group. A backslash stays
@@ -202,7 +240,10 @@ impl Options {
             "pick" => &["--at"],
             _ => return Err(format!("Unknown command {command}. Try: {}", COMMANDS.join(", ")).into()),
         };
-        let views = matches!(command, "render" | "pick");
+        Self::parse_with(command, args, own, matches!(command, "render" | "pick"))
+    }
+
+    fn parse_with(command: &str, args: &[String], own: &[&str], views: bool) -> Result<Self> {
         let mut options = Self::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {

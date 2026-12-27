@@ -55,6 +55,12 @@ STL, OBJ, PLY, glTF/GLB, FBX, STEP/STP, 3MF, IFC/IFCZIP,
 and SolidWorks SLDPRT/SLDASM files with saved display meshes.
 IGES requires an optional extension and is not included in this package.
 
+KiCad layouts (.kicad_pcb) open in a read-only 2D viewer. Drag to pan,
+scroll to zoom, B to flip, and Ctrl-click / Command-click to highlight a net.
+Press I to search a radius in mm, locate a DRC item by UUID, import external
+island groups or compare against an earlier board. Net assignment is not a
+connectivity check. Stored zone fills can be stale; VTX does not refill them.
+
 WHAT TO REPORT
 Your operating system and GPU; the file format and size;
 whether opening, orbiting, zooming, and opening a second file worked;
