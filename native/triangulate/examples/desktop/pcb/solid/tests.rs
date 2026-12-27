@@ -745,7 +745,12 @@ fn mask_opening_of_a_blind_via_does_not_drill_through_the_board() {
     near(volume(mask), 100. * f64::from(height[1] - height[0]), 1e-3);
 
     let through = read("(layers F.Cu B.Cu) (remove_unused_layers yes) (keep_end_layers yes)");
-    assert_eq!(through.objects[0].bare().len(), 2);
+    let via = through
+        .objects
+        .iter()
+        .find(|o| o.kind == Kind::Via && !o.secondary)
+        .unwrap();
+    assert_eq!(via.bare().len(), 2);
     let options = Options {
         inner_copper: true,
         ..Default::default()

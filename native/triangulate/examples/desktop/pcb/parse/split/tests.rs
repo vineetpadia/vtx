@@ -214,6 +214,6 @@ fn fields_of_a_footprint_do_not_leak_between_tasks() {
     s.push(')');
     let found = same(s.as_bytes());
     for i in [0, 1, 199, 399] {
-        assert!(found.contains(&format!("\"part{i}\"")), "part{i}");
+        assert!(found.contains(&format!("\"part{i}\"")), "part{}", i);
     }
 }
