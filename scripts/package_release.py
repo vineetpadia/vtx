@@ -72,6 +72,12 @@ def notices(destination, metadata):
     entries.extend(("Newstroke stroke font by Vladimir Uryvaev (CC0 1.0).",
                     "Source: https://vovanium.ru/sledy/newstroke/en",
                     "https://creativecommons.org/publicdomain/zero/1.0/", ""))
+    entries.extend(("Toolbar symbols from Lucide (ISC), https://lucide.dev",
+                    "Copyright (c) Lucide Contributors 2022. Portions copyright (c) 2013-2022 Cole Bemis (Feather, MIT).",
+                    "Permission to use, copy, modify, and/or distribute this software for any purpose with or without",
+                    "fee is hereby granted, provided that the above copyright notice and this permission notice appear",
+                    "in all copies. THE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH",
+                    "REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.", ""))
     data = json.loads(metadata.read_text(encoding="utf-8"))
     for package in sorted(data["packages"], key=lambda item: (item["name"], item["version"])):
         if package.get("source") is None:
