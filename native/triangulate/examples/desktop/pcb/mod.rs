@@ -2,6 +2,7 @@
 mod desktop;
 mod gpu;
 mod index;
+mod parallel;
 mod parse;
 pub mod query;
 mod view;

@@ -1,7 +1,12 @@
 //! Packed binary bounds hierarchy. Leaves are ranges of a permutation, not
 //! copies of the board's objects. Large objects occur only once, regardless
 //! of how many small neighbours (or layers) they span.
-use super::{check, AtomicBool, Bounds, Pt};
+use super::{
+    check,
+    parallel::{concat, threads, Jobs},
+    AtomicBool, Bounds, Pt,
+};
+use std::sync::Mutex;
 
 pub(super) const EMPTY: Bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
 pub(super) const LEAF: usize = 8;
@@ -43,12 +48,53 @@ impl Tree {
         if boxes.len() > u32::MAX as usize {
             return Err("PCB exceeds 32-bit spatial index space".into());
         }
-        let mut ids = Vec::with_capacity(boxes.len());
-        ids.extend((0..boxes.len() as u32).filter(|&id| boxes[id as usize] != EMPTY));
-        let mut nodes = Vec::with_capacity(2 * ids.len().div_ceil(LEAF));
-        if !ids.is_empty() {
-            partition(&mut ids, &boxes, &mut nodes, cancel)?;
+        let items = items(0, &boxes);
+        Self::sort(boxes, items, cancel)
+    }
+
+    /// The tree of consecutive `boxes`, with their `items`.
+    pub fn join(
+        count: usize,
+        parts: Vec<(Vec<Bounds>, Vec<Item>)>,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let (boxes, items): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .map(|(b, i)| ((b.len(), b), (i.len(), i)))
+            .unzip();
+        let boxes = concat(count, boxes, cancel, Vec::into_iter)?;
+        let items = concat(count, items, cancel, Vec::into_iter)?;
+        Self::sort(boxes, items, cancel)
+    }
+
+    fn sort(boxes: Vec<Bounds>, mut items: Vec<Item>, cancel: &AtomicBool) -> Result<Self, String> {
+        let leaves = items.len().div_ceil(LEAF);
+        let mut nodes = vec![EMPTY; (2 * leaves).saturating_sub(1)];
+        if items.len() > ALONE {
+            // Nodes above those of the last jobs, which nobody else fills.
+            let above = Mutex::new(Vec::new());
+            let jobs = Jobs::new();
+            let root = Branch {
+                items: &mut items,
+                nodes: &mut nodes,
+                node: 0,
+            };
+            let count = root.items.len();
+            let (boxes, list) = (&boxes[..], &above);
+            jobs.push(count, move |jobs| root.fork(boxes, list, cancel, jobs));
+            jobs.run(threads(count, ALONE), cancel)?;
+            let mut above = above.into_inner().unwrap();
+            // Preorder: children come after their parent.
+            above.sort_unstable();
+            for (node, right) in above.into_iter().rev() {
+                let mut bounds = nodes[node + 1];
+                include(&mut bounds, nodes[right]);
+                nodes[node] = bounds;
+            }
+        } else if !items.is_empty() {
+            partition(&mut items, &boxes, &mut nodes, cancel)?;
         }
+        let ids = items.iter().map(|item| item.id).collect();
         Ok(Self { boxes, ids, nodes })
     }
 
@@ -76,42 +122,103 @@ impl Tree {
     }
 }
 
-fn partition(
-    ids: &mut [u32],
-    boxes: &[Bounds],
-    nodes: &mut Vec<Bounds>,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    check(cancel)?;
-    let mut bounds = EMPTY;
-    if ids.len() <= LEAF {
-        for &id in ids.iter() {
-            include(&mut bounds, boxes[id as usize]);
+// What an item is sorted by, next to it: no lookups of far away boxes.
+#[derive(Clone, Copy)]
+pub(super) struct Item {
+    center: Pt,
+    id: u32,
+}
+
+pub(super) fn items(first: usize, boxes: &[Bounds]) -> Vec<Item> {
+    let mut items = Vec::with_capacity(boxes.len());
+    items.extend(
+        (first..)
+            .zip(boxes)
+            .filter(|(_, b)| **b != EMPTY)
+            .map(|(id, &[x, y, u, v])| Item {
+                center: [x.midpoint(u), y.midpoint(v)],
+                id: id as u32,
+            }),
+    );
+    items
+}
+
+// Subtrees of fewer items than this are not worth another thread.
+const ALONE: usize = 16384;
+
+struct Branch<'a> {
+    items: &'a mut [Item],
+    nodes: &'a mut [Bounds],
+    node: usize, // the number of the first of `nodes`
+}
+
+impl<'a> Branch<'a> {
+    fn fork(
+        mut self,
+        boxes: &'a [Bounds],
+        above: &'a Mutex<Vec<(usize, usize)>>,
+        cancel: &'a AtomicBool,
+        jobs: &Jobs<'a>,
+    ) -> Result<(), String> {
+        while self.items.len() > ALONE {
+            check(cancel)?;
+            let mid = halve(self.items);
+            let (left, right) = self.items.split_at_mut(mid);
+            let (first, last) = self.nodes.split_at_mut(2 * (mid / LEAF));
+            let last = Branch {
+                items: right,
+                nodes: last,
+                node: self.node + first.len(),
+            };
+            above.lock().unwrap().push((self.node, last.node));
+            jobs.push(last.items.len(), move |jobs| {
+                last.fork(boxes, above, cancel, jobs)
+            });
+            self = Branch {
+                items: left,
+                nodes: &mut first[1..],
+                node: self.node + 1,
+            };
         }
-        nodes.push(bounds);
-        return Ok(());
+        partition(self.items, boxes, self.nodes, cancel)
     }
-    // Split the widest spread of centres, not extents: a stack of long,
-    // horizontal traces should split on Y even if the board is very wide.
-    for &id in ids.iter() {
-        let [x, y, u, v] = boxes[id as usize];
-        let center = [x.midpoint(u), y.midpoint(v)];
-        include(&mut bounds, span(center, center, 0));
+}
+
+// Split the widest spread of centres, not extents: a stack of long,
+// horizontal traces should split on Y even if the board is very wide.
+fn halve(items: &mut [Item]) -> usize {
+    let mut bounds = EMPTY;
+    for item in items.iter() {
+        include(&mut bounds, span(item.center, item.center, 0));
     }
     let axis = usize::from(bounds[1].abs_diff(bounds[3]) > bounds[0].abs_diff(bounds[2]));
-    let mid = split(ids.len());
-    ids.select_nth_unstable_by_key(mid, |&id| {
-        let b = boxes[id as usize];
-        b[axis].midpoint(b[axis + 2])
-    });
-    let node = nodes.len();
-    nodes.push(EMPTY);
-    let (left, right) = ids.split_at_mut(mid);
-    partition(left, boxes, nodes, cancel)?;
-    let right_node = nodes.len();
-    partition(right, boxes, nodes, cancel)?;
-    bounds = nodes[node + 1];
-    include(&mut bounds, nodes[right_node]);
-    nodes[node] = bounds;
+    let mid = split(items.len());
+    items.select_nth_unstable_by_key(mid, |item| item.center[axis]);
+    mid
+}
+
+// Fill the nodes of a subtree in preorder.
+fn partition(
+    items: &mut [Item],
+    boxes: &[Bounds],
+    nodes: &mut [Bounds],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut bounds = EMPTY;
+    if items.len() <= LEAF {
+        for item in items.iter() {
+            include(&mut bounds, boxes[item.id as usize]);
+        }
+    } else {
+        check(cancel)?;
+        let mid = halve(items);
+        let (left, right) = items.split_at_mut(mid);
+        let (first, last) = nodes[1..].split_at_mut(2 * (mid / LEAF) - 1);
+        partition(left, boxes, first, cancel)?;
+        partition(right, boxes, last, cancel)?;
+        bounds = first[0];
+        include(&mut bounds, last[0]);
+    }
+    nodes[0] = bounds;
     Ok(())
 }
