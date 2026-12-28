@@ -131,6 +131,8 @@ fn read_settings(path: &Path) -> io::Result<Vec<u8>> {
 
 #[derive(Default)]
 pub struct Store {
+    // Embedded view choices belong to the pane, not standalone settings.json.
+    pane: bool,
     path: PathBuf,
     prefs: Preferences,
     snapshot: Option<Vec<u8>>,
@@ -160,7 +162,13 @@ impl Store {
     }
 
     pub fn load() -> Self {
-        Self::at(settings_path().unwrap_or_default())
+        let mut store = Self::at(settings_path().unwrap_or_default());
+        store.pane = cfg!(target_os = "linux") && std::env::var_os("VTX_ATTO_PARENT").is_some();
+        if store.pane {
+            store.prefs.orthographic = true;
+            store.prefs.edges = true;
+        }
+        store
     }
 
     fn at(path: PathBuf) -> Self {
@@ -211,7 +219,11 @@ impl Store {
         if self.snapshot.as_ref() == Some(&bytes) {
             return Ok(false);
         }
-        let prefs = Preferences::parse(&bytes)?;
+        let mut prefs = Preferences::parse(&bytes)?;
+        if self.pane {
+            prefs.orthographic = self.prefs.orthographic;
+            prefs.edges = self.prefs.edges;
+        }
         let changed = self.prefs != prefs;
         self.prefs = prefs;
         self.snapshot = Some(bytes);
@@ -228,7 +240,19 @@ impl Store {
         if self.snapshot.is_none() {
             return false; // No known-good baseline; preserve the load error.
         }
-        match self.commit(&prefs) {
+        let mut saved = prefs.clone();
+        if self.pane {
+            let Some(original) = self.snapshot.as_deref().and_then(|s| Preferences::parse(s).ok()) else {
+                return false;
+            };
+            saved.orthographic = original.orthographic;
+            saved.edges = original.edges;
+            if saved == original {
+                self.prefs = prefs;
+                return true;
+            }
+        }
+        match self.commit(&saved) {
             Ok(bytes) => {
                 self.snapshot = Some(bytes);
                 self.prefs = prefs;

@@ -1,5 +1,5 @@
 //! Orthographic view cube. Rendering and hit testing use the same nine regions per face.
-use super::{axes::Change, camera::Camera, model::Scene};
+use super::{axes::Change, camera::Camera, model::Scene, theme};
 use egui::{vec2, Align2, Color32, FontId, Mesh, Painter, Pos2, Sense, Stroke, Vec2};
 use nalgebra_glm as glm;
 
@@ -95,8 +95,14 @@ pub fn show(ctx: &egui::Context, camera: &mut Camera, scene: &Scene) -> Option<C
 pub fn menu(ui: &mut egui::Ui, camera: &Camera) -> Option<Change> {
     use super::axes;
     let mut change = None;
-    for (label, target, choice) in [("Y up", axes::y_up(), Change::YUp), ("Z up", axes::z_up(), Change::ZUp)] {
-        if ui.selectable_label(axes::same(&camera.base, &target), label).clicked() {
+    for (label, target, choice) in [
+        ("Y up", axes::y_up(), Change::YUp),
+        ("Z up", axes::z_up(), Change::ZUp),
+    ] {
+        if ui
+            .selectable_label(axes::same(&camera.base, &target), label)
+            .clicked()
+        {
             change = Some(choice);
         }
     }
@@ -193,15 +199,11 @@ impl Face {
         mesh.add_triangle(i, i + 2, i + 3);
     }
 
-    fn label(&self, painter: &Painter) {
+    fn label(&self, painter: &Painter, ink: Color32) {
         if cross(self.right, self.down) < 0.29 {
             return;
         }
-        let text = painter.layout_no_wrap(
-            self.label.into(),
-            FontId::proportional(12.),
-            Color32::from_rgb(41, 56, 71),
-        );
+        let text = painter.layout_no_wrap(self.label.into(), FontId::proportional(12.), ink);
         let [w, h] = painter.ctx().fonts(|f| f.font_image_size());
         let row = &text.rows[0];
         let mut mesh = row.visuals.mesh.clone();
@@ -244,6 +246,8 @@ fn paint_cube(
     hover: Option<glm::Vec3>,
     light: bool,
 ) {
+    let host = theme::hosted(painter.ctx()).then(|| theme::palette(painter.ctx()));
+    let accent = host.map_or(AMBER, |p| p.panel.lerp_to_gamma(p.accent, 0.5));
     let mut mesh = Mesh::default();
     for face in faces {
         let c = face.shade;
@@ -251,7 +255,13 @@ fn paint_cube(
             &mut mesh,
             [-1., 1.],
             [-1., 1.],
-            Color32::from_rgb(c, c + 6, c + 13),
+            host.map_or_else(
+                || Color32::from_rgb(c, c + 6, c + 13),
+                |p| {
+                    p.panel
+                        .lerp_to_gamma(p.ink, ((c as f32 - 160.) / 280.).clamp(0.07, 0.30))
+                },
+            ),
         );
         if let Some(n) = hover.filter(|n| n.dot(&face.normal) > 0.) {
             let span = |a: f32| {
@@ -263,17 +273,30 @@ fn paint_cube(
                     [-CUT, CUT]
                 }
             };
-            face.quad(&mut mesh, span(n.dot(&face.u)), span(n.dot(&face.v)), AMBER);
+            face.quad(
+                &mut mesh,
+                span(n.dot(&face.u)),
+                span(n.dot(&face.v)),
+                accent,
+            );
         }
     }
     painter.add(mesh);
     for face in faces {
         for s in [-CUT, CUT] {
-            let grid = Stroke::new(0.65, Color32::from_black_alpha(26));
+            let grid = Stroke::new(
+                0.65,
+                host.map_or(Color32::from_black_alpha(26), |p| {
+                    p.muted.gamma_multiply(0.5)
+                }),
+            );
             painter.line_segment([face.point(s, -1.), face.point(s, 1.)], grid);
             painter.line_segment([face.point(-1., s), face.point(1., s)], grid);
         }
-        face.label(painter);
+        face.label(
+            painter,
+            host.map_or(Color32::from_rgb(41, 56, 71), |p| p.ink),
+        );
     }
     axes(painter, center, rotation, base, light);
 }
@@ -337,16 +360,20 @@ fn axes(painter: &Painter, center: Pos2, rotation: &glm::Quat, base: &glm::Quat,
 }
 
 fn fit_button(painter: &Painter, center: Pos2, hover: bool) {
+    let host = theme::hosted(painter.ctx()).then(|| theme::palette(painter.ctx()));
     painter.circle_filled(
         center,
         13.,
-        if hover {
+        if let Some(p) = host {
+            p.panel
+                .lerp_to_gamma(if hover { p.accent } else { p.muted }, 0.4)
+        } else if hover {
             AMBER
         } else {
             Color32::from_rgb(233, 239, 245)
         },
     );
-    let stroke = Stroke::new(1.25, Color32::from_rgb(59, 78, 96));
+    let stroke = Stroke::new(1.25, host.map_or(Color32::from_rgb(59, 78, 96), |p| p.ink));
     for x in [-1., 1.] {
         for y in [-1., 1.] {
             let p = center + vec2(x, y) * 7.;

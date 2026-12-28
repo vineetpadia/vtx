@@ -2,6 +2,11 @@ struct Camera {
     framing: vec4<f32>,
     rotation: vec4<f32>,
     view: vec4<f32>,
+    viewport: vec4<f32>,
+    clip_plane: vec4<f32>,
+    box_min: vec4<f32>,
+    box_max: vec4<f32>,
+    canvas: vec4<f32>,
 }
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var geometry: texture_2d<f32>;
@@ -61,7 +66,8 @@ fn edge_at(at: vec2<i32>, interior: bool) -> f32 {
 
 @fragment fn composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<i32>(position.xy);
-    let background = select(vec3(0.003, 0.006, 0.012), vec3(1.0), camera.view.z > 0.5);
+    let base = select(vec3(0.003, 0.006, 0.012), vec3(1.0), camera.view.z > 0.5);
+    let background = select(base, camera.canvas.rgb, camera.canvas.a > 0.0);
     let surface = textureLoad(scene, at, 0);
     var color = surface.rgb + background * (1.0 - surface.a);
     if camera.view.w > 0.5 {

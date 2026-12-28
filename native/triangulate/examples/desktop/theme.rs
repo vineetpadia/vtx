@@ -34,7 +34,54 @@ const DARK: Palette = Palette {
     warning: Color32::from_rgb(250, 193, 109),
 };
 
+const HOST: egui::Id = egui::Id::NULL;
+
+pub fn hosted(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<Palette>(HOST).is_some())
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_host(ctx: &Context, dark: bool, colors: &super::atto::Colors) {
+    let base = if dark { DARK } else { LIGHT };
+    let p = Palette {
+        panel: colors.bg,
+        ink: colors.fg,
+        border: colors.border,
+        accent: colors.accent,
+        muted: colors.muted,
+        ..base
+    };
+    let mut s = style(p, if dark { Visuals::dark() } else { Visuals::light() });
+    let v = &mut s.visuals;
+    v.window_fill = colors.raised;
+    v.window_stroke = Stroke::new(1., p.border);
+    v.code_bg_color = colors.code;
+    v.extreme_bg_color = colors.code;
+    v.faint_bg_color = colors.raised;
+    v.hyperlink_color = p.accent;
+    v.selection.bg_fill = p.panel.lerp_to_gamma(p.accent, 0.28);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.panel;
+    w.noninteractive.weak_bg_fill = p.panel;
+    w.inactive.bg_fill = colors.raised;
+    for state in [&mut w.noninteractive, &mut w.inactive] {
+        state.bg_stroke = v.window_stroke;
+        state.fg_stroke.color = p.ink;
+    }
+    for state in [&mut w.hovered, &mut w.active, &mut w.open] {
+        state.bg_fill = v.selection.bg_fill;
+        state.weak_bg_fill = state.bg_fill;
+        state.bg_stroke = v.selection.stroke;
+        state.fg_stroke.color = p.ink;
+    }
+    let theme = if dark { Theme::Dark } else { Theme::Light };
+    ctx.data_mut(|data| data.insert_temp(HOST, p));
+    ctx.set_style_of(theme, s);
+    ctx.set_theme(theme);
+}
+
 pub fn palette(ctx: &Context) -> Palette {
+    if let Some(p) = ctx.data(|data| data.get_temp::<Palette>(HOST)) { return p; }
     match ctx.theme() {
         Theme::Light => LIGHT,
         Theme::Dark => DARK,

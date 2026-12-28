@@ -523,7 +523,9 @@ impl App {
                     doc.tools.preferences = mem::take(&mut ui.tools.preferences);
                     let prefs = doc.tools.preferences.store.prefs().clone();
                     doc.tools.apply_units(&prefs);
-                    v.camera.light_background = prefs.light_background();
+                    v.camera.light_background = if super::theme::hosted(&ui.ctx) {
+                        ui.ctx.theme() == egui::Theme::Light
+                    } else { prefs.light_background() };
                     ui.tools = doc.tools;
                 }
                 v.scene_dirty = true;

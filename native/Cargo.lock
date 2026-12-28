@@ -3648,6 +3648,7 @@ dependencies = [
  "wgpu",
  "winit",
  "winreg 0.55.0",
+ "x11-dl",
  "zip 9.4.1",
 ]
 

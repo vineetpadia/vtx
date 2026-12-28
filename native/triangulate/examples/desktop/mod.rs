@@ -33,6 +33,8 @@ mod selection;
 mod settings;
 mod preferences;
 mod theme;
+#[cfg(target_os = "linux")]
+mod atto;
 mod toolbar_icons;
 mod cad_import;
 mod edges;
@@ -237,6 +239,8 @@ struct Loaded<T = Scene> {
     result: std::result::Result<T, ImportError>,
 }
 enum Event {
+    #[cfg(target_os = "linux")]
+    Pane(Option<atto::Layout>),
     Loaded(Loaded),
     Board(Arc<std::sync::atomic::AtomicBool>, Box<Loaded<pcb::Document>>),
     Update(updates::Notice),
@@ -478,6 +482,8 @@ impl Viewer {
         embedded: Option<Preview>,
         opening: Option<String>,
         hot: Option<&hot::Hot>,
+        #[cfg(target_os = "linux")] parent: Option<std::num::NonZeroU32>,
+        #[cfg(target_os = "linux")] layout: Option<&atto::Layout>,
     ) -> Result<Self> {
         let icon =
             image::load_from_memory(include_bytes!("../../../../assets/vtx-64.png"))?.into_rgba8();
@@ -513,6 +519,8 @@ impl Viewer {
         } else {
             attributes
         };
+        #[cfg(target_os = "linux")]
+        let attributes = atto::attributes(attributes, parent, layout);
         let window = Arc::new(event_loop.create_window(attributes)?);
         trace(format_args!("window created {:?}", window.inner_size()));
         let size = window.inner_size();
@@ -553,6 +561,8 @@ impl Viewer {
         });
         // Measured from GPU readiness: the model import runs in parallel.
         let reveal = embedded.is_none().then(|| Instant::now() + grace);
+        #[cfg(target_os = "linux")]
+        let reveal = reveal.filter(|_| parent.is_none()); // Only the host maps its pane.
         window.request_redraw();
         Ok(Self {
             window,
@@ -610,12 +620,12 @@ impl Viewer {
         if old == Some(store.prefs()) { return None; }
         let prefs = store.prefs().clone();
         step_cache::enable(prefs.step_cache && store.error().is_none());
-        if old.is_none_or(|p| p.dark != prefs.dark) {
+        if !theme::hosted(&ui.ctx) && old.is_none_or(|p| p.dark != prefs.dark) {
             let theme = if prefs.dark { winit::window::Theme::Dark } else { winit::window::Theme::Light };
             self.window.set_theme(Some(theme));
             theme::apply(&ui.ctx, prefs.dark);
         }
-        if old.is_none_or(|p| (p.background, p.dark) != (prefs.background, prefs.dark)) {
+        if !theme::hosted(&ui.ctx) && old.is_none_or(|p| (p.background, p.dark) != (prefs.background, prefs.dark)) {
             self.camera.light_background = prefs.light_background();
         }
         if old.is_none_or(|p| p.orthographic != prefs.orthographic) { self.camera.orthographic = prefs.orthographic; }
@@ -1468,6 +1478,10 @@ impl Viewer {
 }
 
 struct App {
+    #[cfg(target_os = "linux")]
+    parent: Option<std::num::NonZeroU32>,
+    #[cfg(target_os = "linux")]
+    pane_layout: Option<atto::Layout>,
     proxy: EventLoopProxy<Event>,
     viewer: Option<Viewer>,
     startup: Option<PathBuf>,
@@ -1642,6 +1656,10 @@ impl ApplicationHandler<Event> for App {
                 self.preview.clone(),
                 opening,
                 self.hot.as_ref(),
+                #[cfg(target_os = "linux")]
+                self.parent,
+                #[cfg(target_os = "linux")]
+                self.pane_layout.as_ref(),
             ) {
                 Ok(viewer) => viewer,
                 Err(error) => {
@@ -1660,6 +1678,11 @@ impl ApplicationHandler<Event> for App {
             }
             trace(format_args!("viewer ready"));
             self.watch_enabled = viewer.sync_settings().unwrap_or(false);
+            #[cfg(target_os = "linux")]
+            if self.parent.is_some() {
+                if let Some(layout) = &self.pane_layout { layout.apply(&mut viewer, None); }
+                atto::listen(self.proxy.clone());
+            }
             self.viewer = Some(viewer);
         }
     }
@@ -1669,6 +1692,17 @@ impl ApplicationHandler<Event> for App {
             hot.changed();
         }
         let loaded = match event {
+            #[cfg(target_os = "linux")]
+            Event::Pane(layout) => {
+                if let (Some(layout), Some(viewer)) = (layout, &mut self.viewer) {
+                    layout.apply(viewer, self.pane_layout.as_ref());
+                    self.pane_layout = Some(layout);
+                } else {
+                    event_loop.exit();
+                    cad_import::shutdown();
+                }
+                return;
+            }
             Event::Board(token, loaded) => {
                 self.finish_pcb(token, *loaded);
                 return;
@@ -1984,6 +2018,14 @@ impl ApplicationHandler<Event> for App {
         if viewer.window.id() != id {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if self.parent.is_some() {
+            match event {
+                WindowEvent::Destroyed => { event_loop.exit(); return; }
+                WindowEvent::MouseInput { state: ElementState::Pressed, .. } => atto::focus(&viewer.window),
+                _ => {}
+            }
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             if !viewer.confirm_all() { return; }
             event_loop.exit();
@@ -2206,6 +2248,7 @@ impl ApplicationHandler<Event> for App {
                         viewer.scene_dirty = true;
                         viewer.window.request_redraw();
                     } else if shortcut == Shortcut::Background {
+                        if viewer.ui.as_ref().is_some_and(|ui| theme::hosted(&ui.ctx)) { return; }
                         viewer.camera.light_background = !viewer.camera.light_background;
                         let light = viewer.camera.light_background;
                         if let Some(ui) = &mut viewer.ui {
@@ -2589,6 +2632,8 @@ pub fn run() -> Result<()> {
         _ => (first.map(PathBuf::from), None, None),
     };
     let mut builder = EventLoop::<Event>::with_user_event();
+    #[cfg(target_os = "linux")]
+    let parent = atto::parent(&mut builder)?;
     #[cfg(windows)]
     if preview.is_some() {
         use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -2596,6 +2641,11 @@ pub fn run() -> Result<()> {
     }
     let event_loop = builder.build()?;
     let mut app = App::new(event_loop.create_proxy(), startup, hot, preview);
+    #[cfg(target_os = "linux")]
+    if parent.is_some() {
+        app.parent = parent;
+        app.pane_layout = atto::initial();
+    }
     if app.hot.is_none() && app.preview.is_none() {
         app.queued.extend(args.map(PathBuf::from));
     }
@@ -2606,6 +2656,10 @@ pub fn run() -> Result<()> {
 impl App {
     fn new(proxy: EventLoopProxy<Event>, startup: Option<PathBuf>, hot: Option<hot::Hot>, preview: Option<Preview>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            parent: None,
+            #[cfg(target_os = "linux")]
+            pane_layout: None,
             proxy,
             viewer: None,
             startup,

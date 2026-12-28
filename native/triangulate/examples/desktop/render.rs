@@ -36,7 +36,7 @@ pub(super) const LINE: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBuf
 }];
 pub use super::camera::Camera;
 
-const CAMERA_FLOATS: usize = 28;
+const CAMERA_FLOATS: usize = 32;
 const PAINT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 4,
     step_mode: wgpu::VertexStepMode::Instance,
@@ -58,6 +58,7 @@ fn painted(style: DisplayStyle) -> bool {
 }
 
 pub struct Renderer {
+    pub(super) canvas: Option<egui::Color32>,
     pipelines: GeometryPipelines,
     tool_pipelines: [std::cell::OnceCell<GeometryPipelines>; 5],
     mesh_layout: wgpu::PipelineLayout,
@@ -701,6 +702,7 @@ impl Renderer {
             sampler: device.create_sampler(&Default::default()),
         };
         Ok(Self {
+            canvas: None,
             pipelines,
             tool_pipelines: std::array::from_fn(|_| std::cell::OnceCell::new()),
             mesh_layout: pipeline_layout,
@@ -1104,7 +1106,10 @@ impl Renderer {
         uniform[8..12].copy_from_slice(&flags);
         uniform[12..16].copy_from_slice(&[size[0] as f32, size[1] as f32, u8::from(camera.orthographic) as f32, 0.]);
         uniform[16..20].copy_from_slice(&camera.clip);
-        uniform[20..].copy_from_slice(&camera.volume_params());
+        uniform[20..28].copy_from_slice(&camera.volume_params());
+        if let Some(color) = self.canvas {
+            uniform[28..].copy_from_slice(&egui::Rgba::from(color).to_array());
+        }
         if let Some(scene) = scene {
             uniform[..4].copy_from_slice(&camera.framing(scene.center, scene.diameter, aspect));
             uniform[4..8].copy_from_slice(&[

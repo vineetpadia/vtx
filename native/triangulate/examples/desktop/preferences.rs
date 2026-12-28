@@ -88,17 +88,21 @@ impl Panel {
             });
         }
         heading(ui, "Appearance");
-        ui.checkbox(&mut prefs.dark, "Dark mode");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Canvas");
-            for (bg, label) in [
-                (Background::Theme, "Auto"),
-                (Background::Light, "Light"),
-                (Background::Dark, "Dark"),
-            ] {
-                ui.selectable_value(&mut prefs.background, bg, label);
-            }
-        });
+        if theme::hosted(ui.ctx()) {
+            ui.label("Theme and canvas follow Atto");
+        } else {
+            ui.checkbox(&mut prefs.dark, "Dark mode");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Canvas");
+                for (bg, label) in [
+                    (Background::Theme, "Auto"),
+                    (Background::Light, "Light"),
+                    (Background::Dark, "Dark"),
+                ] {
+                    ui.selectable_value(&mut prefs.background, bg, label);
+                }
+            });
+        }
         egui::ComboBox::from_id_salt("display-default")
             .selected_text(prefs.display_style.label())
             .width(180.)
