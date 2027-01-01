@@ -56,7 +56,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     bounded_bytes(entry, size)
 }
 
-pub fn load(path: &Path) -> Result<ProcessingResult> {
+pub fn load(path: &Path) -> Result<(ProcessingResult, Option<usize>)> {
     let start = Instant::now();
     let bytes = read(path)?;
     let read_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -73,7 +73,13 @@ pub fn load(path: &Path) -> Result<ProcessingResult> {
             stats.total_meshes, stats.total_triangles, result.instances.len(), stats.total_csg_failures
         );
     }
-    Ok(result)
+    // IFC readers can discard very small mechanical facets. Check our own
+    // header when available; never use a file-supplied count for allocation.
+    let header = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+    let expected = header.split_once("'VTX triangles: ")
+        .and_then(|(_, s)| s.split_once('\''))
+        .and_then(|(n, _)| n.parse().ok());
+    Ok((result, expected))
 }
 
 fn decode(bytes: &[u8]) -> Result<ProcessingResult> {

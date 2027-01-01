@@ -63,7 +63,7 @@ struct Group {
 pub fn with_surfaces(
     path: &Path,
     mut emit: impl FnMut(Surface<'_>) -> Result<()>,
-) -> Result<usize> {
+) -> Result<(usize, f64)> {
     let start = Instant::now();
     let scene = super::loader::load(path, false)?;
     let parsed = start.elapsed();
@@ -130,7 +130,7 @@ pub fn with_surfaces(
             ms(parsed), ms(triangulated - parsed), ms(prepare), groups.len(), copies,
             scene.metadata.result_memory_used);
     }
-    Ok(warnings)
+    Ok((warnings, scene.settings.unit_meters))
 }
 
 fn prepare_surface<'a>(

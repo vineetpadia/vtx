@@ -43,6 +43,8 @@ COMMANDS
   holes     full cylinders in STEP files   --part P  --min D  --max D  --all  --limit N
   props     area, volume, centroid, mass   --part P  --density G_CM3 (default 7.85)
   distance  gap between two parts          --a P  --b P
+  export    geometry to a NEW file         -o FILE [--input-unit mm|cm|m|in]
+            STL, OBJ, PLY, 3MF, GLB, glTF, FBX, DXF, IFC, IFCZIP, faceted STEP/IGES
   render    write a PNG                    -o FILE  [view options]
   pick      what is at a pixel             --at X,Y (repeatable)  [view options]
 
@@ -81,7 +83,7 @@ fn help() -> String {
     format!("{HELP}\n{}{}", pcb::query::HELP, board::HELP)
 }
 
-const COMMANDS: [&str; 17] = ["info", "parts", "holes", "props", "distance", "render", "pick",
+const COMMANDS: [&str; 18] = ["export", "info", "parts", "holes", "props", "distance", "render", "pick",
     "components", "nets", "layers", "component", "net", "bench-pcb", "near", "locate", "islands", "compare"];
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -236,6 +238,7 @@ impl Options {
             "holes" => &["--part", "--min", "--max", "--all", "--limit"],
             "props" => &["--part", "--density"],
             "distance" => &["--a", "--b"],
+            "export" => &["--output", "--input-unit"],
             "render" => &["--output"],
             "pick" => &["--at"],
             _ => return Err(format!("Unknown command {command}. Try: {}", COMMANDS.join(", ")).into()),
@@ -465,6 +468,16 @@ impl Session {
             "holes" => self.holes(options)?,
             "props" => self.props(options)?,
             "distance" => self.distance(options)?,
+            "export" => {
+                let output = Path::new(options.get("--output").ok_or("Use -o FILE to choose a new output file")?);
+                let gpu = &self.renderer.uploader;
+                let unit = options.get("--input-unit");
+                let job = super::export::Job::capture(&self.scene, gpu, output, None, unit)?;
+                let mut report = job.save(gpu, output)?;
+                report["assumed_mm"] = (unit.is_none() && self.scene.meters_per_unit.is_none()).into();
+                report["import_warnings"] = self.scene.issues.into();
+                report
+            }
             "render" => self.render(options)?,
             _ => self.pick(options)?,
         };

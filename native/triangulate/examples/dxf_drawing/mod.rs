@@ -1,7 +1,8 @@
 //! Read-only DXF drawing display. dxf-rs handles ASCII/binary decoding;
-//! this module converts supported entities into bounded colored line segments.
+//! this module converts supported entities into colored segments and triangles.
 use dxf::{
     entities::{Entity, EntityType, Spline},
+    enums::Units,
     Block, Color, Drawing, Point, Vector,
 };
 use std::{
@@ -20,6 +21,10 @@ pub struct Segment {
     pub color: [u8; 4],
 }
 pub struct Scene {
+    pub meters_per_unit: Option<f64>,
+    pub plan_view: bool,
+    pub triangles: Vec<[[f32; 3]; 3]>,
+    pub face_colors: Vec<[u8; 4]>,
     pub segments: Vec<Segment>,
     pub curves: Vec<Curve>,
     pub diagnostics: Vec<String>,
@@ -133,6 +138,7 @@ struct Builder<'a> {
     blocks: HashMap<&'a str, &'a Block>,
     layers: HashMap<&'a str, Layer>,
     lines: Vec<(P, P, [u8; 4])>,
+    faces: Vec<([P; 3], [u8; 4])>,
     curves: Vec<Curve>,
     unsupported: BTreeMap<&'static str, usize>,
     entities: usize,
@@ -404,17 +410,32 @@ impl Builder<'_> {
                 }
                 stack.pop();
             }
-            EntityType::Face3D(p) => self.polyline(
-                &[
-                    (point(&p.first_corner), 0.),
-                    (point(&p.second_corner), 0.),
-                    (point(&p.third_corner), 0.),
-                    (point(&p.fourth_corner), 0.),
-                ],
-                true,
-                m,
-                color,
-            )?,
+            EntityType::Face3D(p) => {
+                let [a, b, c, d] = [
+                    &p.first_corner,
+                    &p.second_corner,
+                    &p.third_corner,
+                    &p.fourth_corner,
+                ]
+                .map(|corner| transform(m, point(corner)));
+                if [a, b, c, d]
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.abs() > 1e30)
+                {
+                    return Err("DXF contains invalid coordinates".into());
+                }
+                // Triangular 3DFACEs repeat the third corner; split real quads on AC.
+                for [x, y, z] in [[a, b, c], [a, c, d]] {
+                    if x == y || y == z || z == x {
+                        continue;
+                    }
+                    if self.faces.len() >= LIMIT {
+                        return Err("DXF exceeds the two-million-triangle display limit".into());
+                    }
+                    self.faces.push(([x, y, z], color));
+                }
+            }
             EntityType::Solid(p) => self.polyline(
                 &[
                     (point(&p.first_corner), 0.),
@@ -510,11 +531,46 @@ fn p_weight(weights: &[f64], i: usize) -> f64 {
         weights[i]
     }
 }
+fn meters_per_unit(units: Units) -> Option<f64> {
+    use Units::*;
+    const SURVEY_FOOT: f64 = 1200. / 3937.;
+    Some(match units {
+        Unitless => return None,
+        Inches => 0.0254,
+        Feet => 0.3048,
+        Miles => 1609.344,
+        Millimeters => 0.001,
+        Centimeters => 0.01,
+        Meters => 1.,
+        Kilometers => 1000.,
+        Microinches => 2.54e-8,
+        Mils => 2.54e-5,
+        Yards => 0.9144,
+        Angstroms => 1e-10,
+        Nanometers => 1e-9,
+        Microns => 1e-6,
+        Decimeters => 0.1,
+        Decameters => 10.,
+        Hectometers => 100.,
+        Gigameters => 1e9,
+        AstronomicalUnits => 149_597_870_700.,
+        LightYears => 9.4607304725808e15,
+        Parsecs => 3.085677581491367e16,
+        USSurveyFeet => SURVEY_FOOT,
+        USSurveyInch => SURVEY_FOOT / 12.,
+        USSurveyYard => 3. * SURVEY_FOOT,
+        USSurveyMile => 5280. * SURVEY_FOOT,
+    })
+}
+
 pub fn load(path: &Path) -> Result<Scene> {
     if std::fs::metadata(path)?.len() > 128 * 1024 * 1024 {
         return Err("DXF exceeds the 128 MiB input limit".into());
     }
-    let drawing = Drawing::load_file(path)?;
+    from_drawing(&Drawing::load_file(path)?)
+}
+
+pub(crate) fn from_drawing(drawing: &Drawing) -> Result<Scene> {
     let mut builder = Builder {
         blocks: drawing.blocks().map(|b| (b.name.as_str(), b)).collect(),
         layers: drawing
@@ -530,6 +586,7 @@ pub fn load(path: &Path) -> Result<Scene> {
             })
             .collect(),
         lines: Vec::new(),
+        faces: Vec::new(),
         curves: Vec::new(),
         unsupported: BTreeMap::new(),
         entities: 0,
@@ -544,7 +601,7 @@ pub fn load(path: &Path) -> Result<Scene> {
     {
         builder.entity(e, IDENTITY, "0", [0; 4], &mut Vec::new())?
     }
-    if builder.lines.is_empty() {
+    if builder.lines.is_empty() && builder.faces.is_empty() {
         return Err(format!(
             "DXF contains no supported visible drawing geometry. Skipped: {:?}",
             builder.unsupported
@@ -553,30 +610,39 @@ pub fn load(path: &Path) -> Result<Scene> {
     }
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for (a, b, _) in &builder.lines {
-        for p in [a, b] {
-            for axis in 0..3 {
-                lo[axis] = lo[axis].min(p[axis]);
-                hi[axis] = hi[axis].max(p[axis]);
-            }
+    for p in builder
+        .lines
+        .iter()
+        .flat_map(|(a, b, _)| [a, b])
+        .chain(builder.faces.iter().flat_map(|(face, _)| face))
+    {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
         }
     }
-    let spans = [0, 1, 2].map(|i| hi[i] - lo[i]);
-    let axes = if spans[0] < spans[2] * 1e-8 {
-        [1, 2]
-    } else if spans[1] < spans[2] * 1e-8 {
-        [0, 2]
-    } else {
-        [0, 1]
-    };
-    let center = [0, 1, 2].map(|i| lo[i] * 0.5 + hi[i] * 0.5);
-    let at = |p: P| {
-        [
-            (p[axes[0]] - center[axes[0]]) as f32,
-            (p[axes[1]] - center[axes[1]]) as f32,
-            0.,
-        ]
-    };
+    let plan_view = builder.faces.is_empty() && lo[2] == hi[2];
+    // Keep WCS coordinates for round trips, except when a large origin would
+    // swamp the drawing's extent in the renderer's f32 vertex buffers.
+    let span = (0..3).map(|i| hi[i] - lo[i]).fold(0., f64::max);
+    let center = [0, 1, 2].map(|i| {
+        let mid = (hi[i] + lo[i]) * 0.5;
+        if mid.abs() > span * 1024. {
+            mid
+        } else {
+            0.
+        }
+    });
+    let at = |p: P| [0, 1, 2].map(|i| (p[i] - center[i]) as f32);
+    let mut triangles = Vec::with_capacity(builder.faces.len());
+    let mut face_colors = Vec::with_capacity(builder.faces.len());
+    for (face, color) in builder.faces {
+        let [a, b, c] = face.map(at);
+        if a != b && b != c && a != c {
+            triangles.push([a, b, c]);
+            face_colors.push(color);
+        }
+    }
     let mut curves = builder.curves;
     let mut boundaries: Vec<_> = curves
         .iter()
@@ -612,29 +678,30 @@ pub fn load(path: &Path) -> Result<Scene> {
         }
         boundary += 1;
     }
-    if segments.is_empty() {
-        return Err("DXF has no lines visible in the drawing plane".into());
+    if segments.is_empty() && triangles.is_empty() {
+        return Err("DXF has no geometry at display precision".into());
     }
-    let mut diagnostics=vec![format!("DXF drawing: {} visible entities, {} curve/line segments. Drag to pan, wheel to zoom, R to fit.",builder.entities,segments.len())];
+    let mut diagnostics = vec![format!(
+        "DXF drawing: {} visible entities, {} triangles, {} curve/line segments.",
+        builder.entities,
+        triangles.len(),
+        segments.len()
+    )];
     let issues = builder.unsupported.values().sum();
     for (name, count) in builder.unsupported {
         diagnostics.push(format!("Skipped {count} {name}."));
     }
     Ok(Scene {
+        meters_per_unit: meters_per_unit(drawing.header.default_drawing_units),
+        plan_view,
+        triangles,
+        face_colors,
         segments,
         curves: curves
             .into_iter()
             .map(|c| Curve {
-                segments: c.segments,
-                center: [
-                    (c.center[axes[0]] - center[axes[0]]),
-                    (c.center[axes[1]] - center[axes[1]]),
-                    0.,
-                ],
-                u: [c.u[axes[0]], c.u[axes[1]], 0.],
-                v: [c.v[axes[0]], c.v[axes[1]], 0.],
-                start: c.start,
-                sweep: c.sweep,
+                center: [0, 1, 2].map(|i| c.center[i] - center[i]),
+                ..c
             })
             .collect(),
         diagnostics,
@@ -650,6 +717,7 @@ mod tests {
             blocks: HashMap::new(),
             layers: HashMap::new(),
             lines: Vec::new(),
+            faces: Vec::new(),
             curves: Vec::new(),
             unsupported: BTreeMap::new(),
             entities: 0,

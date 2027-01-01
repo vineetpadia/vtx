@@ -73,8 +73,33 @@ impl Snapshot {
     }
 
     pub fn capture_scope(scene: &Scene, selection: [Option<usize>; 2]) -> Result<Self, String> {
+        Self::bounded(scene, selection, MAX_TRIANGLES, MAX_BYTES)
+    }
+
+    pub fn for_export(scene: &Scene, gpu: &super::model::Uploader) -> Result<Self, String> {
+        // Exports run one at a time, outside the analysis budget. Snapshot mutable
+        // transforms before the user can change the explode slider again.
+        let mut snapshot = Self::bounded(scene, [None; 2], 8_000_000, 512 * 1024 * 1024)
+            .map_err(|e| if e == TOO_LARGE { "Export exceeds 8M triangles or 512 MiB of source buffers".to_string() } else { e })?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for src in &mut snapshot.sources {
+            if let Some(buffer) = &mut src.instances {
+                let copy = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Export transforms"), size: buffer.size(),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(buffer, 0, &copy, 0, buffer.size());
+                *buffer = copy;
+            }
+        }
+        gpu.queue.submit([encoder.finish()]);
+        Ok(snapshot)
+    }
+
+    fn bounded(scene: &Scene, selection: [Option<usize>; 2], mut remaining: usize, mut bytes: u64) -> Result<Self, String> {
         let mut sources: Vec<Source> = Vec::new();
-        let (mut remaining, mut bytes, mut placements) = (MAX_TRIANGLES, MAX_BYTES, MAX_PLACEMENTS);
+        let mut placements = MAX_PLACEMENTS;
         if scene.raster_size.is_some() || scene.triangles == 0 {
             return Err("No triangle mesh to measure.".into());
         }

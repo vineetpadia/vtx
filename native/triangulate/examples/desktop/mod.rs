@@ -37,6 +37,7 @@ mod toolbar_icons;
 mod cad_import;
 mod edges;
 mod explode;
+mod export;
 #[cfg(windows)]
 mod embedded;
 mod features;
@@ -240,6 +241,7 @@ enum Event {
     Loaded(Loaded),
     Board(Arc<std::sync::atomic::AtomicBool>, Box<Loaded<pcb::Document>>),
     Update(updates::Notice),
+    Exported(String),
     FileChanged(u64, file_review::Stamp),
     FolderFile(PathBuf, std::io::Result<Option<PathBuf>>),
 }
@@ -1468,6 +1470,7 @@ impl Viewer {
 }
 
 struct App {
+    exporting: bool,
     proxy: EventLoopProxy<Event>,
     viewer: Option<Viewer>,
     startup: Option<PathBuf>,
@@ -1695,6 +1698,16 @@ impl ApplicationHandler<Event> for App {
                             }
                         }
                     }
+                }
+                return;
+            }
+            Event::Exported(message) => {
+                self.exporting = false;
+                if let Some(viewer) = &mut self.viewer {
+                    if let Some(ui) = &mut viewer.ui {
+                        ui.tools.notice = Some((message, Instant::now() + Duration::from_secs(7)));
+                    }
+                    viewer.window.request_redraw();
                 }
                 return;
             }
@@ -1985,6 +1998,13 @@ impl ApplicationHandler<Event> for App {
             return;
         }
         if matches!(event, WindowEvent::CloseRequested) {
+            if self.exporting {
+                if let Some(ui) = &mut viewer.ui {
+                    ui.tools.notice = Some(("Please wait for export to finish before closing".into(), Instant::now() + Duration::from_secs(5)));
+                }
+                viewer.window.request_redraw();
+                return;
+            }
             if !viewer.confirm_all() { return; }
             event_loop.exit();
             viewer.window.set_visible(false);
@@ -2481,6 +2501,34 @@ impl ApplicationHandler<Event> for App {
                         viewer.window.request_redraw();
                     }
                 }
+                if let (Some((ext, unit)), Some(scene)) = (ui.tools.export_target.take(), &viewer.scene) {
+                    let message = if self.exporting {
+                        Some("Another export is in progress".to_owned())
+                    } else if let Some(path) = export::choose(&viewer.name, ext) {
+                        let gpu = viewer.renderer.uploader.clone();
+                        let proxy = self.proxy.clone();
+                        let start = export::Job::capture(scene, &gpu, &path, Some(ext), unit).and_then(|job| {
+                            std::thread::Builder::new().name("export".into()).spawn(move || {
+                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.save(&gpu, &path)));
+                                let message = match result {
+                                    Ok(Ok(_)) => format!("Exported {}", path.display()),
+                                    Ok(Err(e)) => format!("Export failed: {e}"),
+                                    Err(_) => "Export failed unexpectedly".to_string(),
+                                };
+                                let _ = proxy.send_event(Event::Exported(message));
+                            }).map_err(|e| e.to_string())
+                        });
+                        self.exporting = start.is_ok();
+                        Some(match start {
+                            Ok(_) => "Exporting model…".to_string(),
+                            Err(e) => format!("Export failed: {e}"),
+                        })
+                    } else { None };
+                    if let Some(text) = message {
+                        ui.tools.notice = Some((text, Instant::now() + Duration::from_secs(7)));
+                        viewer.window.request_redraw();
+                    }
+                }
                 if let (Some(request), Some(scene)) = (ui.tools.capture.take(), &viewer.scene) {
                     if let Err(error) = viewer.capture.start(request, &viewer.renderer, scene, &viewer.camera, size) {
                         ui.tools.notice = Some((error.to_string(), Instant::now() + Duration::from_secs(3)));
@@ -2607,6 +2655,7 @@ impl App {
     fn new(proxy: EventLoopProxy<Event>, startup: Option<PathBuf>, hot: Option<hot::Hot>, preview: Option<Preview>) -> Self {
         Self {
             proxy,
+            exporting: false,
             viewer: None,
             startup,
             queued: Default::default(),

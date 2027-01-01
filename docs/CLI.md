@@ -10,6 +10,23 @@ vtx render part.step -o sheet.png       # Top, 3D, Front and Right on one sheet
 vtx holes part.step                     # hole and shaft diameters, depths, positions
 ```
 
+## Export geometry
+
+```sh
+vtx export motor.step -o motor.3mf
+vtx export model.stl --input-unit in -o model.glb
+vtx export model.glb -o model.stp
+```
+
+Also works in `session`. In the viewer use the **up arrow beside Open**, or **Tools → Export** in a narrow window. Choose a new filename: existing files are never overwritten.
+
+- **Outputs:** binary STL, OBJ, binary PLY, 3MF, GLB, embedded glTF, binary FBX, DXF, IFC4, IFCZIP, STEP (`.step`, `.stp`, `.p21`) and IGES (`.iges`, `.igs`). These are local geometry writers. STEP and IGES produce planar facets, not editable solids or analytic curves. They can make very large files. IGES import still needs the optional reader.
+- **Scope:** whole loaded mesh, assembled, including hidden parts. One flattened model without assembly hierarchy, materials, original CAD features, section cuts, review data or drawings attached to the model. IFC uses a single proxy, not building semantics. DXF writes 3D faces and line segments; drawings with linework can only export to DXF. No point clouds, raster previews, native SolidWorks, Parasolid or KiCad output.
+- **Units:** source units when available, otherwise millimeters. `--input-unit mm|cm|m|in` overrides this. STL, OBJ and PLY use mm coordinates without standard unit metadata. GLB/glTF use meters. The CLI returns `mm_per_input_unit`, `assumed_mm`, counts and `import_warnings`. The CLI `unit` field describes the loaded model, not the destination.
+- **Accuracy:** uses viewer coordinates and tessellation, including any recentering or precision loss at import. Source import warnings can mean missing geometry. IFC readers may remove tiny mechanical facets, including when reopening IFC in VTX; prefer 3MF or GLB to preserve a detailed mesh. Check scale and closure before manufacturing. VTX does not repair meshes. Limit: 8 million triangles, 512 MiB of source mesh buffers, 65,536 placements and 8,192 mesh buffers. Individual writers or readers may have lower limits.
+
+Run `python3 scripts/test_export.py PATH_TO_VTX` to exercise conversions and re-import on a machine with graphics support.
+
 ## Ask several questions
 
 Loading a large model takes seconds; answering takes milliseconds. A session loads it once and reads one command per line:

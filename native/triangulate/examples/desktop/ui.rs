@@ -242,6 +242,7 @@ pub struct Tools {
     pub pending: bool,
     pub message: String,
     pub open: bool,
+    pub export_target: Option<super::export::Request>,
     pub file_action: Option<super::file_review::Action>,
     pub preferences: super::preferences::Panel,
     pub feature_cache: super::features::Cache,
@@ -326,6 +327,7 @@ impl Default for Tools {
             pending: false,
             message: String::new(),
             open: false,
+            export_target: None,
             file_action: None,
             preferences: Default::default(),
             feature_cache: Default::default(),
@@ -1155,12 +1157,13 @@ impl Tools {
                                     self.open = true;
                                     ui.close();
                                 }
+                                ui.menu_button("Export…", |ui| super::export::menu(ui, model, &mut self.export_target));
                                 changed |= self.model_tools(ui, model, true);
                             });
                         } else {
-                            if !tiny {
-                                divider(ui);
-                            }
+                            let export = tool_button(ui, &icons::EXPORT, "Export", "Export model", false);
+                            egui::Popup::menu(&export).show(|ui| super::export::menu(ui, model, &mut self.export_target));
+                            divider(ui);
                             changed |= self.model_tools(ui, model, false);
                             divider(ui);
                         }

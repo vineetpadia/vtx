@@ -603,7 +603,27 @@ impl Builder<'_> {
     }
 
     fn add_dxf(&mut self, drawing: dxf_drawing::Scene) -> Result<()> {
+        self.scene.meters_per_unit = drawing.meters_per_unit;
+        self.scene.plan_view = drawing.plan_view;
+        self.scene.notice = drawing.plan_view.then_some("2D drawing");
+        self.scene.issues += drawing.issues;
+        if !drawing.triangles.is_empty() {
+            let colors = drawing.face_colors.iter().any(|c| c[3] != 0).then(|| {
+                drawing.face_colors.iter().flat_map(|&c| {
+                    // DXF index 7 uses the viewer's default material.
+                    [if c[3] == 0 { [84, 191, 242, 255] } else { c }; 3]
+                }).collect::<Vec<_>>()
+            });
+            self.add(drawing.triangles.as_flattened(), &[], false, Style {
+                colors: colors.as_deref(),
+                ..Default::default()
+            })?;
+        }
+        self.scene.diagnostics = drawing.diagnostics;
         let count = drawing.segments.len();
+        if count == 0 {
+            return Ok(());
+        }
         let mut bytes = Vec::with_capacity(count * 28);
         for segment in &drawing.segments {
             for p in [segment.a, segment.b] {
@@ -639,10 +659,6 @@ impl Builder<'_> {
         });
         self.scene.lines = count;
         self.scene.curves = drawing.curves;
-        self.scene.plan_view = true;
-        self.scene.notice = Some("2D drawing");
-        self.scene.issues += drawing.issues;
-        self.scene.diagnostics = drawing.diagnostics;
         self.scene.upload_ms += start.elapsed().as_secs_f64() * 1000.;
         Ok(())
     }
@@ -1283,7 +1299,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         "fbx" => {
             let mut images = HashMap::new();
             let mut textures = HashMap::new();
-            let issues = fbx_mesh::appearance::with_surfaces(path, |surface| {
+            let (issues, meters) = fbx_mesh::appearance::with_surfaces(path, |surface| {
                 let texture = if let Some(asset) = surface.texture {
                     let id = asset.element.typed_id;
                     textures
@@ -1328,6 +1344,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                     },
                 )
             })?;
+            builder.scene.meters_per_unit = (meters > 0. && meters.is_finite()).then_some(meters);
             builder.scene.issues += issues;
         }
         "igs" | "iges" | "x_t" | "x_b" | "xt" | "xb" | "xmt_txt" | "xmt_bin" | "brep" => {
@@ -1341,7 +1358,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
         }
         "f3d" | "slddrw" => builder.add_saved_image(path)?,
         "ifc" | "ifczip" => {
-            let model = ifc_mesh::load(path)?;
+            let (model, expected) = ifc_mesh::load(path)?;
             builder.scene.issues += ifc_mesh::issues(&model);
             let plan = ifc_mesh::draw_plan(&model)?;
             for batch in &plan.flat {
@@ -1358,6 +1375,14 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
                         ..Default::default()
                     },
                 )?;
+            }
+            if let Some(count) = expected.filter(|&n| n != builder.scene.triangles) {
+                builder.scene.issues += 1;
+                builder.scene.notice = Some("IFC triangle count changed");
+                builder.scene.diagnostics.push(format!(
+                    "IFC reader loaded {} triangles; the export contained {count}. Small facets may be missing.",
+                    builder.scene.triangles
+                ));
             }
             if std::env::var_os("STEPFLASH_PROFILE").is_some() {
                 eprintln!(
@@ -1550,7 +1575,7 @@ pub fn load(path: &Path, uploader: &UploadTarget) -> Result<Scene> {
     {
         // The SolidWorks reader converts saved SI coordinates to millimeters.
         "sldprt" | "sldasm" | "3mf" => Some(0.001),
-        "glb" | "gltf" => Some(1.),
+        "glb" | "gltf" | "ifc" | "ifczip" => Some(1.),
         _ => builder.scene.meters_per_unit,
     };
     let spans = [0, 1, 2].map(|i| f64::from(builder.max[i]) - f64::from(builder.min[i]));

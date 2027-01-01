@@ -27,6 +27,7 @@ Most of VTX is LLM-generated. I built it because I was frustrated with slow 3D v
 - **Navigation:** click a face, edge, or corner of the view cube to align the camera, or drag it to orbit. Right-click a model face to look straight at it or place a section.
 - **Orientation:** if a model lies on its side, right-click a face and choose **Set as Top** or **Set as Front**, or right-click the view cube for Y up and Z up. VTX remembers the choice for each file.
 - **Settings:** switch to dark mode and customize the viewer in the left inspector or [edit settings.json](docs/INSTALL.md#settings-and-dark-mode). Changes take effect without restarting.
+- **Export:** use the arrow beside Open to write the whole loaded mesh as STL, 3MF, OBJ, PLY, GLB, glTF, FBX, DXF, IFC, IFCZIP, or faceted STEP/IGES. [Conversion limits and CLI examples](docs/CLI.md#export-geometry).
 - **Capture:** copy a clean viewport image or save a PNG from **Settings**. **Recent files** is in the same panel.
 - **Annotate:** add numbered pins, choose colors and callout shapes, and resolve or reopen notes. Save an editable `.vtx-markup.json` review, or export a PDF or annotated PNG.
 - **File review** reloads the current model while keeping your view. Enable auto-reload or browse neighboring files from the toolbar menu.
