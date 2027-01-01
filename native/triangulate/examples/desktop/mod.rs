@@ -33,6 +33,7 @@ mod selection;
 mod settings;
 mod preferences;
 mod theme;
+mod toolbar_icons;
 mod cad_import;
 mod edges;
 mod explode;

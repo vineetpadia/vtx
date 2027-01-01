@@ -1,5 +1,6 @@
 use super::{
     camera::Camera,
+    toolbar_icons as icons,
     edges,
     features::{Feature, Index},
     model::Scene,
@@ -59,6 +60,46 @@ impl Page {
             _ => &[],
         }
     }
+}
+
+const TOOL: Vec2 = Vec2::new(36., 32.);
+
+fn divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(13., TOOL.y), egui::Sense::hover());
+    let stroke = egui::Stroke::new(1., palette(ui.ctx()).border);
+    ui.painter().vline(rect.center().x, rect.center().y - 10.0..=rect.center().y + 10., stroke);
+}
+
+fn tool_id(name: &str) -> egui::Id {
+    egui::Id::new(("toolbar", name))
+}
+
+/// A symbol button: its name is the tooltip and accessible label.
+fn tool_button(ui: &mut egui::Ui, glyph: &icons::Glyph, name: &str, hint: &str, selected: bool) -> egui::Response {
+    let (_, rect) = ui.allocate_space(TOOL);
+    let response = ui.interact(rect, tool_id(name), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, name));
+    let colors = palette(ui.ctx());
+    let hot = response.hovered() || response.has_focus();
+    if selected || hot {
+        let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.bg_fill };
+        ui.painter().rect_filled(rect, 7., fill);
+    }
+    let color = if selected { colors.accent } else { colors.ink };
+    let color = if ui.is_enabled() { color } else { color.gamma_multiply(0.4) };
+    // 20 points across the 24-unit grid.
+    let scale = 20. / 24.;
+    let at = |p: &[f32; 2]| rect.center() + Vec2::new(p[0] - 12., p[1] - 12.) * scale;
+    for fill in glyph.fills {
+        // Repeating the first point would upset the fill's edge smoothing.
+        let points = fill[..fill.len() - 1].iter().map(at).collect();
+        ui.painter().add(egui::Shape::convex_polygon(points, color.gamma_multiply(0.28), egui::Stroke::NONE));
+    }
+    let pen = egui::Stroke::new(1.5, color);
+    for line in glyph.lines {
+        ui.painter().add(egui::Shape::line(line.iter().map(at).collect(), pen));
+    }
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
@@ -715,17 +756,20 @@ impl Tools {
         }
     }
 
+    /// Tools as symbols in the toolbar, or by name in the menu of a narrow window.
     fn model_tools(&mut self, ui: &mut egui::Ui, scene: &Scene, menu: bool) -> bool {
         let mut changed = false;
         let mesh = scene.triangles > 0;
         let assembly = scene.explosion.is_some();
-        for (page, hint) in [
-            (Page::Parts, "Show, isolate or explode components"),
-            (Page::Measure, "Measure edges, points or faces · M"),
-            (Page::Section, "Inspect a cut through the model · S"),
-            (Page::Analyze, "Analyze geometry and inspect properties"),
-            (Page::Properties, "Inspect dimensions and physical properties"),
+        for (page, glyph, hint) in [
+            (Page::Parts, &icons::PARTS, "Parts"),
+            (Page::Measure, &icons::MEASURE, "Measure · M"),
+            (Page::Section, &icons::SECTION, "Section · S"),
+            (Page::Analyze, &icons::ANALYZE, "Analyze"),
+            (Page::Properties, &icons::ANALYZE, "Properties"),
         ] {
+            // Analyze leads to Properties through its tabs; models without a
+            // mesh offer Properties alone.
             if (page == Page::Parts && !assembly) || (page == Page::Analyze && !mesh)
                 || (page == Page::Properties && mesh && !menu)
             {
@@ -734,32 +778,17 @@ impl Tools {
             let active = self.page == Some(page)
                 || (page == Page::Parts && self.page == Some(Page::Explode))
                 || (!menu && page == Page::Analyze && self.page == Some(Page::Properties));
-            let split = page == Page::Analyze && !menu;
-            let spacing = ui.spacing().item_spacing.x;
-            if split {
-                ui.spacing_mut().item_spacing.x = 0.;
-            }
-            if ui.selectable_label(active, page.title()).on_hover_text(hint).clicked() {
+            let clicked = if menu {
+                ui.selectable_label(active, page.title()).clicked()
+            } else {
+                tool_button(ui, glyph, page.title(), hint, active).clicked()
+            };
+            if clicked {
                 self.toggle_page(page);
                 changed |= page == Page::Section;
                 if menu {
                     ui.close();
                 }
-            }
-            if split {
-                ui.spacing_mut().item_spacing.x = spacing;
-                let options = Icon::Options.response(ui, "Analyze and Properties", false, 22.)
-                    .on_hover_text("Analyze and Properties");
-                egui::Popup::menu(&options).show(|ui| {
-                    if ui.button("Analyze").clicked() {
-                        self.open_analysis();
-                        ui.close();
-                    }
-                    if ui.button("Properties").clicked() {
-                        self.open_properties();
-                        ui.close();
-                    }
-                });
             }
         }
         changed
@@ -1105,21 +1134,22 @@ impl Tools {
                     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     widgets.inactive.bg_fill = Color32::TRANSPARENT;
                     let width = ui.available_width();
-                    ui.set_min_height(30.);
-                    if width >= 620. {
+                    ui.set_min_height(32.);
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    if width >= 520. {
                         ui.label(RichText::new("VTX").strong().color(colors.ink).size(14.));
-                        ui.add_space(10.);
+                        ui.add_space(8.);
                     } else {
                         ui.spacing_mut().button_padding.x = if width < 215. { 1. } else { 5. };
-                        ui.spacing_mut().item_spacing.x = if width < 215. { 2. } else { 4. };
+                        ui.spacing_mut().item_spacing.x = if width < 215. { 1. } else { 2. };
                     }
                     let model = scene.filter(|s| s.raster_size.is_none());
                     let tiny = width < 260. && model.is_some();
-                    if !tiny && ui.button("Open").on_hover_text("Open model · Ctrl+O").clicked() {
+                    if !tiny && tool_button(ui, &icons::OPEN, "Open", "Open · Ctrl+O", false).clicked() {
                         self.open = true;
                     }
                     if let Some(model) = model {
-                        if width < 490. {
+                        if width < 400. {
                             ui.menu_button("Tools", |ui| {
                                 if tiny && ui.button("Open…").clicked() {
                                     self.open = true;
@@ -1128,11 +1158,16 @@ impl Tools {
                                 changed |= self.model_tools(ui, model, true);
                             });
                         } else {
+                            if !tiny {
+                                divider(ui);
+                            }
                             changed |= self.model_tools(ui, model, false);
+                            divider(ui);
                         }
                     }
                     if available {
-                        ui.menu_button("Views", |ui| {
+                        let views = tool_button(ui, &icons::VIEWS, "Views", "Views", false);
+                        egui::Popup::menu(&views).show(|ui| {
                             self.focus_button(ui);
                             let Some(scene) = model else { return };
                             for (label, key, redo, enabled) in [
@@ -1187,18 +1222,20 @@ impl Tools {
                             }
                         });
                     }
-                    let annotate = egui::Button::new("Annotate").selected(self.page == Some(Page::Notes));
-                    if ui.add_enabled(available, annotate).clicked() {
-                        self.toggle_page(Page::Notes);
-                    }
-                    let settings = matches!(self.page, Some(Page::Settings | Page::Controls | Page::Info));
-                    if Icon::Settings.control(ui, "Settings", settings, 30.) {
-                        self.toggle_page(Page::Settings);
-                    }
-                    if ui.available_width() < 60. && matches!(activity, Activity::Idle) {
-                        return;
-                    }
+                    let notes = self.page == Some(Page::Notes);
+                    ui.add_enabled_ui(available, |ui| {
+                        if tool_button(ui, &icons::ANNOTATE, "Annotate", "Annotate", notes).clicked() {
+                            self.toggle_page(Page::Notes);
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings = matches!(self.page, Some(Page::Settings | Page::Controls | Page::Info));
+                        if tool_button(ui, &icons::SETTINGS, "Settings", "Settings", settings).clicked() {
+                            self.toggle_page(Page::Settings);
+                        }
+                        if ui.available_width() < 60. && matches!(activity, Activity::Idle) {
+                            return;
+                        }
                         // The canvas already says what is happening when no
                         // model is open; the toolbar only names the file.
                         let quiet = colors.muted;
@@ -2434,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_toolbar_keeps_the_settings_button_beside_annotate() {
+    fn toolbar_stays_on_screen_and_settings_opens_at_every_width() {
         for (width, dark) in [(260, true), (320, false), (440, true), (600, false), (1200, true)] {
             let ctx = egui::Context::default();
             super::super::theme::apply(&ctx, dark);
@@ -2442,21 +2479,20 @@ mod tests {
             let mut camera = Camera::default();
             let mut tools = Tools::default();
             let mut run = |events| ui_frame(&ctx, &mut tools, &scene, &mut camera, width, events).0;
-            let output = run(vec![]);
-            let label = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect()),
-                _ => None,
-            });
-            assert!(label(if width < 500 { "Tools" } else { "Analyze" }).is_some());
-            assert!(label("Settings").is_none(), "use a vector button, not text");
-            let pos = label("Annotate").unwrap().right_center() + egui::vec2(25., 0.);
-            assert!(pos.x < width as f32 && pos.y < 48.);
+            run(vec![]);
+            run(vec![]);
+            let button = |name: &str| ctx.read_response(tool_id(name)).map(|r| r.rect);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 48.));
+            for name in ["Open", "Measure", "Section", "Analyze", "Views", "Annotate", "Settings"] {
+                let tool = matches!(name, "Measure" | "Section" | "Analyze");
+                let present = !(tool && width < 420) && !(name == "Open" && width < 280);
+                assert_eq!(button(name).is_some(), present, "{name} at {width}");
+                assert!(button(name).is_none_or(|r| screen.contains_rect(r)), "{name} at {width}: {:?}", button(name));
+            }
+            let pos = button("Settings").unwrap().center();
             run(vec![egui::Event::PointerMoved(pos), section_pointer(pos, true, egui::Modifiers::NONE)]);
-            let clicked = run(vec![section_pointer(pos, false, egui::Modifiers::NONE)]);
-            assert!(clicked.platform_output.events.iter().any(|event| {
-                event.widget_info().label.as_deref() == Some("Settings")
-            }));
-            assert_eq!(tools.page, Some(Page::Settings));
+            run(vec![section_pointer(pos, false, egui::Modifiers::NONE)]);
+            assert_eq!(tools.page, Some(Page::Settings), "{width}");
         }
     }
 
@@ -2536,7 +2572,7 @@ mod tests {
         };
         run(vec![]);
         run(vec![]);
-        let pos = egui::pos2(150., 24.);
+        let pos = ctx.read_response(tool_id("Measure")).expect("a Measure button").rect.center();
         run(vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {

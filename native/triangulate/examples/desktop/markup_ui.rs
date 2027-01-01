@@ -266,6 +266,7 @@ impl Markup {
 fn editor(ui: &mut Ui, draft: &mut Note, label: egui::Id) {
     ui.add(
         egui::TextEdit::multiline(&mut draft.text)
+            .id(egui::Id::new("note-text"))
             .hint_text("Write a note")
             .desired_rows(3)
             .desired_width(f32::INFINITY)
